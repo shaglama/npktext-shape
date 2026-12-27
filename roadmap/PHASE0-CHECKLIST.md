@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npktext-shape` (skeleton commit `c7bd6c318bd0ff32146dcdff42f56fd32cf34dc1`)
 - **Ecosystem Build Tier**: `Tier 0` (Linux-only)
-- **Scope**: `32` Work Packages | `14` Frozen Interface Ports | `24` Acceptance Gates
+- **Scope**: `32` Work Packages | `15` Frozen Interface Ports | `26` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKTEXT-SHAPE-MASTER-BLUEPRINT.md`
