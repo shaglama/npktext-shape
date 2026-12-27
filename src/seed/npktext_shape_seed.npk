@@ -1,0 +1,105 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npktext-shape (shaglama/npktext-shape).
+mod:npktext_shape_seed;
+
+pub fixed int64:HB_MAX_NESTING_LEVEL  = 64i64;
+pub fixed int64:HB_BUFFER_MAX_FACTOR  = 512i64;     // HarfBuzz 15.2.0: length cap = max(65536, 512 * input length)
+pub fixed int64:F2DOT14_ONE           = 16384i64;
+
+#[derive(Copy)] pub struct:FontId      = { int64:i; };
+#[derive(Copy)] pub struct:ShapePlanId = { int64:i; };
+#[derive(Copy)] pub struct:BufferId    = { int64:i; };
+
+pub fixed FontId:NO_FONT            = FontId{ i: 0i64 };
+pub fixed ShapePlanId:NO_SHAPE_PLAN = ShapePlanId{ i: 0i64 };
+pub fixed BufferId:NO_BUFFER        = BufferId{ i: 0i64 };
+
+// OpenType 4-byte big-endian tag constructor (`'G','S','U','B'` -> `0x47535542`).
+pub func:ot_tag = uint32(uint8:a, uint8:b, uint8:c, uint8:d) pure never fails {
+    pass (((a => uint32) << 24u32) | ((b => uint32) << 16u32) | ((c => uint32) << 8u32) | (d => uint32));
+};
+
+// Pure-integer OpenType 1.9.1 `fvar` axis normalization from `Fixed 16.16` user/min/def/max into `F2Dot14` `[-16384, +16384]`.
+// Divides in 16.16 and converts last with `(v + 2) >> 2`, as the OpenType variations overview requires; dividing straight into 2.14
+// is one unit off for some inputs. `avar`, when present, applies to the 16.16 value before the final conversion.
+pub func:normalize_axis_f2dot14 = int64(int64:user_q16, int64:min_q16, int64:def_q16, int64:max_q16) pure never fails {
+    if ((min_q16 > def_q16) || (def_q16 > max_q16)) { pass 0i64; }
+    if ((min_q16 < (0i64 - 2147483648i64)) || (max_q16 > 2147483647i64)) { pass 0i64; }
+    int64:u = is (user_q16 < min_q16) : min_q16 : (is (user_q16 > max_q16) : max_q16 : user_q16);
+    if (u == def_q16) { pass 0i64; }
+    if (u < def_q16) {
+        int64:span = def_q16 - min_q16;
+        if (span <= 0i64) { pass 0i64; }
+        int64:num = (def_q16 - u) * 65536i64;
+        int64:mag = (num + (span >> 1i64)) / span;
+        int64:clamped = is (mag > 65536i64) : 65536i64 : mag;
+        pass (((0i64 - clamped) + 2i64) >> 2i64);
+    }
+    int64:rspan = max_q16 - def_q16;
+    if (rspan <= 0i64) { pass 0i64; }
+    int64:rnum = (u - def_q16) * 65536i64;
+    int64:rmag = (rnum + (rspan >> 1i64)) / rspan;
+    int64:rclamped = is (rmag > 65536i64) : 65536i64 : rmag;
+    pass ((rclamped + 2i64) >> 2i64);
+};
+
+// Pure-integer OpenType `ItemVariationStore` single-axis region scalar in 16.16 `[0, 65536]` (OpenType asks for at least
+// 16 fractional bits); the coordinates are `F2Dot14`.
+pub func:ivs_axis_scalar_q16 = int64(int64:coord, int64:start_c, int64:peak_c, int64:end_c) pure never fails {
+    if ((start_c < (0i64 - 32768i64)) || (end_c > 32768i64) || (peak_c < (0i64 - 32768i64)) || (peak_c > 32768i64)) { pass 0i64; }
+    if ((start_c > peak_c) || (peak_c > end_c)) { pass 65536i64; }
+    if ((start_c < 0i64) && (end_c > 0i64) && (peak_c != 0i64)) { pass 65536i64; }
+    if (peak_c == 0i64) { pass 65536i64; }
+    if ((coord < start_c) || (coord > end_c)) { pass 0i64; }
+    if (coord == peak_c) { pass 65536i64; }
+    if (coord < peak_c) {
+        if (coord <= start_c) { pass 0i64; }
+        int64:dl = peak_c - start_c;
+        if (dl <= 0i64) { pass 0i64; }
+        pass ((((coord - start_c) * 65536i64) + (dl >> 1i64)) / dl);
+    }
+    if (coord >= end_c) { pass 0i64; }
+    int64:dr = end_c - peak_c;
+    if (dr <= 0i64) { pass 0i64; }
+    pass ((((end_c - coord) * 65536i64) + (dr >> 1i64)) / dr);
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    uint32:gsub_tag = raw ot_tag(71u8, 83u8, 85u8, 66u8); // 'GSUB'
+    if (gsub_tag != 1196643650u32) { pass 1i32; }
+    // Weight axis [100, 400, 900] in 16.16: user=650 -> +0.5 -> +8192 in F2Dot14
+    int64:n = raw normalize_axis_f2dot14(650i64 << 16i64, 100i64 << 16i64, 400i64 << 16i64, 900i64 << 16i64);
+    if (n != 8192i64) { pass 2i32; }
+    // Weight 104 -> -0.986667: -64662 in 16.16, -16165 in F2Dot14 (a direct 2.14 division would say -16166)
+    int64:light = raw normalize_axis_f2dot14(104i64 << 16i64, 100i64 << 16i64, 400i64 << 16i64, 900i64 << 16i64);
+    if (light != (0i64 - 16165i64)) { pass 4i32; }
+    int64:s = raw ivs_axis_scalar_q16(8192i64, 0i64, 16384i64, 16384i64);
+    if (s != 32768i64) { pass 3i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
