@@ -5,6 +5,7 @@ mod:wp11_variations;
 // advance of every glyph, all in 32 bits.
 use "../src/sfnt/directory_woff.npk".*;
 use "../src/sfnt/variations.npk".*;
+use "../src/sfnt/outlines_glyf.npk".{glyph_h_advance};
 use "./batch.npk".*;
 use "./veil.npk".*;
 

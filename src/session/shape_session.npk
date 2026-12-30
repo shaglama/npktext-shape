@@ -5,6 +5,7 @@ mod:shape_session;
 pub use "../contracts/errors.npk".*;
 pub use "../contracts/handles.npk".*;
 pub use "../contracts/ot_types.npk".*;
+use "./scratch.npk".*;
 
 fixed int64:SLOTS = 1048576i64;                 // of each kind, 2^20. A handle is its slot and how often that was used before
 fixed int64:LAST_ID = 9223372036853727231i64;   // 2^63 - 1 - 2^20: no number after this one can follow
@@ -60,6 +61,7 @@ pub struct:ShapeSession = {
     List<FontSlot>:fonts;
     sealed int64:free_face;
     sealed int64:free_font;
+    sealed List<GlyfWork>:glyf_works;   // one, unless it is lent
 };
 
 func:no_tables = FaceTables() pure never fails {
@@ -86,12 +88,25 @@ pub func:session_init = ShapeSession(ShapeLimits:lim) never fails {
     l.max_plans = raw bounded(lim.max_plans, SLOTS - 1i64);
     l.max_faces = raw bounded(lim.max_faces, SLOTS - 1i64);
     ShapeSession:s = ShapeSession{ lim: l, held: 0i64, open_faces: 0i64, files: raw list_init::<buffer>(4i64), users: raw list_init::<int64>(4i64),
-                                   faces: raw list_init::<FaceSlot>(4i64), fonts: raw list_init::<FontSlot>(4i64), free_face: 0i64, free_font: 0i64 };
+                                   faces: raw list_init::<FaceSlot>(4i64), fonts: raw list_init::<FontSlot>(4i64), free_face: 0i64, free_font: 0i64,
+                                   glyf_works: raw list_init::<GlyfWork>(1i64) };
     drop list_push(@s.files, buffer_new(0i64));
     drop list_push(@s.users, 0i64);
     drop list_push(@s.faces, raw no_face_slot());
     drop list_push(@s.fonts, raw no_font_slot(NO_FONT));
     pass s;
+};
+
+// --- Memory ----------------------------------------------------------------
+
+// Takes the memory for outlines out of the session. Who has it gives it back.
+pub func:lend_glyf_work = GlyfWork(ShapeSession->:s) never fails {
+    if (s.glyf_works.count == 0i64) { pass (raw glyf_work()); }
+    pass (raw list_swap_remove(@s.glyf_works, 0i64));
+};
+pub func:return_glyf_work = NIL(ShapeSession->:s, move GlyfWork:w) never fails {
+    if (s.glyf_works.count == 0i64) { drop list_push(@s.glyf_works, move(w)); }
+    pass NIL;
 };
 
 // --- Files -----------------------------------------------------------------

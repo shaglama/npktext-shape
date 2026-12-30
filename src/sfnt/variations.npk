@@ -9,7 +9,7 @@ mod:variations;
 pub use "../session/shape_session.npk".*;
 use "../session/sfnt_cursor.npk".*;
 use "../contracts/arrays.npk".{filled};
-use "./metrics_cmap.npk".{HmtxShape, hmtx_shape, h_advance, static_metrics};
+use "./metrics_cmap.npk".{static_metrics};
 
 pub fixed int64:FINE_ONE = 1073741824i64;       // 2^30
 fixed int64:MOST_SUM = 2305843009213693952i64;  // 2^61: a sum that got this far stays there, so that one more fits
@@ -109,7 +109,7 @@ func:map_place = int64(fixed uint8[]:avar, int64:i) never fails {
     pass (is (at <= avar.len) : at : -1i64);
 };
 
-func:clamped = int64(int64:v, int64:least, int64:most) pure never fails { pass (is (v < least) : least : (is (v > most) : most : v)); };
+pub func:clamped = int64(int64:v, int64:least, int64:most) pure never fails { pass (is (v < least) : least : (is (v > most) : most : v)); };
 
 // Takes coordinates in 16.16 through `avar`, whose second version adds differences that depend on all of them, and leaves them in 2.14. A table that isn't
 // whole does nothing.
@@ -329,23 +329,4 @@ pub func:font_metrics = FontMetrics(ShapeSession->:s, FontId:font) {
     fixed uint8[]:file = raw face_file(s, i);
     FontMetrics:m = raw static_metrics(raw table_in(file, t.os2), raw table_in(file, t.hhea), raw table_in(file, t.post), raw table_in(file, t.head), em);
     pass (raw varied_metrics(m, raw table_in(file, t.mvar), s.fonts[k].coords[0i64...s.fonts[k].coords.count]));
-};
-
-// How far a glyph moves the pen, in font units
-pub func:glyph_h_advance = int32(ShapeSession->:s, FontId:font, uint32:glyph) {
-    int64:k = raw font_place(s, font);
-    if (k == 0i64) { fail ShapeStaleHandle; }
-    int64:i = s.fonts[k].face;
-    FaceTables:t = s.faces[i].t;
-    int64:em = s.faces[i].units_per_em;
-    int64:glyphs = s.faces[i].glyphs;
-    fixed uint8[]:file = raw face_file(s, i);
-    fixed uint8[]:hmtx = raw table_in(file, t.hmtx);
-    int64:v = raw h_advance(hmtx, raw hmtx_shape(raw table_in(file, t.hhea), hmtx, glyphs, em), glyph => int64);
-    int64:n = s.fonts[k].coords.count;
-    if ((n > 0i64) && (t.hvar.len > 0i64)) {
-        v = v + (raw rounded(raw advance_delta(raw table_in(file, t.hvar), glyph => int64, s.fonts[k].coords[0i64...n])));
-        if (v < 0i64) { v = 0i64; }
-    }
-    pass (raw saturated(v));
 };

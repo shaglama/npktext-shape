@@ -67,6 +67,17 @@ class Reference:
         library.hb_font_get_glyph_h_advances(self.font, len(glyphs), pointer(glyphs), 4, pointer(out), 4)
         return out
 
+    def outlines(self, first: int, count: int) -> tuple[np.ndarray, np.ndarray]:
+        """Of each glyph how many commands it has, a 0, and for each command its number (move, line, quadratic, cubic, close) and six coordinates;
+        and of all these numbers what they are: 0 a count, 1 the 0, 2 the number of a command, 3 a coordinate"""
+        room = 400 * count
+        while True:
+            out, kinds = np.zeros(room, np.float32), np.zeros(room, np.uint8)
+            n = library.hbx_outlines(self.font, first, count, pointer(out), pointer(kinds), room)
+            if n <= room:
+                return out[:n], kinds[:n]
+            room = n
+
     def metric(self, name: str) -> int | None:
         out = ctypes.c_int()
         return out.value if library.hb_ot_metrics_get_position(self.font, tag(name), ctypes.byref(out)) else None

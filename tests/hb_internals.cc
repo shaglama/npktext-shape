@@ -3,6 +3,7 @@
 #include "hb-buffer.hh"
 #include "hb-unicode.hh"
 #include "hb-ot-layout.hh"
+#include "hb-draw.hh"
 #include "hb-font.hh"
 #include "hb-ot-face.hh"
 #include "hb-ot-cmap-table.hh"
@@ -163,4 +164,55 @@ hbx_kerning (hb_font_t *font, const uint32_t *pairs, unsigned count, int32_t *ou
 {
   for (unsigned i = 0; i < count; i++)
     out[i] = font->face->table.kern->table->get_h_kerning (pairs[2 * i], pairs[2 * i + 1]);
+}
+
+// The outline of a glyph: for each command its number (move, line, quadratic, cubic, close), and six coordinates, both controls and the end, in font units.
+struct recorder_t { float *out; unsigned used, most; };
+static void
+record (void *data, float op, float a, float b, float c, float d, float x, float y)
+{
+  recorder_t *r = (recorder_t *) data;
+  if (r->used + 7 <= r->most)
+  {
+    float all[] = {op, a, b, c, d, x, y};
+    memcpy (r->out + r->used, all, sizeof (all));
+  }
+  r->used += 7;
+}
+static void move_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float x, float y, void *) { record (d, 0, 0, 0, 0, 0, x, y); }
+static void line_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float x, float y, void *) { record (d, 1, 0, 0, 0, 0, x, y); }
+static void quad_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float a, float b, float x, float y, void *) { record (d, 2, a, b, 0, 0, x, y); }
+static void cubic_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float a, float b, float c, float e, float x, float y, void *) { record (d, 3, a, b, c, e, x, y); }
+static void close_path (hb_draw_funcs_t *, void *d, hb_draw_state_t *s, void *) { record (d, 4, 0, 0, 0, 0, s->path_start_x, s->path_start_y); }
+
+// Of `count` glyphs from `first` on: how many commands each has, 0 for one that isn't drawn, a 0, and seven numbers for each command. `kinds` says of every
+// number what it is: 0 a count, 1 the 0, 2 the number of a command, 3 a coordinate. Gives how many numbers there are, which may be more than `most`.
+DOOR unsigned
+hbx_outlines (hb_font_t *font, unsigned first, unsigned count, float *out, uint8_t *kinds, unsigned most)
+{
+  static hb_draw_funcs_t *funcs;
+  if (!funcs)
+  {
+    funcs = hb_draw_funcs_create ();
+    hb_draw_funcs_set_move_to_func (funcs, move_to, nullptr, nullptr);
+    hb_draw_funcs_set_line_to_func (funcs, line_to, nullptr, nullptr);
+    hb_draw_funcs_set_quadratic_to_func (funcs, quad_to, nullptr, nullptr);
+    hb_draw_funcs_set_cubic_to_func (funcs, cubic_to, nullptr, nullptr);
+    hb_draw_funcs_set_close_path_func (funcs, close_path, nullptr, nullptr);
+  }
+  recorder_t r = {out, 0, most};
+  for (unsigned g = first; g < first + count; g++)
+  {
+    unsigned head = r.used;
+    r.used += 2;
+    if (!hb_font_draw_glyph_or_fail (font, g, funcs, &r)) r.used = head + 2;
+    unsigned n = r.used - head - 2;
+    if (r.used > most) continue;
+    out[head] = n / 7;
+    out[head + 1] = 0;
+    kinds[head] = 0;
+    kinds[head + 1] = 1;
+    for (unsigned k = 0; k < n; k++) kinds[head + 2 + k] = k % 7 ? 3 : 2;
+  }
+  return r.used;
 }

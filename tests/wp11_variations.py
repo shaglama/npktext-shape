@@ -53,8 +53,6 @@ def compare(name: str, data: bytes, count: int) -> tuple[int, int, int, int]:
                 assert abs(value - numbers[i]) <= max(1, abs(value) >> 22), (name, place, metric, value, numbers[i])
                 apart += value != numbers[i]
         mine, theirs = have[6 * axes + kept + 14:], reference.advances()
-        if b"HVAR" not in data[:600] and b"gvar" in data[:600]:
-            continue                                    # those advances are in the outlines: wp13_gvar.py
         assert np.abs(mine - theirs).max(initial=0) <= 1, (name, place, np.flatnonzero(np.abs(mine - theirs) > 1)[:5])
         apart += np.count_nonzero(mine != theirs)
         advances += len(mine)

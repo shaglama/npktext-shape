@@ -1,0 +1,38 @@
+mod:scratch;
+
+// Memory that a session keeps between calls, so that not every glyph asks for new one. It is taken out of the session while the bytes of a font are
+// looked at.
+use "../contracts/arrays.npk".{filled};
+
+// A point of an outline. What the flags mean is said in outlines_glyf.npk.
+#[derive(Copy)]
+pub struct:Point = { int64:x; int64:y; uint8:flags; };
+fixed Point:NO_POINT = Point{ x: 0i64, y: 0i64, flags: 0u8 };
+
+// A composite glyph that isn't finished: its record is read at `next`, its components' places and its own four points are in `parts` from `base` on.
+#[derive(Copy)]
+pub struct:Open = { int64:glyph; int64:at; int64:stop; int64:next; int64:first; int64:base; int64:done; int64:child; int64:child_from; };
+fixed Open:NOT_OPEN = Open{ glyph: 0i64, at: 0i64, stop: 0i64, next: 0i64, first: 0i64, base: 0i64, done: 0i64, child: 0i64, child_from: 0i64 };
+
+pub fixed int64:MOST_DEEP = 64i64;              // composites inside of one another
+pub fixed int64:MOST_WORK = 33554432i64;        // for a glyph, about one for each point that is touched
+
+pub struct:GlyfWork = {
+    bool:ok;
+    int64:left;                 // of MOST_WORK
+    int64:count;                // of points
+    int64:part_count;
+    List<Point>:points;
+    List<Point>:parts;
+    List<Point>:moves;          // of one tuple of `gvar`
+    List<Point>:before;         // the points as the font has them
+    List<int64>:shared;         // numbers of points
+    List<int64>:own;
+    List<Open>:open;            // always MOST_DEEP + 1
+};
+
+pub func:glyf_work = GlyfWork() never fails {
+    pass GlyfWork{ ok: true, left: MOST_WORK, count: 0i64, part_count: 0i64, points: raw filled(256i64, NO_POINT), parts: raw filled(64i64, NO_POINT),
+                   moves: raw filled(256i64, NO_POINT), before: raw filled(256i64, NO_POINT), shared: raw filled(256i64, 0i64), own: raw filled(256i64, 0i64),
+                   open: raw filled(MOST_DEEP + 1i64, NOT_OPEN) };
+};
