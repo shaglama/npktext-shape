@@ -1,0 +1,194 @@
+mod:wp16_color;
+
+// Each case is a font file, whose length is the first number, and behind it coordinates, a tag and a value in 16.16 for each.
+//   second number 0: the paint commands of the glyphs from the third number on, as many as the fourth says, with the palette of the fifth. For each glyph
+//     the number of commands, and for each command fourteen 32-bit numbers: op, glyph, colour, whether it is that of the text, alpha, offset, stops,
+//     extend, mode and six of `v`; there are fifteen with a 0 at the end.
+//   1: for each glyph seven numbers: its ColorKind, and the EmbeddedBitmap for the size of the fifth number.
+//   2: the SVG document of the glyph of the third number.
+//   3: the bytes of the file from the third number to the fourth, read in pieces of the fifth.
+//   4: the sine and the cosine of an angle with 30 bits, for each 16.16 that the coordinates' values are.
+use "../src/sfnt/directory_woff.npk".*;
+use "../src/sfnt/variations.npk".*;
+use "../src/sfnt/color_emoji.npk".*;
+use "../src/session/scratch.npk".*;
+use "../src/contracts/outline_paint_sink.npk".*;
+use "../src/contracts/ext_ports.npk".{Packing};
+use "../src/contracts/arrays.npk".{filled};
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+struct:Out = { buffer:bytes; int64:n; };
+
+func:put = NIL(Out->:o, int64:v) never fails {
+    if (o.n + 4i64 > o.bytes.len) {
+        buffer:more = buffer_new(2i64 * o.bytes.len);
+        int64:k = 0i64;
+        while (k < o.n) decreases (o.n - k) { more[k] = o.bytes[k]; k = k + 1i64; }
+        o.bytes = move(more);
+    }
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { o.bytes[o.n + i] = (v >> (8i64 * i)) =>! uint8; i = i + 1i64; }
+    o.n = o.n + 4i64;
+    pass NIL;
+};
+
+func:word = int64(fixed uint8[]:b, int64:at) never fails {
+    pass ((b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64));
+};
+
+func:paints = NIL(ShapeSession->:s, FontId:font, int64:glyphs, Case:c, Out->:o) {
+    List<ColorPaintCmd>:cmds = raw filled(1000i64, raw paint_cmd(PaintOp.Solid));
+    int64:g = c.n[2i64];
+    int64:stop = g + c.n[3i64];
+    if (stop > glyphs) { stop = glyphs; }
+    while (g < stop) decreases (stop - g) {
+        int64:n = relay glyph_paint(s, font, g =>! uint32, c.n[4i64] =>! uint16, cmds[0i64...cmds.count]);
+        if (n > cmds.count) {
+            cmds = raw filled(n, raw paint_cmd(PaintOp.Solid));
+            n = relay glyph_paint(s, font, g =>! uint32, c.n[4i64] =>! uint16, cmds[0i64...cmds.count]);
+        }
+        drop put(o, n);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            ColorPaintCmd:k = cmds[i];
+            drop put(o, (k.op =>! int32) => int64); drop put(o, k.glyph_id => int64); drop put(o, k.rgba => int64); drop put(o, is (k.foreground) : 1i64 : 0i64);
+            drop put(o, k.alpha => int64); drop put(o, k.offset => int64); drop put(o, k.stops => int64); drop put(o, (k.extend =>! int32) => int64);
+            drop put(o, (k.mode =>! int32) => int64);
+            int64:j = 0i64;
+            while (j < 6i64) decreases (6i64 - j) { drop put(o, k.v[j] => int64); j = j + 1i64; }
+            i = i + 1i64;
+        }
+        g = g + 1i64;
+    }
+    pass NIL;
+};
+
+func:pictures = NIL(ShapeSession->:s, FaceId:id, int64:glyphs, Case:c, Out->:o) {
+    uint32:g = 0u32;
+    while ((g => int64) < glyphs) decreases (glyphs - (g => int64)) {
+        EmbeddedBitmap:b = relay glyph_bitmap(s, id, g, c.n[4i64] =>! int32);
+        drop put(o, ((relay glyph_color_kind(s, id, g)) =>! int32) => int64);
+        drop put(o, b.byte_lo); drop put(o, b.byte_hi); drop put(o, (b.format =>! int32) => int64); drop put(o, b.ppem => int64);
+        drop put(o, b.origin_x => int64); drop put(o, b.origin_y => int64);
+        g = g + 1u32;
+    }
+    pass NIL;
+};
+
+func:one = NIL(fixed uint8[]:bytes, Case:c) {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    int64:n = c.n[0i64];
+    Out:o = Out{ bytes: buffer_new(1048576i64), n: 0i64 };
+    int64:at = c.from + n;
+    if (c.n[1i64] == 4i64) {
+        while (at < c.to) decreases (c.to - at) {
+            Turn:t = raw turn_of((raw word(bytes, at)) << 14i64);
+            drop put(@o, t.sin); drop put(@o, t.cos);
+            at = at + 4i64;
+        }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        pass NIL;
+    }
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = bytes[c.from + i]; i = i + 1i64; }
+    FaceId:id = relay face_open(@s, move(own), 0i32);
+    List<VariationAxisCoord>:wanted = raw list_init::<VariationAxisCoord>(8i64);
+    while (at < c.to) decreases (c.to - at) {
+        drop list_push(@wanted, VariationAxisCoord{ axis_tag: (raw word(bytes, at)) =>! uint32, value_q16: (raw word(bytes, at + 4i64)) =>! int32 });
+        at = at + 8i64;
+    }
+    FontId:font = relay font_create(@s, id, wanted[0i64...wanted.count]);
+    int64:glyphs = s.faces[raw face_place(@s, id)].glyphs;
+    if (c.n[1i64] == 0i64) { relay paints(@s, font, glyphs, c, @o); }
+    if (c.n[1i64] == 1i64) { relay pictures(@s, id, glyphs, c, @o); }
+    if (c.n[1i64] == 2i64) {
+        int64:size = relay glyph_svg_document(@s, id, c.n[2i64] =>! uint32, o.bytes[0i64...0i64]);
+        if (size > o.bytes.len) { o.bytes = buffer_new(size); }
+        o.n = relay glyph_svg_document(@s, id, c.n[2i64] =>! uint32, o.bytes[0i64...o.bytes.len]);
+        if ((o.n != size) && (size > 0i64) && (o.n != 0i64)) { fail ShapeBadRange; }
+    }
+    if (c.n[1i64] == 3i64) {
+        int64:lo = c.n[2i64];
+        o.bytes = buffer_new(c.n[3i64] - lo + 1i64);
+        while (lo < c.n[3i64]) decreases (c.n[3i64] - lo) {
+            int64:k = relay face_bytes(@s, id, lo, c.n[3i64], o.bytes[o.n...(is (o.n + c.n[4i64] < o.bytes.len) : (o.n + c.n[4i64]) : o.bytes.len)]);
+            if (k == 0i64) { fail ShapeBadRange; }
+            lo = lo + k;
+            o.n = o.n + k;
+        }
+    }
+    drop answer(glyphs, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// --- For NIKOS: any tables ---------------------------------------------------
+
+fixed int64:SOME = 1000i64;
+
+pub func:unpack_model = bool(Packing:how, fixed uint8[]:src, int64:from, int64:packed, uint8[]:dst, int64:at, int64:len) never fails {
+    int64:i = raw veil_int(0i64, 0i64, SOME);
+    if (i < dst.len) { dst[i] = 7u8; }
+    pass (i > 5i64);
+};
+
+func:paint_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    int32[4]:coords = [1i32, 2i32, 3i32, 4i32];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { coords[i] = (raw veil_int(5i64, -16384i64, 16384i64)) =>! int32; i = i + 1i64; }
+    PaintWork:w = raw paint_work();
+    List<ColorPaintCmd>:cmds = raw filled(100i64, raw paint_cmd(PaintOp.Solid));
+    int64:n = raw paint_commands(@w, t[0i64...SOME], t[0i64...SOME], raw veil_int(0i64, 0i64, 65535i64), coords[0i64...4i64], raw veil_int(5i64, 0i64, 65535i64), cmds[0i64...100i64]);
+    if (n == 77i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:picture_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    int64:g = raw veil_int(5i64, 0i64, 65535i64);
+    EmbeddedBitmap:p = raw find_picture(t[0i64...SOME], t[0i64...SOME], t[0i64...SOME], 1000i64, g, raw veil_int(5i64, 0i64, 300i64));
+    EmbeddedBitmap:q = raw find_picture(t[0i64...0i64], t[0i64...SOME], t[0i64...SOME], 1000i64, g, raw veil_int(5i64, 0i64, 300i64));
+    buffer:out = buffer_new(300i64);
+    int64:n = raw svg_text(t[0i64...SOME], raw svg_range(t[0i64...SOME], g), 5000i64, out[0i64...300i64]);
+    if ((n == 77i64) && (p.byte_lo == q.byte_hi)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        Result<NIL>:r = one(file.bytes[0i64...file.bytes.len], c);
+        if (r.is_error) { drop answer(-1i64, 0i64, 0i64, 0i64, file.bytes[0i64...0i64]); }
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -4,6 +4,7 @@
 #include "hb-unicode.hh"
 #include "hb-ot-layout.hh"
 #include "hb-draw.hh"
+#include "hb-paint.hh"
 #include "hb-font.hh"
 #include "hb-ot-face.hh"
 #include "hb-ot-cmap-table.hh"
@@ -224,4 +225,96 @@ hbx_outlines (hb_font_t *font, unsigned first, unsigned count, bool tidy, float 
     for (unsigned k = 0; k < n; k++) kinds[head + 2 + k] = k % 7 ? 3 : 2;
   }
   return r.used;
+}
+
+// How a glyph with colours is painted. For each command fourteen numbers: what it is, in the order of PaintOp in outline_paint_sink.npk; the glyph; the
+// colour with red in the highest byte, its alpha times that of the paint; whether it is the colour of the text; the offset of a stop; the number of stops; how
+// a gradient goes on; the mode of a layer; and six numbers. Transforms that change nothing are left out.
+struct paint_recorder_t { double *out; unsigned used, most; hb_vector_t<bool> skipped; };
+static double *
+paint_record (void *data, int op)
+{
+  static double nowhere[14];
+  paint_recorder_t *r = (paint_recorder_t *) data;
+  double *at = r->used + 14 <= r->most ? r->out + r->used : nowhere;
+  memset (at, 0, 14 * sizeof (double));
+  at[0] = op;
+  r->used += 14;
+  return at;
+}
+static void
+paint_transform (hb_paint_funcs_t *, void *d, float xx, float yx, float xy, float yy, float dx, float dy, void *)
+{
+  bool plain = xx == 1 && yx == 0 && xy == 0 && yy == 1 && dx == 0 && dy == 0;
+  ((paint_recorder_t *) d)->skipped.push (plain);
+  if (plain) return;
+  double *at = paint_record (d, 0);
+  at[8] = xx; at[9] = yx; at[10] = xy; at[11] = yy; at[12] = dx; at[13] = dy;
+}
+static void paint_pop_transform (hb_paint_funcs_t *, void *d, void *) { if (!((paint_recorder_t *) d)->skipped.pop ()) paint_record (d, 1); }
+static void paint_clip_glyph (hb_paint_funcs_t *, void *d, hb_codepoint_t glyph, hb_font_t *, void *) { paint_record (d, 2)[1] = glyph; }
+static void
+paint_clip_box (hb_paint_funcs_t *, void *d, float x0, float y0, float x1, float y1, void *)
+{ double *at = paint_record (d, 3); at[8] = x0; at[9] = y0; at[10] = x1; at[11] = y1; }
+static void paint_pop_clip (hb_paint_funcs_t *, void *d, void *) { paint_record (d, 4); }
+static void paint_push_group (hb_paint_funcs_t *, void *d, hb_paint_composite_mode_t mode, void *) { paint_record (d, 5)[7] = mode; }
+static void paint_pop_group (hb_paint_funcs_t *, void *d, hb_paint_composite_mode_t mode, void *) { paint_record (d, 6)[7] = mode; }
+static void
+paint_set_color (double *at, hb_bool_t text, hb_color_t c)
+{
+  at[2] = (double) ((unsigned) hb_color_get_red (c) << 24 | hb_color_get_green (c) << 16 | hb_color_get_blue (c) << 8 | hb_color_get_alpha (c));
+  at[3] = text;
+}
+static void paint_color (hb_paint_funcs_t *, void *d, hb_bool_t text, hb_color_t c, void *) { paint_set_color (paint_record (d, 7), text, c); }
+static double *
+paint_gradient (void *d, int op, hb_color_line_t *line)
+{
+  double *at = paint_record (d, op);
+  unsigned n = hb_color_line_get_color_stops (line, 0, nullptr, nullptr);
+  at[5] = n;
+  at[6] = hb_color_line_get_extend (line);
+  for (unsigned i = 0; i < n; i++)
+  {
+    unsigned one = 1;
+    hb_color_stop_t stop;
+    hb_color_line_get_color_stops (line, i, &one, &stop);
+    double *s = paint_record (d, 11);
+    paint_set_color (s, stop.is_foreground, stop.color);
+    s[4] = stop.offset;
+  }
+  return at;
+}
+static void
+paint_linear (hb_paint_funcs_t *, void *d, hb_color_line_t *line, float x0, float y0, float x1, float y1, float x2, float y2, void *)
+{ double *at = paint_gradient (d, 8, line); at[8] = x0; at[9] = y0; at[10] = x1; at[11] = y1; at[12] = x2; at[13] = y2; }
+static void
+paint_radial (hb_paint_funcs_t *, void *d, hb_color_line_t *line, float x0, float y0, float r0, float x1, float y1, float r1, void *)
+{ double *at = paint_gradient (d, 9, line); at[8] = x0; at[9] = y0; at[10] = r0; at[11] = x1; at[12] = y1; at[13] = r1; }
+static void
+paint_sweep (hb_paint_funcs_t *, void *d, hb_color_line_t *line, float x0, float y0, float a0, float a1, void *)
+{ double *at = paint_gradient (d, 10, line); at[8] = x0; at[9] = y0; at[10] = a0 / HB_PI; at[11] = a1 / HB_PI; }
+
+DOOR unsigned
+hbx_paint (hb_font_t *font, hb_codepoint_t glyph, unsigned palette, uint32_t text, double *out, unsigned most)
+{
+  static hb_paint_funcs_t *funcs;
+  if (!funcs)
+  {
+    funcs = hb_paint_funcs_create ();
+    hb_paint_funcs_set_push_transform_func (funcs, paint_transform, nullptr, nullptr);
+    hb_paint_funcs_set_pop_transform_func (funcs, paint_pop_transform, nullptr, nullptr);
+    hb_paint_funcs_set_push_clip_glyph_func (funcs, paint_clip_glyph, nullptr, nullptr);
+    hb_paint_funcs_set_push_clip_rectangle_func (funcs, paint_clip_box, nullptr, nullptr);
+    hb_paint_funcs_set_pop_clip_func (funcs, paint_pop_clip, nullptr, nullptr);
+    hb_paint_funcs_set_push_group_for_func (funcs, paint_push_group, nullptr, nullptr);
+    hb_paint_funcs_set_pop_group_func (funcs, paint_pop_group, nullptr, nullptr);
+    hb_paint_funcs_set_color_func (funcs, paint_color, nullptr, nullptr);
+    hb_paint_funcs_set_linear_gradient_func (funcs, paint_linear, nullptr, nullptr);
+    hb_paint_funcs_set_radial_gradient_func (funcs, paint_radial, nullptr, nullptr);
+    hb_paint_funcs_set_sweep_gradient_func (funcs, paint_sweep, nullptr, nullptr);
+  }
+  paint_recorder_t r = {out, 0, most, {}};
+  hb_color_t color = HB_COLOR (text >> 8 & 255, text >> 16 & 255, text >> 24, text & 255);
+  if (!hb_font_paint_glyph_or_fail (font, glyph, funcs, &r, palette, color)) return 0;
+  return r.used / 14;
 }

@@ -1,0 +1,585 @@
+mod:color_emoji;
+
+// Glyphs with colours: layers and paint graphs of `COLR` with the palettes of `CPAL`, documents of `SVG `, and the pictures of `CBDT` and `sbix`.
+// Nothing is drawn here. A paint graph becomes a list of commands, and a picture is a range of bytes of the font file.
+use "../session/sfnt_cursor.npk".*;
+use "../session/shape_session.npk".*;
+use "../session/scratch.npk".*;
+use "../contracts/outline_paint_sink.npk".*;
+use "../contracts/ext_ports.npk".{Packing, unpack};
+use "./variations.npk".{FINE_ONE, clamped, rounded, delta_at, index_of};
+
+fixed int64:MOST_PAINTS = 16384i64;
+fixed int64:DEEPEST_PAINT = 64i64;
+fixed int64:NO_VARIATION = 4294967295i64;
+
+// --- Palettes --------------------------------------------------------------
+
+// A colour with red in the highest byte. A palette that isn't there is the first one, and a colour that isn't there can't be seen.
+pub func:palette_color = uint32(fixed uint8[]:cpal, int64:palette, int64:i) never fails {
+    int64:palettes = raw u16_at(cpal, 4i64);
+    if ((palettes == 0i64) || (i >= (raw u16_at(cpal, 2i64)))) { pass 0u32; }
+    int64:k = (raw u16_at(cpal, 12i64 + (is (palette < palettes) : palette : 0i64) * 2i64)) + i;
+    if (k >= (raw u16_at(cpal, 6i64))) { pass 0u32; }
+    int64:at = (raw u32_at(cpal, 8i64)) + k * 4i64;         // blue, green, red, alpha
+    pass ((((raw u8_at(cpal, at + 2i64)) << 24i64) | ((raw u8_at(cpal, at + 1i64)) << 16i64) | ((raw u8_at(cpal, at)) << 8i64) | (raw u8_at(cpal, at + 3i64))) =>! uint32);
+};
+
+// --- Angles ----------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Turn = { int64:sin; int64:cos; };        // 30 bits behind the point
+
+func:fine = int64(int64:a, int64:b) pure never fails { pass ((a * b + 536870912i64) >> 30i64); };
+
+// An angle in half turns, with 30 bits behind the point. The series of sine and cosine, up to an eighth of a turn on both sides of the nearest axis.
+pub func:turn_of = Turn(int64:half_turns) never fails {
+    int64:a = half_turns & (2i64 * FINE_ONE - 1i64);
+    int64:quarter = (a + (FINE_ONE >> 2i64)) >> 29i64;
+    int64:x = raw fine(a - (quarter << 29i64), 3373259426i64);         // times pi
+    int64:q = raw fine(x, x);
+    int64:s = FINE_ONE - (raw fine(q, 14913081i64));                   // 1/72, and so on: each is 1 / (n (n + 1))
+    s = FINE_ONE - (raw fine(raw fine(q, 25565282i64), s));
+    s = FINE_ONE - (raw fine(raw fine(q, 53687091i64), s));
+    s = raw fine(x, FINE_ONE - (raw fine(raw fine(q, 178956971i64), s)));
+    int64:c = FINE_ONE - (raw fine(q, 11930465i64));
+    c = FINE_ONE - (raw fine(raw fine(q, 19173961i64), c));
+    c = FINE_ONE - (raw fine(raw fine(q, 35791394i64), c));
+    c = FINE_ONE - (raw fine(raw fine(q, 89478485i64), c));
+    c = FINE_ONE - (raw fine(raw fine(q, 536870912i64), c));
+    quarter = quarter & 3i64;
+    if (quarter == 0i64) { pass Turn{ sin: s, cos: c }; }
+    if (quarter == 1i64) { pass Turn{ sin: c, cos: 0i64 - s }; }
+    if (quarter == 2i64) { pass Turn{ sin: 0i64 - s, cos: 0i64 - c }; }
+    pass Turn{ sin: 0i64 - c, cos: s };
+};
+
+// The tangent in 16.16. Upright it is as large as a number gets.
+func:slope = int64(int64:half_turns) never fails {
+    Turn:t = raw turn_of(half_turns);
+    if ((t.cos < 16i64) && (t.cos > -16i64)) { pass (is (t.sin < 0i64) : -2147483647i64 : 2147483647i64); }
+    int64:n = t.sin * 65536i64;
+    pass (is (t.cos > 0i64) : (n / t.cos) : ((0i64 - n) / (0i64 - t.cos)));
+};
+
+// --- COLR ------------------------------------------------------------------
+
+// What moves with the coordinates of a variable font: number i of those that begin at `base`, with 30 bits behind the point.
+func:moved_by = int64(fixed uint8[]:colr, int64:base, int64:i, fixed int32[]:coords) never fails {
+    if ((base == NO_VARIATION) || (base + i >= NO_VARIATION) || (coords.len == 0i64)) { pass 0i64; }
+    int64:map = raw u32_at(colr, 26i64);
+    int64:store = raw u32_at(colr, 30i64);
+    if (store == 0i64) { pass 0i64; }
+    pass (raw delta_at(colr, store, is (map > 0i64) : (raw index_of(colr, map, base + i)) : (base + i), coords));
+};
+
+func:short = int32(int64:v) pure never fails { pass (raw saturated(v)); };
+
+// Numbers of a paint, in 16.16: a length in font units, and a fraction in 2.14.
+func:length_at = int32(fixed uint8[]:t, int64:at, int64:base, int64:i, fixed int32[]:coords) never fails {
+    pass (raw short(((raw i16_at(t, at)) << 16i64) + (((raw moved_by(t, base, i, coords)) + 8192i64) >> 14i64)));
+};
+func:fraction_at = int64(fixed uint8[]:t, int64:at, int64:base, int64:i, fixed int32[]:coords) never fails {
+    pass (((raw i16_at(t, at)) << 2i64) + (((raw moved_by(t, base, i, coords)) + 134217728i64) >> 28i64));
+};
+
+func:put_paint = NIL(PaintWork->:w, ColorPaintCmd[]:out, ColorPaintCmd:c) never fails {
+    if ((w.commands >= 0i64) && (w.commands < out.len)) { out[w.commands] = c; }
+    w.commands = w.commands + 1i64;
+    pass NIL;
+};
+func:put_plain = NIL(PaintWork->:w, ColorPaintCmd[]:out, PaintOp:op) never fails { drop put_paint(w, out, raw paint_cmd(op)); pass NIL; };
+
+func:push_task = NIL(PaintWork->:w, TaskKind:kind, int64:at, int64:stop, int64:deep) never fails {
+    if ((w.count < 0i64) || (w.count >= w.tasks.count)) { w.ok = false; pass NIL; }
+    w.tasks[w.count] = PaintTask{ kind: kind, at: at, stop: stop, deep: deep };
+    w.count = w.count + 1i64;
+    pass NIL;
+};
+
+func:colored = ColorPaintCmd(PaintOp:op, fixed uint8[]:cpal, int64:palette, int64:entry, int64:alpha) never fails {
+    ColorPaintCmd:c = raw paint_cmd(op);
+    c.foreground = (entry == 65535i64);
+    if (!c.foreground) { c.rgba = raw palette_color(cpal, palette, entry); }
+    c.alpha = (raw clamped((alpha + 2i64) >> 2i64, 0i64, 16384i64)) =>! int32;
+    pass c;
+};
+
+// The paint record of a glyph, or 0.
+func:paint_of = int64(fixed uint8[]:colr, int64:glyph) never fails {
+    int64:list = raw u32_at(colr, 14i64);
+    if (((raw u16_at(colr, 0i64)) < 1i64) || (colr.len < 34i64) || (list == 0i64)) { pass 0i64; }
+    int64:i = raw find_u16(colr, list + 4i64, raw u32_at(colr, list), 6i64, glyph);
+    if (i < 0i64) { pass 0i64; }
+    int64:at = raw u32_at(colr, list + 6i64 + i * 6i64);
+    pass (is (at == 0i64) : 0i64 : (list + at));
+};
+
+// The layers of a glyph of the first version, or none: the place of the first one, and how many there are.
+func:layers_of = TableRange(fixed uint8[]:colr, int64:glyph) never fails {
+    int64:base = raw u32_at(colr, 4i64);
+    int64:i = raw find_u16(colr, base, raw u16_at(colr, 2i64), 6i64, glyph);
+    if ((i < 0i64) || (base == 0i64)) { pass NO_TABLE; }
+    int64:first = raw u16_at(colr, base + i * 6i64 + 2i64);
+    int64:n = raw u16_at(colr, base + i * 6i64 + 4i64);
+    int64:all = raw u16_at(colr, 12i64);
+    if (first >= all) { pass NO_TABLE; }
+    pass TableRange{ at: (raw u32_at(colr, 8i64)) + first * 4i64, len: is (n > all - first) : (all - first) : n };
+};
+
+// Cuts by the box of a glyph, when it has one.
+func:clip_to_box = bool(PaintWork->:w, ColorPaintCmd[]:out, fixed uint8[]:colr, int64:glyph, fixed int32[]:coords) never fails {
+    int64:list = raw u32_at(colr, 22i64);
+    if ((list == 0i64) || ((raw u8_at(colr, list)) != 1i64)) { pass false; }
+    int64:i = raw find_range16(colr, list + 5i64, raw u32_at(colr, list + 1i64), 7i64, glyph);
+    if (i < 0i64) { pass false; }
+    int64:box = list + (raw u24_at(colr, list + 9i64 + i * 7i64));
+    int64:format = raw u8_at(colr, box);
+    if ((format != 1i64) && (format != 2i64)) { pass false; }
+    int64:base = is (format == 2i64) : (raw u32_at(colr, box + 9i64)) : NO_VARIATION;
+    ColorPaintCmd:c = raw paint_cmd(PaintOp.PushClipBox);
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        int64:d = raw moved_by(colr, base, k, coords);              // outwards to whole units
+        d = is (k < 2i64) : (d >> 30i64) : ((d + FINE_ONE - 1i64) >> 30i64);
+        c.v[k] = raw short(((raw i16_at(colr, box + 1i64 + k * 2i64)) + d) << 16i64);
+        k = k + 1i64;
+    }
+    drop put_paint(w, out, c);
+    pass true;
+};
+
+fixed CompositeMode[28]:MODES = [
+    CompositeMode.Clear, CompositeMode.Src, CompositeMode.Dest, CompositeMode.SrcOver, CompositeMode.DestOver, CompositeMode.SrcIn, CompositeMode.DestIn,
+    CompositeMode.SrcOut, CompositeMode.DestOut, CompositeMode.SrcAtop, CompositeMode.DestAtop, CompositeMode.Xor, CompositeMode.Plus, CompositeMode.Screen,
+    CompositeMode.Overlay, CompositeMode.Darken, CompositeMode.Lighten, CompositeMode.ColorDodge, CompositeMode.ColorBurn, CompositeMode.HardLight,
+    CompositeMode.SoftLight, CompositeMode.Difference, CompositeMode.Exclusion, CompositeMode.Multiply, CompositeMode.HslHue, CompositeMode.HslSaturation,
+    CompositeMode.HslColor, CompositeMode.HslLuminosity
+];
+func:mode_of = CompositeMode(int64:v) never fails { pass (is ((v >= 0i64) && (v < 28i64)) : MODES[v] : CompositeMode.Clear); };
+
+func:put_layer = NIL(PaintWork->:w, ColorPaintCmd[]:out, PaintOp:op, int64:mode) never fails {
+    ColorPaintCmd:c = raw paint_cmd(op);
+    c.mode = raw mode_of(mode);
+    drop put_paint(w, out, c);
+    pass NIL;
+};
+
+// A gradient and its stops
+func:put_gradient = NIL(PaintWork->:w, ColorPaintCmd[]:out, fixed uint8[]:colr, fixed uint8[]:cpal, int64:palette, int64:at, bool:varying, fixed int32[]:coords) never fails {
+    int64:format = raw u8_at(colr, at);
+    ColorPaintCmd:c = raw paint_cmd(is (format < 6i64) : PaintOp.Linear : (is (format < 8i64) : PaintOp.Radial : PaintOp.Sweep));
+    int64:n = is (format < 8i64) : 6i64 : 4i64;
+    int64:base = is (varying) : (raw u32_at(colr, at + 4i64 + n * 2i64)) : NO_VARIATION;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:p = at + 4i64 + k * 2i64;
+        if ((format >= 8i64) && (k > 1i64)) { c.v[k] = raw short((raw fraction_at(colr, p, base, k, coords)) + 65536i64); }        // half a turn on
+        else if ((format < 8i64) && (format > 5i64) && ((k == 2i64) || (k == 5i64))) {      // a radius has no sign
+            c.v[k] = raw short(((raw u16_at(colr, p)) << 16i64) + (((raw moved_by(colr, base, k, coords)) + 8192i64) >> 14i64));
+        }
+        else { c.v[k] = raw length_at(colr, p, base, k, coords); }
+        k = k + 1i64;
+    }
+    int64:line = at + (raw u24_at(colr, at + 1i64));
+    int64:extend = raw u8_at(colr, line);
+    c.extend = is (extend == 1i64) : GradientExtend.Repeat : (is (extend == 2i64) : GradientExtend.Reflect : GradientExtend.Pad);
+    int64:size = is (varying) : 10i64 : 6i64;
+    int64:stops = raw records_there(colr, line + 3i64, raw u16_at(colr, line + 1i64), size);
+    c.stops = stops =>! int32;
+    drop put_paint(w, out, c);
+    w.left = w.left - (stops >> 4i64);
+    k = 0i64;
+    while (k < stops) decreases (stops - k) {
+        int64:p = line + 3i64 + k * size;
+        int64:own = is (varying) : (raw u32_at(colr, p + 6i64)) : NO_VARIATION;
+        ColorPaintCmd:s = raw colored(PaintOp.Stop, cpal, palette, raw u16_at(colr, p + 2i64), raw fraction_at(colr, p + 4i64, own, 1i64, coords));
+        s.offset = raw short(raw fraction_at(colr, p, own, 0i64, coords));
+        drop put_paint(w, out, s);
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// The transform of a paint that has one, in 16.16: how it is written depends on the format.
+func:put_transform = NIL(PaintWork->:w, ColorPaintCmd[]:out, fixed uint8[]:colr, int64:at, int64:format, bool:varying, fixed int32[]:coords) never fails {
+    ColorPaintCmd:c = raw paint_cmd(PaintOp.PushTransform);
+    int64:xx = 65536i64;
+    int64:yx = 0i64;
+    int64:xy = 0i64;
+    int64:yy = 65536i64;
+    int64:p = at + 4i64;
+    if (format == 12i64) {
+        int64:m = at + (raw u24_at(colr, at + 4i64));
+        int64:base = is (varying) : (raw u32_at(colr, m + 24i64)) : NO_VARIATION;
+        int64:k = 0i64;
+        while (k < 6i64) decreases (6i64 - k) {
+            c.v[k] = raw short((raw i32_at(colr, m + k * 4i64)) + (raw rounded(raw moved_by(colr, base, k, coords))));
+            k = k + 1i64;
+        }
+        drop put_paint(w, out, c);
+        pass NIL;
+    }
+    // Numbers of the transform itself, and then a centre, for every second format
+    int64:own = is ((format == 14i64) || (format == 16i64) || (format == 18i64) || (format == 28i64) || (format == 30i64)) : 2i64 : 1i64;
+    bool:centered = (format == 18i64) || (format == 22i64) || (format == 26i64) || (format == 30i64);
+    int64:base = is (varying) : (raw u32_at(colr, p + own * 2i64 + (is (centered) : 4i64 : 0i64))) : NO_VARIATION;
+    if (format == 14i64) {
+        c.v = [65536i32, 0i32, 0i32, 65536i32, raw length_at(colr, p, base, 0i64, coords), raw length_at(colr, p + 2i64, base, 1i64, coords)];
+        drop put_paint(w, out, c);
+        pass NIL;
+    }
+    int64:a = raw fraction_at(colr, p, base, 0i64, coords);
+    int64:b = is (own == 2i64) : (raw fraction_at(colr, p + 2i64, base, 1i64, coords)) : a;
+    if (format < 24i64) { xx = a; yy = b; }
+    else if (format < 28i64) {
+        Turn:t = raw turn_of(a << 14i64);
+        xx = (t.cos + 8192i64) >> 14i64;
+        yx = (t.sin + 8192i64) >> 14i64;
+        xy = 0i64 - yx;
+        yy = xx;
+    } else {
+        xy = raw slope(0i64 - (a << 14i64));
+        yx = raw slope(b << 14i64);
+    }
+    int64:x = 0i64;
+    int64:y = 0i64;
+    if (centered) {
+        x = (raw length_at(colr, p + own * 2i64, base, own, coords)) => int64;
+        y = (raw length_at(colr, p + own * 2i64 + 2i64, base, own + 1i64, coords)) => int64;
+    }
+    int64:dx = x - (((raw saturated(xx)) => int64) * (x >> 8i64) + ((raw saturated(xy)) => int64) * (y >> 8i64) + 128i64 >> 8i64);
+    int64:dy = y - (((raw saturated(yx)) => int64) * (x >> 8i64) + ((raw saturated(yy)) => int64) * (y >> 8i64) + 128i64 >> 8i64);
+    c.v = [raw short(xx), raw short(yx), raw short(xy), raw short(yy), raw short(dx), raw short(dy)];
+    drop put_paint(w, out, c);
+    pass NIL;
+};
+
+// One paint: what it draws itself, and tasks for the paints that it is made of, the last one first.
+func:paint = NIL(PaintWork->:w, ColorPaintCmd[]:out, fixed uint8[]:colr, fixed uint8[]:cpal, int64:palette, fixed int32[]:coords, int64:at, int64:deep) never fails {
+    w.left = w.left - 1i64;
+    if ((deep >= DEEPEST_PAINT) || (w.left < 0i64)) { w.ok = false; pass NIL; }
+    int64:format = raw u8_at(colr, at);
+    if (format == 1i64) {
+        int64:first = raw u32_at(colr, at + 2i64);
+        drop push_task(w, TaskKind.Layers, first, first + (raw u8_at(colr, at + 1i64)), deep + 1i64);
+        pass NIL;
+    }
+    if (format == 10i64) {
+        ColorPaintCmd:c = raw paint_cmd(PaintOp.PushClipGlyph);
+        c.glyph_id = (raw u16_at(colr, at + 4i64)) =>! uint32;
+        drop put_paint(w, out, c);
+        drop push_task(w, TaskKind.PopClip, 0i64, 0i64, 0i64);
+        drop push_task(w, TaskKind.Paint, at + (raw u24_at(colr, at + 1i64)), 0i64, deep + 1i64);
+        pass NIL;
+    }
+    if (format == 11i64) {
+        int64:glyph = raw u16_at(colr, at + 1i64);
+        int64:other = raw paint_of(colr, glyph);
+        if (raw clip_to_box(w, out, colr, glyph, coords)) { drop push_task(w, TaskKind.PopClip, 0i64, 0i64, 0i64); }
+        if (other > 0i64) { drop push_task(w, TaskKind.Paint, other, 0i64, deep + 1i64); }
+        pass NIL;
+    }
+    if (format == 32i64) {
+        drop put_layer(w, out, PaintOp.PushLayer, 3i64);
+        int64:mode = raw u8_at(colr, at + 4i64);
+        drop push_task(w, TaskKind.PopLayer, 3i64, 0i64, 0i64);
+        drop push_task(w, TaskKind.PopLayer, mode, 0i64, 0i64);
+        drop push_task(w, TaskKind.Paint, at + (raw u24_at(colr, at + 1i64)), 0i64, deep + 1i64);
+        drop push_task(w, TaskKind.PushLayer, mode, 0i64, 0i64);
+        drop push_task(w, TaskKind.Paint, at + (raw u24_at(colr, at + 5i64)), 0i64, deep + 1i64);
+        pass NIL;
+    }
+    // From here on every odd format is the one before it in a variable font.
+    if ((format < 2i64) || (format > 31i64)) { pass NIL; }
+    bool:varying = is (format < 10i64) : ((format & 1i64) == 1i64) : ((format & 1i64) == 1i64);
+    if (format < 4i64) {
+        int64:base = is (varying) : (raw u32_at(colr, at + 5i64)) : NO_VARIATION;
+        drop put_paint(w, out, raw colored(PaintOp.Solid, cpal, palette, raw u16_at(colr, at + 1i64), raw fraction_at(colr, at + 3i64, base, 0i64, coords)));
+        pass NIL;
+    }
+    if (format < 10i64) { drop put_gradient(w, out, colr, cpal, palette, at, varying, coords); pass NIL; }
+    drop put_transform(w, out, colr, at, format & 62i64, varying, coords);
+    drop push_task(w, TaskKind.PopTransform, 0i64, 0i64, 0i64);
+    drop push_task(w, TaskKind.Paint, at + (raw u24_at(colr, at + 1i64)), 0i64, deep + 1i64);
+    pass NIL;
+};
+
+// Whether the commands stay inside of some clip. A glyph that would fill everything isn't drawn.
+func:is_bounded = bool(PaintWork->:w, fixed ColorPaintCmd[]:cmds) never fails {
+    int64:clips = 0i64;
+    int64:layers = 0i64;
+    bool:bounded = true;
+    int64:i = 0i64;
+    while (i < cmds.len) decreases (cmds.len - i) {
+        PaintOp:op = cmds[i].op;
+        if ((op == PaintOp.PushClipGlyph) || (op == PaintOp.PushClipBox)) { clips = clips + 1i64; }
+        else if (op == PaintOp.PopClip) { clips = clips - 1i64; }
+        else if ((op == PaintOp.Solid) || (op == PaintOp.Linear) || (op == PaintOp.Radial) || (op == PaintOp.Sweep)) { if (clips == 0i64) { bounded = false; } }
+        else if (op == PaintOp.PushLayer) {
+            if ((layers >= 0i64) && (layers < w.bounded.count)) { w.bounded[layers] = bounded; }
+            layers = layers + 1i64;
+            bounded = true;
+        } else if (op == PaintOp.PopLayer) {
+            layers = layers - 1i64;
+            bool:above = bounded;
+            bool:below = is ((layers >= 0i64) && (layers < w.bounded.count)) : w.bounded[layers] : false;
+            CompositeMode:m = cmds[i].mode;
+            if (m == CompositeMode.Clear) { bounded = true; }
+            else if ((m == CompositeMode.Src) || (m == CompositeMode.SrcOut)) { bounded = above; }
+            else if ((m == CompositeMode.Dest) || (m == CompositeMode.DestOut)) { bounded = below; }
+            else if ((m == CompositeMode.SrcIn) || (m == CompositeMode.DestIn)) { bounded = above || below; }
+            else { bounded = above && below; }
+        }
+        i = i + 1i64;
+    }
+    pass bounded;
+};
+
+// Writes the paint commands of a glyph as far as there is room, and says how many there are: 0 for a glyph without colours, for one that is inside of itself or
+// too much, and for one that would fill everything.
+pub func:paint_commands = int64(PaintWork->:w, fixed uint8[]:colr, fixed uint8[]:cpal, int64:palette, fixed int32[]:coords, int64:glyph, ColorPaintCmd[]:out) never fails {
+    w.ok = true;
+    w.commands = 0i64;
+    w.count = 0i64;
+    w.left = MOST_PAINTS;
+    int64:root = raw paint_of(colr, glyph);
+    if (root == 0i64) {
+        TableRange:layers = raw layers_of(colr, glyph);
+        int64:i = 0i64;
+        while (i < layers.len) decreases (layers.len - i) {
+            ColorPaintCmd:c = raw paint_cmd(PaintOp.PushClipGlyph);
+            c.glyph_id = (raw u16_at(colr, layers.at + i * 4i64)) =>! uint32;
+            drop put_paint(w, out, c);
+            drop put_paint(w, out, raw colored(PaintOp.Solid, cpal, palette, raw u16_at(colr, layers.at + i * 4i64 + 2i64), 65536i64));
+            drop put_plain(w, out, PaintOp.PopClip);
+            i = i + 1i64;
+        }
+        pass w.commands;
+    }
+    bool:boxed = raw clip_to_box(w, out, colr, glyph, coords);
+    if (boxed) { drop push_task(w, TaskKind.PopClip, 0i64, 0i64, 0i64); }
+    drop push_task(w, TaskKind.Paint, root, 0i64, 0i64);
+    int64:fuel = 8i64 * MOST_PAINTS;
+    while (w.ok && (w.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel - 1i64;
+        w.count = w.count - 1i64;
+        PaintTask:t = is (w.count < w.tasks.count) : w.tasks[w.count] : NO_TASK;
+        pick (t.kind) {
+            (TaskKind.Paint) { drop paint(w, out, colr, cpal, palette, coords, t.at, t.deep); },
+            (TaskKind.Layers) {
+                if (t.at < t.stop) {
+                    int64:list = raw u32_at(colr, 18i64);
+                    drop push_task(w, TaskKind.Layers, t.at + 1i64, t.stop, t.deep);
+                    if ((list > 0i64) && (t.at < (raw u32_at(colr, list)))) {
+                        drop push_task(w, TaskKind.Paint, list + (raw u32_at(colr, list + 4i64 + t.at * 4i64)), 0i64, t.deep);
+                    }
+                }
+            },
+            (TaskKind.PushLayer) { drop put_layer(w, out, PaintOp.PushLayer, t.at); },
+            (TaskKind.PopLayer) { drop put_layer(w, out, PaintOp.PopLayer, t.at); },
+            (TaskKind.PopClip) { drop put_plain(w, out, PaintOp.PopClip); },
+            (TaskKind.PopTransform) { drop put_plain(w, out, PaintOp.PopTransform); }
+        }
+    }
+    if (!w.ok || (w.count > 0i64)) { pass 0i64; }
+    if (!boxed && (w.commands <= out.len)) { if (!(raw is_bounded(w, out[0i64...w.commands]))) { pass 0i64; } }
+    pass w.commands;
+};
+
+// --- SVG -------------------------------------------------------------------
+
+// The document that a glyph is in, as it is stored: text, or packed with gzip.
+pub func:svg_range = TableRange(fixed uint8[]:svg, int64:glyph) never fails {
+    int64:list = raw u32_at(svg, 2i64);
+    if (((raw u16_at(svg, 0i64)) != 0i64) || (list == 0i64)) { pass NO_TABLE; }
+    int64:i = raw find_range16(svg, list + 2i64, raw u16_at(svg, list), 12i64, glyph);
+    if (i < 0i64) { pass NO_TABLE; }
+    int64:at = list + (raw u32_at(svg, list + 6i64 + i * 12i64));
+    int64:len = raw u32_at(svg, list + 10i64 + i * 12i64);
+    if ((at >= svg.len) || (len > svg.len - at)) { pass NO_TABLE; }
+    pass TableRange{ at: at, len: len };
+};
+
+// The text of a document. Writes it when there is room for all of it, and says how long it is; 0 when it is damaged or longer than `most`.
+pub func:svg_text = int64(fixed uint8[]:svg, TableRange:r, int64:most, uint8[]:out) never fails {
+    if ((r.len < 18i64) || ((raw u16_at(svg, r.at)) != 8075i64)) {      // the mark of gzip
+        if (r.len > out.len) { pass r.len; }
+        int64:i = 0i64;
+        while ((i < r.len) && (i < out.len)) decreases (r.len - i) { out[i] = (raw u8_at(svg, r.at + i)) =>! uint8; i = i + 1i64; }
+        pass r.len;
+    }
+    int64:tail = r.at + r.len - 4i64;           // how long it is, the lowest byte first
+    int64:n = (raw u8_at(svg, tail)) | ((raw u8_at(svg, tail + 1i64)) << 8i64) | ((raw u8_at(svg, tail + 2i64)) << 16i64) | ((raw u8_at(svg, tail + 3i64)) << 24i64);
+    if (n > most) { pass 0i64; }
+    if (n > out.len) { pass n; }
+    pass (is (raw unpack(Packing.Gzip, svg, r.at, r.len, out, 0i64, n)) : n : 0i64);
+};
+
+// --- Pictures --------------------------------------------------------------
+
+// Places are in the table until picture_of makes them places in the file.
+pub fixed EmbeddedBitmap:NO_PICTURE = EmbeddedBitmap{ byte_lo: 0i64, byte_hi: 0i64, format: BitmapFormat.Other, ppem: 0i32, origin_x: 0i32, origin_y: 0i32 };
+
+func:picture_format = BitmapFormat(uint32:tag) pure never fails {
+    if (tag == 1886283552u32) { pass BitmapFormat.Png; }           // 'png '
+    if (tag == 1785751328u32) { pass BitmapFormat.Jpeg; }          // 'jpg '
+    pass (is (tag == 1953064550u32) : BitmapFormat.Tiff : BitmapFormat.Other);
+};
+
+// A picture of one strike of `CBDT`.
+func:cbdt_picture = EmbeddedBitmap(fixed uint8[]:cblc, fixed uint8[]:cbdt, int64:strike, int64:glyph) never fails {
+    int64:list = raw u32_at(cblc, strike);
+    int64:n = raw records_there(cblc, list, raw u32_at(cblc, strike + 8i64), 8i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:first = raw u16_at(cblc, list + i * 8i64);
+        if ((glyph >= first) && (glyph <= (raw u16_at(cblc, list + i * 8i64 + 2i64)))) {
+            int64:t = list + (raw u32_at(cblc, list + i * 8i64 + 4i64));
+            int64:format = raw u16_at(cblc, t);
+            int64:kind = raw u16_at(cblc, t + 2i64);
+            int64:data = raw u32_at(cblc, t + 4i64);
+            int64:k = glyph - first;
+            int64:from = 0i64;
+            int64:to = 0i64;
+            int64:metrics = 0i64;               // in `cblc`, when all glyphs share them
+            if (format == 1i64) { from = raw u32_at(cblc, t + 8i64 + k * 4i64); to = raw u32_at(cblc, t + 12i64 + k * 4i64); }
+            else if (format == 3i64) { from = raw u16_at(cblc, t + 8i64 + k * 2i64); to = raw u16_at(cblc, t + 10i64 + k * 2i64); }
+            else if (format == 2i64) { int64:size = raw u32_at(cblc, t + 8i64); from = k * size; to = from + size; metrics = t + 12i64; }
+            else if (format == 4i64) {
+                int64:j = raw find_u16(cblc, t + 12i64, raw u32_at(cblc, t + 8i64), 4i64, glyph);
+                if (j >= 0i64) { from = raw u16_at(cblc, t + 14i64 + j * 4i64); to = raw u16_at(cblc, t + 18i64 + j * 4i64); }
+            } else if (format == 5i64) {
+                int64:j = raw find_u16(cblc, t + 24i64, raw u32_at(cblc, t + 20i64), 2i64, glyph);
+                if (j >= 0i64) { int64:size = raw u32_at(cblc, t + 8i64); from = j * size; to = from + size; metrics = t + 12i64; }
+            }
+            int64:head = is (kind == 17i64) : 9i64 : (is (kind == 18i64) : 12i64 : (is (kind == 19i64) : 4i64 : 0i64));
+            if (data + to > cbdt.len) { to = cbdt.len - data; }
+            if ((head == 0i64) || (to - from < head)) { pass NO_PICTURE; }
+            int64:at = data + from;
+            int64:len = raw u32_at(cbdt, at + head - 4i64);
+            if (len > to - from - head) { len = to - from - head; }
+            int64:height = is (kind == 19i64) : (raw u8_at(cblc, metrics)) : (raw u8_at(cbdt, at));
+            int64:left = is (kind == 19i64) : (raw i8_at(cblc, metrics + 2i64)) : (raw i8_at(cbdt, at + 2i64));
+            int64:top = is (kind == 19i64) : (raw i8_at(cblc, metrics + 3i64)) : (raw i8_at(cbdt, at + 3i64));
+            pass EmbeddedBitmap{ byte_lo: at + head, byte_hi: at + head + len, format: BitmapFormat.Png, ppem: 0i32, origin_x: (0i64 - left) =>! int32,
+                                 origin_y: (height - top) =>! int32 };
+        }
+        i = i + 1i64;
+    }
+    pass NO_PICTURE;
+};
+
+// One of `sbix`. A picture may be that of another glyph.
+func:sbix_picture = EmbeddedBitmap(fixed uint8[]:sbix, int64:strike, int64:glyphs, int64:glyph) never fails {
+    int64:g = glyph;
+    int64:turns = 8i64;
+    while ((turns > 0i64) && (g < glyphs)) decreases turns {
+        turns = turns - 1i64;
+        int64:from = raw u32_at(sbix, strike + 4i64 + g * 4i64);
+        int64:to = raw u32_at(sbix, strike + 8i64 + g * 4i64);
+        if ((to - from <= 8i64) || (strike + to > sbix.len)) { pass NO_PICTURE; }
+        int64:at = strike + from;
+        uint32:tag = raw tag_at(sbix, at + 4i64);
+        if (tag != 1685418085u32) {     // 'dupe'
+            pass EmbeddedBitmap{ byte_lo: at + 8i64, byte_hi: strike + to, format: raw picture_format(tag), ppem: 0i32, origin_x: (0i64 - (raw i16_at(sbix, at))) =>! int32,
+                                 origin_y: (0i64 - (raw i16_at(sbix, at + 2i64))) =>! int32 };
+        }
+        g = raw u16_at(sbix, at + 8i64);
+    }
+    pass NO_PICTURE;
+};
+
+// The picture of a glyph for a size: of the strikes that have it the smallest that is at least as large, or the largest.
+pub func:find_picture = EmbeddedBitmap(fixed uint8[]:cblc, fixed uint8[]:cbdt, fixed uint8[]:sbix, int64:glyphs, int64:glyph, int64:ppem) never fails {
+    bool:mac = (cblc.len == 0i64);
+    int64:n = is (mac) : (raw records_there(sbix, 8i64, raw u32_at(sbix, 4i64), 4i64)) : (raw records_there(cblc, 8i64, raw u32_at(cblc, 4i64), 48i64));
+    EmbeddedBitmap:best = NO_PICTURE;
+    int64:size = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:strike = is (mac) : (raw u32_at(sbix, 8i64 + i * 4i64)) : (8i64 + i * 48i64);
+        int64:this = is (mac) : (raw u16_at(sbix, strike)) : (raw u8_at(cblc, strike + 45i64));
+        if ((size == 0i64) || ((ppem <= this) && (this < size)) || ((ppem > size) && (this > size))) {
+            EmbeddedBitmap:p = is (mac) : (raw sbix_picture(sbix, strike, glyphs, glyph)) : (raw cbdt_picture(cblc, cbdt, strike, glyph));
+            if (p.byte_hi > p.byte_lo) { best = p; best.ppem = this =>! int32; size = this; }
+        }
+        i = i + 1i64;
+    }
+    pass best;
+};
+
+// --- For consumers ---------------------------------------------------------
+
+func:paint_with = int64(ShapeSession->:s, PaintWork->:w, int64:font, int64:glyph, int64:palette, ColorPaintCmd[]:out) never fails {
+    int64:i = s.fonts[font].face;
+    FaceTables:t = s.faces[i].t;
+    fixed uint8[]:file = raw face_file(s, i);
+    pass (raw paint_commands(w, raw table_in(file, t.colr), raw table_in(file, t.cpal), palette, s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph, out));
+};
+
+// How a glyph with colours is painted. Says how many commands that takes, and writes as many as there is room for. 0 is a glyph without paint.
+pub func:glyph_paint = int64(ShapeSession->:s, FontId:font, uint32:glyph, uint16:palette, ColorPaintCmd[]:out) {
+    int64:k = raw font_place(s, font);
+    if (k == 0i64) { fail ShapeStaleHandle; }
+    PaintWork:w = raw lend_paint_work(s);
+    int64:n = raw paint_with(s, @w, k, glyph => int64, palette => int64, out);
+    drop return_paint_work(s, move(w));
+    pass n;
+};
+
+// Where the colours of a glyph come from. When a font has several, the first of this order is the one to use.
+pub func:glyph_color_kind = ColorKind(ShapeSession->:s, FaceId:face, uint32:glyph) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    FaceTables:t = s.faces[i].t;
+    int64:glyphs = s.faces[i].glyphs;
+    int64:g = glyph => int64;
+    fixed uint8[]:file = raw face_file(s, i);
+    fixed uint8[]:colr = raw table_in(file, t.colr);
+    if ((raw paint_of(colr, g)) > 0i64) { pass ColorKind.ColrV1; }
+    if ((raw layers_of(colr, g)).len > 0i64) { pass ColorKind.ColrV0; }
+    if ((raw svg_range(raw table_in(file, t.svg), g)).len > 0i64) { pass ColorKind.Svg; }
+    EmbeddedBitmap:p = raw find_picture(raw table_in(file, t.cblc), raw table_in(file, t.cbdt), raw table_in(file, t.sbix), glyphs, g, 128i64);
+    pass (is (p.byte_hi > p.byte_lo) : ColorKind.Bitmap : ColorKind.Plain);
+};
+
+// The picture of a glyph that is best for a size in pixels: where its bytes are in the font file, which face_bytes reads. Nothing is decoded. A glyph
+// without a picture has no bytes.
+pub func:glyph_bitmap = EmbeddedBitmap(ShapeSession->:s, FaceId:face, uint32:glyph, int32:ppem) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    FaceTables:t = s.faces[i].t;
+    int64:glyphs = s.faces[i].glyphs;
+    fixed uint8[]:file = raw face_file(s, i);
+    EmbeddedBitmap:p = raw find_picture(raw table_in(file, t.cblc), raw table_in(file, t.cbdt), raw table_in(file, t.sbix), glyphs, glyph => int64, ppem => int64);
+    if (p.byte_hi > p.byte_lo) {
+        int64:base = is (t.cblc.len > 0i64) : t.cbdt.at : t.sbix.at;
+        p.byte_lo = p.byte_lo + base;
+        p.byte_hi = p.byte_hi + base;
+    }
+    pass p;
+};
+
+// The SVG document that draws a glyph, unpacked. The glyph is its element `glyph` and the number of the glyph. Writes it when there is room for all of
+// it, and says how long it is.
+pub func:glyph_svg_document = int64(ShapeSession->:s, FaceId:face, uint32:glyph, uint8[]:out) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    TableRange:r = s.faces[i].t.svg;
+    int64:most = s.lim.max_font_bytes;
+    fixed uint8[]:svg = raw table_in(raw face_file(s, i), r);
+    pass (raw svg_text(svg, raw svg_range(svg, glyph => int64), most, out));
+};
+
+// Copies bytes of the font file, from byte_lo on and up to byte_hi, as many as there is room for. Says how many these are.
+pub func:face_bytes = int64(ShapeSession->:s, FaceId:face, int64:byte_lo, int64:byte_hi, uint8[]:out) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    fixed uint8[]:file = raw face_file(s, i);
+    if ((byte_lo < 0i64) || (byte_hi < byte_lo) || (byte_hi > file.len)) { fail ShapeBadRange; }
+    int64:n = is (byte_hi - byte_lo > out.len) : out.len : (byte_hi - byte_lo);
+    int64:k = 0i64;
+    while ((k < n) && (byte_lo + k < file.len) && (k < out.len)) decreases (n - k) { out[k] = file[byte_lo + k]; k = k + 1i64; }
+    pass n;
+};

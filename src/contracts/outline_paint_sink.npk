@@ -65,6 +65,7 @@ pub enum:ColorKind = { Plain; ColrV0; ColrV1; Svg; Bitmap; };
 #[derive(Copy)]
 pub enum:BitmapFormat = { Png; Jpeg; Tiff; Other; };
 
-// The bytes of a picture in the font file, for face_bytes, and where the glyph's origin is in it, in pixels.
+// The bytes of a picture in the font file, for face_bytes. The glyph's origin is origin_x pixels to the right of its left side and origin_y pixels above its
+// lower side.
 #[derive(Copy)]
 pub struct:EmbeddedBitmap = { int64:byte_lo; int64:byte_hi; BitmapFormat:format; int32:ppem; int32:origin_x; int32:origin_y; };

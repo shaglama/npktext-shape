@@ -63,6 +63,7 @@ pub struct:ShapeSession = {
     sealed int64:free_font;
     sealed List<GlyfWork>:glyf_works;   // one, unless it is lent
     sealed List<CffWork>:cff_works;
+    sealed List<PaintWork>:paint_works;
 };
 
 func:no_tables = FaceTables() pure never fails {
@@ -90,7 +91,8 @@ pub func:session_init = ShapeSession(ShapeLimits:lim) never fails {
     l.max_faces = raw bounded(lim.max_faces, SLOTS - 1i64);
     ShapeSession:s = ShapeSession{ lim: l, held: 0i64, open_faces: 0i64, files: raw list_init::<buffer>(4i64), users: raw list_init::<int64>(4i64),
                                    faces: raw list_init::<FaceSlot>(4i64), fonts: raw list_init::<FontSlot>(4i64), free_face: 0i64, free_font: 0i64,
-                                   glyf_works: raw list_init::<GlyfWork>(1i64), cff_works: raw list_init::<CffWork>(1i64) };
+                                   glyf_works: raw list_init::<GlyfWork>(1i64), cff_works: raw list_init::<CffWork>(1i64),
+                                   paint_works: raw list_init::<PaintWork>(1i64) };
     drop list_push(@s.files, buffer_new(0i64));
     drop list_push(@s.users, 0i64);
     drop list_push(@s.faces, raw no_face_slot());
@@ -116,6 +118,15 @@ pub func:lend_cff_work = CffWork(ShapeSession->:s) never fails {
 };
 pub func:return_cff_work = NIL(ShapeSession->:s, move CffWork:w) never fails {
     if (s.cff_works.count == 0i64) { drop list_push(@s.cff_works, move(w)); }
+    pass NIL;
+};
+
+pub func:lend_paint_work = PaintWork(ShapeSession->:s) never fails {
+    if (s.paint_works.count == 0i64) { pass (raw paint_work()); }
+    pass (raw list_swap_remove(@s.paint_works, 0i64));
+};
+pub func:return_paint_work = NIL(ShapeSession->:s, move PaintWork:w) never fails {
+    if (s.paint_works.count == 0i64) { drop list_push(@s.paint_works, move(w)); }
     pass NIL;
 };
 

@@ -64,3 +64,23 @@ pub func:cff_work = CffWork() never fails {
                   dx: 0i64, dy: 0i64, from_x: 0i64, from_y: 0i64, drawing: false, commands: 0i64, variation: 0i64, mixing: false, regions: 0i64,
                   scalars: raw filled(513i64, 0i64), base: 0i64, accent: 0i64, accent_x: 0i64, accent_y: 0i64 };
 };
+
+// What is left to do for a paint graph, the last one first.
+#[derive(Copy)]
+pub enum:TaskKind = { Paint; Layers; PushLayer; PopLayer; PopClip; PopTransform; };
+#[derive(Copy)]
+pub struct:PaintTask = { TaskKind:kind; int64:at; int64:stop; int64:deep; };
+pub fixed PaintTask:NO_TASK = PaintTask{ kind: TaskKind.PopClip, at: 0i64, stop: 0i64, deep: 0i64 };
+
+pub struct:PaintWork = {
+    bool:ok;
+    List<PaintTask>:tasks;      // always 400: a paint leaves at most five, and 64 are inside of one another
+    int64:count;
+    int64:left;                 // paints
+    int64:commands;
+    List<bool>:bounded;         // always 400: of the layers that are open
+};
+
+pub func:paint_work = PaintWork() never fails {
+    pass PaintWork{ ok: true, tasks: raw filled(400i64, NO_TASK), count: 0i64, left: 0i64, commands: 0i64, bounded: raw filled(400i64, false) };
+};

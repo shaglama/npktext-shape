@@ -59,5 +59,6 @@ step "WP-08, WP-09 metrics, names, kerning and characters (AT-SHP-07)" python3 -
 step "WP-10, WP-11 variable fonts (AT-SHP-08)" python3 -B tests/wp11_variations.py
 step "WP-12, WP-13 TrueType outlines (AT-SHP-09)" python3 -B tests/wp13_outlines.py
 step "WP-14 PostScript outlines (AT-SHP-10)" python3 -B tests/wp14_cff.py
+step "WP-15, WP-16 glyphs with colours (AT-SHP-11)" python3 -B tests/wp16_color.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

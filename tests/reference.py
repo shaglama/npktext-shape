@@ -78,6 +78,16 @@ class Reference:
                 return out[:n], kinds[:n]
             room = n
 
+    def paint(self, glyph: int, palette: int = 0, text: int = 0x123456FF) -> np.ndarray:
+        """Rows of fourteen numbers, see hbx_paint in hb_internals.cc. None for a glyph without colours"""
+        room = 14 * 500
+        while True:
+            out = np.zeros(room)
+            n = library.hbx_paint(self.font, glyph, palette, ctypes.c_uint32(text), pointer(out), room)
+            if 14 * n <= room:
+                return out[:14 * n].reshape(n, 14)
+            room = 14 * n
+
     def metric(self, name: str) -> int | None:
         out = ctypes.c_int()
         return out.value if library.hb_ot_metrics_get_position(self.font, tag(name), ctypes.byref(out)) else None
