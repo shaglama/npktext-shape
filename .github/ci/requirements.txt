@@ -1,0 +1,5 @@
+# The references that the tests compare with: wheels for CPython 3.14 on x86-64 Linux, installed
+# with --require-hashes. fontTools reads WOFF2 with brotli.
+fonttools==4.69.1 --hash=sha256:b8049f31d648732458a4b1c7b2e68b5ce90c7f033961990bf3dbfecfe688343c
+numpy==2.6.0 --hash=sha256:36bd76d5de4638a9e9557e867de74853b309235e7fb4861a41ad8cc88b8c800a
+brotli==1.2.1 --hash=sha256:a998857af4fcd19920bdf5f30f0f1a23f38472a703d33e49168cd4fd32438377

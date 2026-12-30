@@ -1,0 +1,43 @@
+# SHA-256, source, folder below ~/.cache/npktext-shape/assets. tests/assets.py says how the sum is taken and fetches them.
+#
+# HarfBuzz 15.2.0 (MIT licence), the reference: its source, which tests/suite.py builds, its shaping tests, and the fonts that
+# its fuzzers have found.
+1c69f0b614b72b55ced5f7c98e86d1e21a086cbd7f645232789b5233bad94d34  git+https://github.com/harfbuzz/harfbuzz@ed51d202cfd0c29372d3ee056eb0dc715688a410#src  harfbuzz
+baa6fbf40d110c9ff56b774041f261ab7285336d642cdc8928bb7e3ef93814b1  git+https://github.com/harfbuzz/harfbuzz@ed51d202cfd0c29372d3ee056eb0dc715688a410#test/shape/data  shape
+4327a9e51c5969bba26eed28d70f66c5453bb08e1edb94ea6f00f50b23f629fb  git+https://github.com/harfbuzz/harfbuzz@ed51d202cfd0c29372d3ee056eb0dc715688a410#test/fuzzing/fonts  hostile
+#
+# Fonts, all under the SIL Open Font License 1.1
+bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf  notosans
+194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanskr/NotoSansKR%5Bwght%5D.ttf  notosanskr
+29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf  inter
+9b523f7d82593df0107173849ebb8c817471a1df4b4fb2c3cbf40cfd810c8281  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/robotoflex/RobotoFlex%5BGRAD%2Copsz%2Cslnt%2Cwdth%2Cwght%5D.ttf  robotoflex
+93caef921360788dc3b0e32136bb26f16bc57717ec482d48fc7fd43820617165  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notoserifhebrew/NotoSerifHebrew%5Bwdth%2Cwght%5D.ttf  notoserifhebrew
+ab391c4147d054c48976e98322ad0eefe1427aa0e0502a12a4c75d80a70cfcd7  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/amiri/Amiri-Regular.ttf  amiri
+794bac8dc9e83d1d620bc471ea694f5f31d0965ce8006490a79dfc51a2d283b3  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/scheherazadenew/ScheherazadeNew-Regular.ttf  scheherazadenew
+98a4787f34eb6fde57fb9a1121a8f216301196ab0da98ea110cad581be8abbcd  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notonastaliqurdu/NotoNastaliqUrdu%5Bwght%5D.ttf  notonastaliqurdu
+775585cc3c12877115d588f70af3aa140c78cb440f9d42c98273bf05bed3f6b1  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanssyriac/NotoSansSyriac%5Bwght%5D.ttf  notosanssyriac
+14ec4af41f27482216d1c2229f417ff9b1425e1babb014e57d1d40d03229853e  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansdevanagari/NotoSansDevanagari%5Bwdth%2Cwght%5D.ttf  notosansdevanagari
+dcd42978094e584a849c84a51450eeac40c8826057d566ea6d4b9627a403a05a  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansbengali/NotoSansBengali%5Bwdth%2Cwght%5D.ttf  notosansbengali
+1e6f728fa620e566f842d81e220265813faa12771214765d289c98e035adc5f2  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansgurmukhi/NotoSansGurmukhi%5Bwdth%2Cwght%5D.ttf  notosansgurmukhi
+9901d8552f1dd5d2c50dbd4caa6f6e174e74e8264f06594ab259ae6e7b1ac428  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansgujarati/NotoSansGujarati%5Bwdth%2Cwght%5D.ttf  notosansgujarati
+910342275d619081b896b4ed25fd9ad6ff320c25591b810de1fcc4beb153ba82  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansoriya/NotoSansOriya%5Bwdth%2Cwght%5D.ttf  notosansoriya
+aa3a9b321f4b0bb2c40203ffbde9af89713227866e0e13f76e5b9eeea727cf88  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanstamil/NotoSansTamil%5Bwdth%2Cwght%5D.ttf  notosanstamil
+e618af7bf999df192ed4f388eba2e563f2b5015034e9cbb317b5bd793bd7334d  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanstelugu/NotoSansTelugu%5Bwdth%2Cwght%5D.ttf  notosanstelugu
+cca4f3b3a8cb12fb261f1b43baf5d2f7f59d90fe123d41f0065ed3a183997ec9  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanskannada/NotoSansKannada%5Bwdth%2Cwght%5D.ttf  notosanskannada
+312e0e7c3cc15fa09eb42a8f749eeb246b593ed420e3c81aafe8d910c3a6fb56  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansmalayalam/NotoSansMalayalam%5Bwdth%2Cwght%5D.ttf  notosansmalayalam
+7abbbfbe2514105d7ce94937aee3feb2ba89b73a256c8b77b5866bd9b83e32ec  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansmyanmar/NotoSansMyanmar%5Bwdth%2Cwght%5D.ttf  notosansmyanmar
+f37a8431a0c5d5ed2f81a767417546aca576a81fb7eff9c924d46aecf828f2ca  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanskhmer/NotoSansKhmer%5Bwdth%2Cwght%5D.ttf  notosanskhmer
+5a1c559bb539583c8a1fd99d1c5b9491e5e14478c9cd2bd0970d5c3096cc9ef8  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansthai/NotoSansThai%5Bwdth%2Cwght%5D.ttf  notosansthai
+9608b94603a82d09a8038946f9775242f99e3b3459b7f1e4d5b335b578cd7ab3  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanslao/NotoSansLao%5Bwdth%2Cwght%5D.ttf  notosanslao
+0bcb88de05a855aec38471d6317e860fa2a40d1c3ca93f2736b7c34ad9288d90  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansjavanese/NotoSansJavanese%5Bwght%5D.ttf  notosansjavanese
+060ec022b04c306de3f58d051fb0e1cf81a5b610c5910fbfc43bba154c057cda  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notoseriftibetan/NotoSerifTibetan%5Bwght%5D.ttf  notoseriftibetan
+97954444367ad6708c36e85a89aec2830720e34968398d9caf07e7c3307c7993  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansnko/NotoSansNKo-Regular.ttf  notosansnko
+caea465b44ff4a2c0ab7bc4a2da4abcb1cf10658d70c5e49f08c9e07ae589c3a  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansmongolian/NotoSansMongolian-Regular.ttf  notosansmongolian
+3f495fe933c06786e4d5f6d86b8ee70b6753a68ee3b9d87528726de0f6e2c47d  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosansmath/NotoSansMath-Regular.ttf  notosansmath
+48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf  jetbrainsmono
+9335b082b3c7850d98a64b584f3417f65355f3471278bb5eeb8c6c0e8657aeeb  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/firacode/FiraCode%5Bwght%5D.ttf  firacode
+08df266400933d3178d081a45f94a08814c3e55b4b7dd2e0ff69cb1329f13ab6  https://raw.githubusercontent.com/adobe-fonts/source-sans/6ff242b93a9b863cbe55a27630e0d2d26bcc11de/OTF/SourceSans3-Regular.otf  sourcesans3
+3d0dfd6a3a644ab3d462a737923ffac41fb0ae007ce9ba83c24e6bfa76aa56c7  https://raw.githubusercontent.com/adobe-fonts/source-sans/6ff242b93a9b863cbe55a27630e0d2d26bcc11de/VF/SourceSans3VF-Upright.otf  sourcesans3vf
+6bcb2a0703aa137e874fc2dffa85f6c21ba9a67fa329e81b8c801663af7e992a  https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/Korean/NotoSansCJKkr-Regular.otf  notosanscjk
+72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b  https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/NotoColorEmoji.ttf  emoji-cbdt
+0ae57fe58645638523ba35f388d93739d292539a9acb84df5700c81b1e1a28d2  https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/Noto-COLRv1.ttf  emoji-colr

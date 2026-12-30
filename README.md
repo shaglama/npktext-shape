@@ -1,8 +1,10 @@
 # npktext-shape
 
+[![CI](https://github.com/shaglama/npktext-shape/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shaglama/npktext-shape/actions/workflows/ci.yml)
+
 A text shaper for the [npkgui](https://github.com/shaglama/npkgui) stack, in [Nitpick](https://github.com/alternative-intelligence-cp/nitpick), without C libraries. It will read OpenType fonts and turn text into positioned glyphs, for every script of Unicode, and give the outlines and colours of these glyphs to a renderer.
 
-**Next in line.** The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows what comes before it.
+**In work.** The [execution order](https://github.com/shaglama/npkgui/blob/main/roadmap/EXECUTION-ORDER.md) shows which parts exist.
 
 ## What it will do
 
@@ -21,8 +23,16 @@ Text arrives in runs from [npktext-bidi](https://github.com/shaglama/npktext-bid
 | [Phase 0](roadmap/PHASE0-CHECKLIST.md) | Where to begin |
 | `src/seed` | Small programs that pin down the riskiest arithmetic of the plan |
 
-`scripts/verify_seed.sh` builds the seed with `npkc`, runs it at `-O0` and `-O2`, and has NIKOS check it where that is installed. It
-needs Linux on x86-64 and LLVM 20.1.8.
+## Tests
+
+```sh
+python3 tests/assets.py                 # fetches fonts and HarfBuzz into ~/.cache/npktext-shape
+python3 tests/suite.py --references     # builds HarfBuzz, and installs fontTools there
+scripts/ci.sh                           # every gate
+```
+
+It needs Linux on x86-64, LLVM 20.1.8, and [npkcompress](https://github.com/shaglama/npkcompress) and
+[npktext-bidi](https://github.com/shaglama/npktext-bidi) checked out next to this repository.
 
 ## License
 

@@ -1,13 +1,13 @@
 # npktext_shape -- the manifest.
 #
 # The schema is the compiler's (nitpick meta/specs/BUILD_REFERENCE.md section 1): a key it does not list is refused by name.
-# `npkg` cannot build a library yet, so `scripts/verify_seed.sh` invokes npkc, llc, opt and ld.lld itself, with
+# `npkg` cannot build a library yet, so `scripts/build.sh` invokes npkc, llc, opt and ld.lld itself, with
 # `--extra-picky=no-wildx` on every compile.
 
 [project]
 name        = "npktext_shape"
 version     = "0.1.0"
-description = "Pure-Nitpick OpenType 1.9.1 GSUB/GPOS/var & 'math'/'ssty' shaper"
+description = "OpenType fonts and text shaping for every script of Unicode"
 authors     = ["Randy"]
 target      = "library"
 
@@ -28,9 +28,8 @@ opt-flags     = ["-O2", "-S"]
 lld-flags     = ["-static"]
 
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
-# never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
-#   npktext-bidi
-#   npkcompress
+# never a git URL (BUILD_REFERENCE.md section 1). `src/contracts/ext_ports.npk` imports npkcompress and npktext-bidi from the
+# checkouts next to this one; `.github/ci/pins.env` names the commits that CI uses.
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.
@@ -38,3 +37,18 @@ lld-flags     = ["-static"]
 name  = "seed"
 stage = "program"
 path  = "src/seed"
+
+[[test]]
+name  = "suites"
+stage = "program"
+path  = "tests"
+
+# Same solver build and deterministic profile as the Nitpick toolchain.
+[verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[verify.nikos]
+domain = "var-pack-dbm-congruence"
