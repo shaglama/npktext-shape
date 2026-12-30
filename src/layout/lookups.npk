@@ -1,0 +1,398 @@
+mod:lookups;
+
+// Applying lookups to a run: finding the glyphs that one may be for, trying its subtables, and rules that look at the glyphs around and then apply other
+// lookups to some of those that matched. These are the same in `GSUB` and `GPOS`.
+//
+// Lookups call one another up to 64 deep. That is no recursion here: a rule that has matched is put on a list, and its records are worked off.
+// After HarfBuzz's hb-ot-layout-gsubgpos.hh and hb-ot-layout.cc.
+use "../contracts/arrays.npk".{filled};
+use "../contracts/buffer_types.npk".*;
+use "../buffer/hb_buffer.npk".*;
+use "../session/sfnt_cursor.npk".*;
+use "./gdef_common.npk".*;
+use "./matching.npk".*;
+use "./gsub_engine.npk".{substitute};
+use "./gpos_engine.npk".{position};
+
+// --- What is known about lookups beforehand --------------------------------
+
+#[derive(Copy)]
+pub struct:LookupInfo = { int64:flag; int64:first; int64:count; bool:reverse; Digest:digest; };
+#[derive(Copy)]
+pub struct:PartInfo = { int64:at; int64:kind; Digest:digest; };
+pub fixed LookupInfo:NO_LOOKUP = LookupInfo{ flag: 0i64, first: 0i64, count: 0i64, reverse: false, digest: EMPTY_DIGEST };
+pub fixed PartInfo:NO_PART = PartInfo{ at: 0i64, kind: 0i64, digest: EMPTY_DIGEST };
+
+// All lookups of a table with their subtables, and filters for the glyphs that these can be for.
+pub struct:TableLookups = {
+    LayoutTable:layout;
+    List<LookupInfo>:lookups;
+    List<PartInfo>:parts;
+};
+
+fixed int64:MOST_PARTS = 131072i64;             // subtables of a table that are used
+fixed int64:LEAST_WORK = 1000000i64;            // records that filters are made of, and more for a large table. Subtables after that get one that lets all pass
+
+// Where the coverage of a subtable's first glyph is
+pub func:first_coverage = int64(fixed uint8[]:t, Subtable:p, bool:positioning) never fails {
+    int64:format = raw u16_at(t, p.at);
+    int64:context = is (positioning) : 7i64 : 5i64;
+    if ((format == 3i64) && (p.kind == context)) { pass (raw part16(t, p.at, p.at + 6i64)); }
+    if ((format == 3i64) && (p.kind == context + 1i64)) { pass (raw part16(t, p.at, p.at + 6i64 + (raw u16_at(t, p.at + 2i64)) * 2i64)); }
+    pass (raw part16(t, p.at, p.at + 2i64));
+};
+
+// Fills both lists. What has no room is left out.
+pub func:read_lookups = NIL(fixed uint8[]:t, LayoutTable:l, bool:positioning, LookupInfo[]:lookups, PartInfo[]:parts) never fails {
+    int64:extension = is (positioning) : 9i64 : 7i64;
+    int64:left = LEAST_WORK + 4i64 * t.len;
+    int64:used = 0i64;
+    int64:i = 0i64;
+    while (i < lookups.len) decreases (lookups.len - i) {
+        Lookup:k = raw lookup_at(t, l, i);
+        LookupInfo:info = NO_LOOKUP;
+        info.flag = k.flag;
+        info.first = used;
+        int64:kind = 0i64;              // the same for all subtables
+        int64:j = 0i64;
+        while ((j < k.parts) && (used < parts.len)) decreases (k.parts - j) {
+            Subtable:p = raw subtable_at(t, k, j, extension);
+            if (kind == 0i64) { kind = p.kind; }
+            if ((p.at > 0i64) && (p.kind == kind)) {
+                int64:cover = raw first_coverage(t, p, positioning);
+                left = left - (is (cover > 0i64) : (raw u16_at(t, cover + 2i64)) : 0i64);
+                Digest:d = is (left > 0i64) : (raw coverage_digest(t, cover)) : FULL_DIGEST;
+                parts[used] = PartInfo{ at: p.at, kind: p.kind, digest: d };
+                used = used + 1i64;
+                info.digest = raw both_digests(info.digest, d);
+                if ((info.count == 0i64) && !positioning && (p.kind == 8i64)) { info.reverse = true; }
+                info.count = info.count + 1i64;
+            }
+            j = j + 1i64;
+        }
+        lookups[i] = info;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:table_lookups = TableLookups(fixed uint8[]:t, bool:positioning) never fails {
+    LayoutTable:l = raw layout_table(t);
+    int64:n = raw lookup_count(t, l);
+    int64:all = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { all = all + (raw lookup_at(t, l, i)).parts; i = i + 1i64; }
+    TableLookups:r = TableLookups{ layout: l, lookups: raw filled(n, NO_LOOKUP), parts: raw filled(is (all > MOST_PARTS) : MOST_PARTS : all, NO_PART) };
+    drop read_lookups(t, l, positioning, r.lookups[0i64...r.lookups.count], r.parts[0i64...r.parts.count]);
+    pass r;
+};
+
+pub func:lookup_info = LookupInfo(TableLookups->:l, int64:i) never fails { pass (is ((i >= 0i64) && (i < l.lookups.count)) : l.lookups[i] : NO_LOOKUP); };
+
+// --- Rules that look around ------------------------------------------------
+
+#[derive(Copy)]
+pub enum:Tried = { No; Yes; Opened; };              // Opened: a rule has matched, and its records are to be worked off
+
+func:rule_at = Rule(Apply->:a, int64:i) never fails { pass (is ((i >= 0i64) && (i < a.rules.count)) : a.rules[i] : NO_RULE); };
+func:set_rule = NIL(Apply->:a, int64:i, Rule:r) never fails { if ((i >= 0i64) && (i < a.rules.count)) { a.rules[i] = r; } pass NIL; };
+func:rule_place = int64(Apply->:a, int64:rule, int64:i) never fails {
+    int64:k = rule * LONGEST_RULE + i;
+    pass (is ((k >= 0i64) && (k < a.rule_places.count)) : a.rule_places[k] : 0i64);
+};
+func:set_rule_place = NIL(Apply->:a, int64:rule, int64:i, int64:v) never fails {
+    int64:k = rule * LONGEST_RULE + i;
+    if ((k >= 0i64) && (k < a.rule_places.count)) { a.rule_places[k] = v; }
+    pass NIL;
+};
+
+// The rule whose glyphs are in `places` is to be worked off. From here on places count from the beginning of the output.
+func:open_rule = Tried(Apply->:a, Buffer->:b, int64:count, int64:records, int64:record_count, int64:stop) never fails {
+    if (a.nesting >= a.rules.count) { b.ok = false; pass Tried.No; }
+    int64:delta = (raw backtrack_len(b)) - b.idx;
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) { drop set_rule_place(a, a.nesting, i, (raw place_at(a, i)) + delta); i = i + 1i64; }
+    drop set_rule(a, a.nesting, Rule{ count: count, records: records, left: record_count, at: 0i64, stop: stop + delta, len: 0i64, missed: 0i64 });
+    a.nesting = a.nesting + 1i64;
+    pass Tried.Opened;
+};
+
+// A rule about the glyphs from the current one on
+func:try_context = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:count, int64:values, int64:records, int64:record_count, Want:w) never fails {
+    if ((count > LONGEST_RULE) || (count < 1i64) || !b.ok) { pass Tried.No; }
+    if (!(raw match_input(a, b, t, gdef, count, values, w))) { drop unsafe_to_concat(b, b.idx, a.stop); pass Tried.No; }
+    int64:stop = a.stop;
+    drop unsafe_to_break(b, b.idx, stop);
+    pass (raw open_rule(a, b, count, records, record_count, stop));
+};
+
+// And one about those before and behind as well. Where each part begins in the table:
+#[derive(Copy)]
+struct:Chain = { int64:before; int64:before_at; int64:input; int64:input_at; int64:after; int64:after_at; int64:records; int64:records_at; };
+
+func:try_chain = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, Chain:c, Want:before, Want:input, Want:after) never fails {
+    if ((c.input > LONGEST_RULE) || (c.input < 1i64) || !b.ok) { pass Tried.No; }
+    if (!(raw match_input(a, b, t, gdef, c.input, c.input_at, input))) {
+        drop unsafe_to_concat(b, b.idx, is (a.stop > b.idx) : a.stop : b.idx);
+        pass Tried.No;
+    }
+    int64:matched = a.stop;
+    if (!(raw match_after(a, b, t, gdef, c.after, c.after_at, after, matched))) { drop unsafe_to_concat(b, b.idx, a.stop); pass Tried.No; }
+    int64:stop = a.stop;
+    if (!(raw match_before(a, b, t, gdef, c.before, c.before_at, before))) { drop unsafe_to_concat_from_out(b, a.stop, stop); pass Tried.No; }
+    drop unsafe_to_break_from_out(b, a.stop, stop);
+    pass (raw open_rule(a, b, c.input, c.records_at, c.records, matched));
+};
+
+// A rule of a set: `plain` has only an input. The parts follow one another, each with its count in front.
+func:chain_at = Chain(fixed uint8[]:t, int64:at, bool:plain) never fails {
+    if (plain) {
+        int64:n = raw u16_at(t, at);
+        pass Chain{ before: 0i64, before_at: 0i64, input: n, input_at: at + 4i64, after: 0i64, after_at: 0i64, records: raw u16_at(t, at + 2i64),
+                    records_at: at + 4i64 + (is (n > 0i64) : (n - 1i64) : 0i64) * 2i64 };
+    }
+    int64:before = raw u16_at(t, at);
+    int64:p = at + 2i64 + before * 2i64;
+    int64:input = raw u16_at(t, p);
+    int64:q = p + 2i64 + (is (input > 0i64) : (input - 1i64) : 0i64) * 2i64;
+    int64:after = raw u16_at(t, q);
+    int64:r = q + 2i64 + after * 2i64;
+    pass Chain{ before: before, before_at: at + 2i64, input: input, input_at: p + 2i64, after: after, after_at: q + 2i64, records: raw u16_at(t, r), records_at: r + 2i64 };
+};
+
+// Whether glyph `k` behind the first one is what a rule wants there, in its input or behind that.
+func:fits_ahead = bool(fixed uint8[]:t, Chain:c, int64:behind, int64:k, Want:input, Want:after, int64:glyph) never fails {
+    if (k < behind) { pass (raw fits(t, input, raw u16_at(t, c.input_at + k * 2i64), glyph)); }
+    if (k - behind < c.after) { pass (raw fits(t, after, raw u16_at(t, c.after_at + (k - behind) * 2i64), glyph)); }
+    pass true;
+};
+
+// The first rule of a set that fits. Glyphs that a rule before it has looked at in vain are marked for this when it is done: only what is behind it matters then.
+func:try_rules = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:set, bool:plain, Want:before, Want:input, Want:after) never fails {
+    int64:n = is (set > 0i64) : (raw records_there(t, set + 2i64, raw u16_at(t, set), 2i64)) : 0i64;
+    if (!(raw charge_ops(b, n >> 5i64))) { pass Tried.No; }            // HarfBuzz doesn't count these
+    // The next two glyphs rule most of them out, when they are such that are never passed over. `short`: there is no next glyph.
+    int64:second = -1i64;
+    int64:third = -1i64;
+    int64:stop2 = 0i64;
+    int64:stop3 = 0i64;
+    bool:short = false;
+    if (n > 4i64) {
+        uint32:syllable = raw syllable_of(raw cur(b));
+        int64:at = raw find_next(a, b, t, gdef, b.idx, true, syllable, WANT_WHATEVER, 0i64);
+        if (at < 0i64) { short = true; stop2 = a.stop; }
+        else if ((raw passes(a, gdef, raw info_at(b, at), true)) == Passing.Never) {
+            second = (raw info_at(b, at)).glyph_id => int64;
+            stop2 = at + 1i64;
+            at = raw find_next(a, b, t, gdef, at, true, syllable, WANT_WHATEVER, 0i64);
+            if (at >= 0i64) {
+                if ((raw passes(a, gdef, raw info_at(b, at), true)) == Passing.Never) { third = (raw info_at(b, at)).glyph_id => int64; stop3 = at + 1i64; } else { second = -1i64; }
+            }
+        }
+    }
+    int64:missed = 0i64;
+    int64:i = 0i64;
+    while ((i < n) && b.ok) decreases (n - i) {
+        int64:rule = raw part16(t, set, set + 2i64 + i * 2i64);
+        if (rule > 0i64) {
+            Chain:c = raw chain_at(t, rule, plain);
+            int64:behind = is (c.input > 1i64) : (c.input - 1i64) : 0i64;           // of the input, which the text after it follows
+            bool:hopeless = false;
+            if (short) { if (behind + c.after > 0i64) { hopeless = true; missed = stop2; } }
+            else if (second >= 0i64) {
+                if (!(raw fits_ahead(t, c, behind, 0i64, input, after, second))) { hopeless = true; if (missed == 0i64) { missed = stop2; } }
+                else if ((third >= 0i64) && !(raw fits_ahead(t, c, behind, 1i64, input, after, third))) { hopeless = true; missed = stop3; }
+            }
+            if (!hopeless) {
+                Tried:r = is (plain) : (raw try_context(a, b, t, gdef, c.input, c.input_at, c.records_at, c.records, input))
+                                     : (raw try_chain(a, b, t, gdef, c, before, input, after));
+                if (r != Tried.No) {
+                    Rule:o = raw rule_at(a, a.nesting - 1i64);
+                    o.missed = missed;
+                    drop set_rule(a, a.nesting - 1i64, o);
+                    pass r;
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+    if (missed > 0i64) { drop unsafe_to_concat(b, b.idx, missed); }
+    pass Tried.No;
+};
+
+// A subtable of rules: by glyphs, by classes of glyphs, or one rule by sets of glyphs.
+pub func:try_around = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:at, bool:plain) never fails {
+    int64:format = raw u16_at(t, at);
+    int64:glyph = (raw cur(b)).glyph_id => int64;
+    if (format == 3i64) {
+        Want:w = Want{ kind: Wanted.Covered, at: at };
+        if (plain) {
+            int64:n = raw u16_at(t, at + 2i64);
+            if ((raw coverage(t, raw part16(t, at, at + 6i64), glyph)) < 0i64) { pass Tried.No; }
+            pass (raw try_context(a, b, t, gdef, n, at + 8i64, at + 6i64 + n * 2i64, raw u16_at(t, at + 4i64), w));
+        }
+        int64:before = raw u16_at(t, at + 2i64);
+        int64:p = at + 4i64 + before * 2i64;
+        int64:input = raw u16_at(t, p);
+        if ((input == 0i64) || ((raw coverage(t, raw part16(t, at, p + 2i64), glyph)) < 0i64)) { pass Tried.No; }
+        int64:q = p + 2i64 + input * 2i64;
+        int64:after = raw u16_at(t, q);
+        int64:r = q + 2i64 + after * 2i64;
+        Chain:c = Chain{ before: before, before_at: at + 4i64, input: input, input_at: p + 4i64, after: after, after_at: q + 2i64, records: raw u16_at(t, r),
+                         records_at: r + 2i64 };
+        pass (raw try_chain(a, b, t, gdef, c, w, w, w));
+    }
+    int64:i = raw coverage(t, raw part16(t, at, at + 2i64), glyph);
+    if ((i < 0i64) || (format < 1i64) || (format > 2i64)) { pass Tried.No; }
+    if (format == 1i64) {
+        int64:set = is (i < (raw u16_at(t, at + 4i64))) : (raw part16(t, at, at + 6i64 + i * 2i64)) : 0i64;
+        pass (raw try_rules(a, b, t, gdef, set, plain, WANT_GLYPH, WANT_GLYPH, WANT_GLYPH));
+    }
+    if (plain) {
+        Want:w = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 4i64) };
+        int64:c = raw class_of(t, w.at, glyph);
+        pass (raw try_rules(a, b, t, gdef, is (c < (raw u16_at(t, at + 6i64))) : (raw part16(t, at, at + 8i64 + c * 2i64)) : 0i64, true, w, w, w));
+    }
+    Want:before = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 4i64) };
+    Want:input = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 6i64) };
+    Want:after = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 8i64) };
+    int64:c = raw class_of(t, input.at, glyph);
+    pass (raw try_rules(a, b, t, gdef, is (c < (raw u16_at(t, at + 10i64))) : (raw part16(t, at, at + 12i64 + c * 2i64)) : 0i64, false, before, input, after));
+};
+
+// --- One place -------------------------------------------------------------
+
+func:try_lookup = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, int64:lookup) never fails {
+    LookupInfo:info = raw lookup_info(l, lookup);
+    uint32:glyph = (raw cur(b)).glyph_id;
+    int64:context = is (a.positioning) : 7i64 : 5i64;
+    int64:i = 0i64;
+    while ((i < info.count) && b.ok) decreases (info.count - i) {
+        PartInfo:p = is (info.first + i < l.parts.count) : l.parts[info.first + i] : NO_PART;
+        if (raw may_have(p.digest, glyph)) {
+            if ((p.kind == context) || (p.kind == context + 1i64)) {
+                Tried:r = raw try_around(a, b, t, gdef, p.at, p.kind == context);
+                if (r != Tried.No) { pass r; }
+            }
+            else if (is (a.positioning) : (raw position(a, b, t, gdef, coords, p.kind, p.at)) : (raw substitute(a, b, t, gdef, p.kind, p.at))) { pass Tried.Yes; }
+        }
+        i = i + 1i64;
+    }
+    pass Tried.No;
+};
+
+// A lookup that the innermost rule has called did something. When the run became longer or shorter, the places of the rule follow: new glyphs are taken to be behind
+// the place that the lookup was for, and glyphs that went away to have been there.
+func:follow = NIL(Apply->:a, Buffer->:b) never fails {
+    int64:k = a.nesting - 1i64;
+    Rule:r = raw rule_at(a, k);
+    int64:delta = (raw backtrack_len(b)) + (b.len - b.idx) - r.len;
+    if (delta == 0i64) { pass NIL; }
+    int64:here = raw rule_place(a, k, r.at);
+    r.stop = r.stop + delta;
+    if (r.stop < here) { delta = delta + here - r.stop; r.stop = here; }
+    int64:next = r.at + 1i64;
+    if (delta > 0i64) {
+        if (delta + r.count > LONGEST_RULE) { r.left = 0i64; drop set_rule(a, k, r); pass NIL; }
+        int64:i = r.count - 1i64;
+        while (i >= next) decreases (i + 1i64) { drop set_rule_place(a, k, i + delta, (raw rule_place(a, k, i)) + delta); i = i - 1i64; }
+        i = next;
+        while (i < next + delta) decreases (next + delta - i) { drop set_rule_place(a, k, i, (raw rule_place(a, k, i - 1i64)) + 1i64); i = i + 1i64; }
+    } else {
+        if (delta < next - r.count) { delta = next - r.count; }
+        int64:i = next - delta;
+        while (i < r.count) decreases (r.count - i) { drop set_rule_place(a, k, i + delta, (raw rule_place(a, k, i)) + delta); i = i + 1i64; }
+    }
+    r.count = r.count + delta;
+    drop set_rule(a, k, r);
+    pass NIL;
+};
+
+// Applies a lookup at the current glyph, with all that its rules call. True when it did something: then the current glyph is behind it.
+pub func:apply_here = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, int64:lookup) never fails {
+    a.nesting = 0i64;
+    int64:flag = a.flag;
+    Tried:first = raw try_lookup(a, b, t, gdef, coords, l, lookup);
+    if (first != Tried.Opened) { pass (first == Tried.Yes); }
+    int64:fuel = b.ops * 2i64 + 1000i64;
+    while ((a.nesting > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel - 1i64;
+        int64:k = a.nesting - 1i64;
+        Rule:r = raw rule_at(a, k);
+        if ((r.left <= 0i64) || !b.ok) {                // it is done
+            discard(raw move_to(b, r.stop));
+            if (r.missed > 0i64) { drop unsafe_to_concat(b, b.idx, r.missed); }
+            a.nesting = k;
+            if (k > 0i64) { drop follow(a, b); }
+        } else {
+            int64:which = raw u16_at(t, r.records);
+            int64:called = raw u16_at(t, r.records + 2i64);
+            r.records = r.records + 4i64;
+            r.left = r.left - 1i64;
+            r.at = which;
+            r.len = (raw backtrack_len(b)) + (b.len - b.idx);
+            if ((which >= r.count) || ((raw rule_place(a, k, which)) >= r.len)) { drop set_rule(a, k, r); discard(raw charge_ops(b, 1i64)); }
+            else if (!(raw move_to(b, raw rule_place(a, k, which))) || (b.ops <= 0i64)) { r.left = 0i64; drop set_rule(a, k, r); }
+            else {
+                drop set_rule(a, k, r);
+                if (raw charge_ops(b, 1i64)) {
+                    drop set_flag(a, (raw lookup_info(l, called)).flag);
+                    if ((raw try_lookup(a, b, t, gdef, coords, l, called)) == Tried.Yes) { drop follow(a, b); }
+                }
+            }
+        }
+    }
+    a.nesting = 0i64;
+    a.flag = flag;
+    pass true;
+};
+
+// --- The whole run ---------------------------------------------------------
+
+// Before the first lookup: gives each glyph its kind, and takes the ligatures away that it may belong to.
+pub func:begin_kinds = NIL(Buffer->:b, fixed uint8[]:gdef, Gdef:places) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        g.var1 = (g.var1 & 4278190080u32) | ((raw glyph_kind(gdef, places, g.glyph_id => int64)) =>! uint32);
+        drop put_info(b, i, g);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Applies a lookup to all glyphs that have one of the bits in `mask`, from the first to the last, or backwards for the one kind that wants it.
+pub func:apply_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, int64:lookup) never fails {
+    LookupInfo:info = raw lookup_info(l, lookup);
+    if ((b.len == 0i64) || (a.mask == 0u32) || (info.count == 0i64)) { pass NIL; }
+    if (!(raw charge_ops(b, b.len >> 4i64))) { pass NIL; }
+    drop set_flag(a, info.flag);
+    a.last_base = -1i64;
+    a.last_base_until = 0i64;
+    if (info.reverse) {
+        b.idx = b.len - 1i64;
+        while ((b.idx >= 0i64) && b.ok) decreases (b.idx + 1i64) {
+            GlyphInfo:g = raw cur(b);
+            if ((raw may_have(info.digest, g.glyph_id)) && ((g.mask_flags & a.mask) != 0u32) && (raw is_seen(a, gdef, g))) { discard(raw apply_here(a, b, t, gdef, coords, l, lookup)); }
+            b.idx = b.idx - 1i64;
+        }
+        b.idx = 0i64;
+        pass NIL;
+    }
+    if (!a.positioning) { drop clear_output(b); }
+    b.idx = 0i64;
+    int64:fuel = b.ops + b.len + 1000i64;
+    while (b.ok && (b.idx < b.len) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel - 1i64;
+        int64:j = b.idx;
+        while (j < b.len) decreases (b.len - j) {
+            GlyphInfo:g = raw info_at(b, j);
+            if ((raw may_have(info.digest, g.glyph_id)) && ((g.mask_flags & a.mask) != 0u32) && (raw is_seen(a, gdef, g))) { break; }
+            j = j + 1i64;
+        }
+        if (j > b.idx) { drop next_glyphs(b, j - b.idx); }
+        if (b.ok && (b.idx < b.len)) { if (!(raw apply_here(a, b, t, gdef, coords, l, lookup))) { drop next_glyph(b); } }
+    }
+    if (!a.positioning) { discard(raw sync(b)); }
+    pass NIL;
+};

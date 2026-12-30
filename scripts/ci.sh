@@ -60,5 +60,7 @@ step "WP-10, WP-11 variable fonts (AT-SHP-08)" python3 -B tests/wp11_variations.
 step "WP-12, WP-13 TrueType outlines (AT-SHP-09)" python3 -B tests/wp13_outlines.py
 step "WP-14 PostScript outlines (AT-SHP-10)" python3 -B tests/wp14_cff.py
 step "WP-15, WP-16 glyphs with colours (AT-SHP-11)" python3 -B tests/wp16_color.py
+step "WP-17, WP-18 what the tables for layout say, next to HarfBuzz (AT-SHP-12)" python3 -B tests/wp18_tables.py
+step "WP-19 to WP-24 the lookups of GSUB and GPOS, next to HarfBuzz's (AT-SHP-13 to 16)" python3 -B tests/wp24_lookups.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

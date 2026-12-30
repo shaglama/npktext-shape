@@ -110,10 +110,10 @@ pub func:charge_ops = bool(Buffer->:b, int64:n) never fails {
     pass b.ok;
 };
 
-// Room for n glyphs
+// Room for n glyphs. What is allowed doesn't depend on the memory that there is from earlier texts; HarfBuzz uses up what it has.
 pub func:ensure = bool(Buffer->:b, int64:n) never fails {
-    if (n <= b.room) { pass b.ok; }
     if ((n > b.max_len) || (!b.ok)) { b.ok = false; pass false; }
+    if (n <= b.room) { pass true; }
     int64:room = n + (n >> 1i64) + 32i64;
     List<GlyphInfo>:cells = raw filled(2i64 * room, NO_GLYPH);
     List<GlyphPos>:pos = raw filled(room, NO_POSITION);

@@ -1,0 +1,221 @@
+mod:gsub_engine;
+
+// The rules of `GSUB` that replace glyphs: one by one, one by several, by one of several, several by one, and one by one from the end of the text. Rules
+// that look at what is around and call others are in lookups.npk, for both tables.
+//
+// After HarfBuzz's OT/Layout/GSUB.
+use "../contracts/buffer_types.npk".*;
+use "../buffer/hb_buffer.npk".*;
+use "../session/sfnt_cursor.npk".*;
+use "../ucd/norm_tables_u18.npk".{GC_LO, GC_MN};
+use "./gdef_common.npk".*;
+use "./matching.npk".*;
+
+fixed uint32:LARGEST_VALUE = 255u32;        // of a feature. It stands for a random alternate
+
+// The current glyph is about to become `glyph`: notes its new kind, and what happened to it. `guess` is its kind when the font doesn't say it.
+func:note_kind = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, int64:glyph, int64:guess, bool:ligated, bool:piece) never fails {
+    GlyphInfo:g = raw cur(b);
+    int64:p = (raw props_of(g)) | (SUBSTITUTED => int64);
+    if (ligated) { p = (p | (LIGATED => int64)) & ~(MULTIPLIED => int64); }
+    if (piece) { p = p | (MULTIPLIED => int64); }
+    if (a.gdef.classes > 0i64) { p = (p & (HISTORY => int64)) | (raw glyph_kind(gdef, a.gdef, glyph)); }
+    else if (guess != 0i64) { p = (p & (HISTORY => int64)) | guess; }
+    drop put_info(b, b.idx, raw with_props(g, p));
+    pass NIL;
+};
+
+func:replace_by = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, int64:glyph) never fails {
+    drop note_kind(a, b, gdef, glyph, 0i64, false, false);
+    drop replace_glyph(b, glyph =>! uint32);
+    pass NIL;
+};
+
+// One glyph by several, or by none at all
+func:multiply = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:sequence) never fails {
+    int64:n = is (sequence > 0i64) : (raw records_there(t, sequence + 2i64, raw u16_at(t, sequence), 2i64)) : 0i64;
+    if (n == 1i64) { drop replace_by(a, b, gdef, raw u16_at(t, sequence + 2i64)); pass NIL; }
+    if (n == 0i64) { drop delete_glyph(b); pass NIL; }
+    GlyphInfo:g = raw cur(b);
+    int64:guess = is (raw is_ligature(g)) : BASE_GLYPH : 0i64;
+    bool:free = ((raw lig_id(g)) == 0i64);
+    int64:i = 0i64;
+    while ((i < n) && b.ok) decreases (n - i) {
+        int64:glyph = raw u16_at(t, sequence + 2i64 + i * 2i64);
+        if (free) { drop put_info(b, b.idx, raw as_part(raw cur(b), 0i64, i)); }       // its pieces are numbered, unless it is on a ligature
+        drop note_kind(a, b, gdef, glyph, guess, false, true);
+        drop output_glyph(b, glyph =>! uint32);
+        i = i + 1i64;
+    }
+    drop skip_glyph(b);
+    pass NIL;
+};
+
+func:choose_alternate = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:set) never fails {
+    int64:n = is (set > 0i64) : (raw records_there(t, set + 2i64, raw u16_at(t, set), 2i64)) : 0i64;
+    if ((n == 0i64) || (a.mask == 0u32)) { pass false; }
+    uint32:value = (raw cur(b)).mask_flags & a.mask;
+    uint32:bits = a.mask;
+    while ((bits & 1u32) == 0u32) decreases (bits => int64) { bits = bits >> 1u32; value = value >> 1u32; }
+    int64:i = value => int64;
+    if ((value == LARGEST_VALUE) && a.random) {
+        drop unsafe_to_break(b, 0i64, b.len);
+        a.chance = ((a.chance * 48271i64) & 4294967295i64) % 2147483647i64;           // in 32 bits, as in HarfBuzz
+        i = a.chance % n + 1i64;
+    }
+    if ((i > n) || (i == 0i64)) { pass false; }
+    drop replace_by(a, b, gdef, raw u16_at(t, set + i * 2i64));
+    pass true;
+};
+
+func:min_of = int64(int64:x, int64:y) pure never fails { pass (is (x < y) : x : y); };
+
+// The glyphs in `places` become one. Marks between them stay, and know on which part of the ligature they are.
+func:ligate = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, int64:count, int64:glyph) never fails {
+    drop merge_clusters(b, b.idx, a.stop);
+    GlyphInfo:first = raw info_at(b, raw place_at(a, 0i64));
+    // A base with marks stays a base, and marks alone stay marks: only the rest is a ligature with parts of its own.
+    bool:only_marks = true;
+    int64:i = 1i64;
+    while (i < count) decreases (count - i) {
+        if (!(raw is_mark(raw info_at(b, raw place_at(a, i))))) { only_marks = false; break; }
+        i = i + 1i64;
+    }
+    bool:mark = only_marks && (raw is_mark(first));
+    bool:ligature = !mark && !(only_marks && (raw is_base(first)));
+    int64:id = 0i64;
+    if (ligature) {
+        b.serial = b.serial + (is ((b.serial & 7i64) == 7i64) : 2i64 : 1i64);          // three bits, and 0 is no ligature
+        id = b.serial & 7i64;
+    }
+    int64:last_id = raw lig_id(first);
+    int64:last_parts = raw lig_parts(first);
+    int64:so_far = last_parts;
+    if (ligature) {
+        GlyphInfo:g = raw as_ligature(raw cur(b), id, a.parts);
+        if ((raw unicode_category(g)) == GC_MN) { g.var2 = (g.var2 & 4294901760u32) | (g.var2 & 224u32) | (GC_LO =>! uint32); }
+        drop put_info(b, b.idx, g);
+    }
+    drop note_kind(a, b, gdef, glyph, is (ligature) : LIGATURE_GLYPH : 0i64, true, false);
+    drop replace_glyph(b, glyph =>! uint32);
+    i = 1i64;
+    while (i < count) decreases (count - i) {
+        int64:next = raw place_at(a, i);
+        while ((b.idx < next) && b.ok) decreases (next - b.idx) {
+            if (ligature) {
+                GlyphInfo:g = raw cur(b);
+                int64:part = raw lig_part(g);
+                if (part == 0i64) { part = last_parts; }
+                drop put_info(b, b.idx, raw as_part(g, id, so_far - last_parts + (raw min_of(part, last_parts))));
+            }
+            drop next_glyph(b);
+        }
+        GlyphInfo:g = raw cur(b);
+        last_id = raw lig_id(g);
+        last_parts = raw lig_parts_added(g);
+        so_far = so_far + last_parts;
+        b.idx = b.idx + 1i64;           // it is a part now
+        i = i + 1i64;
+    }
+    if (!mark && (last_id != 0i64)) {
+        // Marks behind the last glyph that were on one of its parts are on one of the new ligature's.
+        i = b.idx;
+        while (i < b.len) decreases (b.len - i) {
+            GlyphInfo:g = raw info_at(b, i);
+            int64:part = raw lig_part(g);
+            if (((raw lig_id(g)) != last_id) || (part == 0i64)) { break; }
+            drop put_info(b, i, raw as_part(g, id, so_far - last_parts + (raw min_of(part, last_parts))));
+            i = i + 1i64;
+        }
+        discard(raw charge_ops(b, i - b.idx));
+    }
+    pass NIL;
+};
+
+// One of the ligatures that begin with the current glyph, the first that fits.
+func:try_ligature = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:lig) never fails {
+    if ((lig <= 0i64) || !b.ok) { pass false; }
+    int64:count = raw u16_at(t, lig + 2i64);
+    if (count == 0i64) { pass false; }
+    if (count == 1i64) { drop replace_by(a, b, gdef, raw u16_at(t, lig)); pass true; }
+    if (count > LONGEST_RULE) { pass false; }
+    if (!(raw match_input(a, b, t, gdef, count, lig + 4i64, WANT_GLYPH))) { drop unsafe_to_concat(b, b.idx, a.stop); pass false; }
+    drop ligate(a, b, gdef, count, raw u16_at(t, lig));
+    pass true;
+};
+
+func:try_ligatures = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:set) never fails {
+    int64:n = is (set > 0i64) : (raw records_there(t, set + 2i64, raw u16_at(t, set), 2i64)) : 0i64;
+    if (!(raw charge_ops(b, n >> 5i64))) { pass false; }            // HarfBuzz doesn't count these
+    // The second glyph rules most of them out, when it is one that is never passed over.
+    int64:second = -1i64;
+    int64:stop = 0i64;
+    if (n > 1i64) {
+        int64:at = raw find_next(a, b, t, gdef, b.idx, true, raw syllable_of(raw cur(b)), WANT_WHATEVER, 0i64);
+        if (at >= 0i64) {
+            GlyphInfo:g = raw info_at(b, at);
+            if ((raw passes(a, gdef, g, true)) == Passing.Never) { second = g.glyph_id => int64; stop = at + 1i64; }
+        }
+    }
+    bool:missed = false;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:lig = raw part16(t, set, set + 2i64 + i * 2i64);
+        if ((second >= 0i64) && (lig > 0i64) && ((raw u16_at(t, lig + 2i64)) > 1i64) && ((raw u16_at(t, lig + 4i64)) != second)) { missed = true; }
+        else if (raw try_ligature(a, b, t, gdef, lig)) {
+            if (missed) { drop unsafe_to_concat(b, b.idx, stop); }
+            pass true;
+        }
+        i = i + 1i64;
+    }
+    if (missed) { drop unsafe_to_concat(b, b.idx, stop); }
+    pass false;
+};
+
+// Replaces the current glyph when the glyphs around it fit. It is used from the last glyph to the first, and what it writes stays in its place.
+func:try_reverse = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:at, int64:index) never fails {
+    if (a.nesting > 0i64) { pass false; }
+    int64:before = raw u16_at(t, at + 4i64);
+    int64:p = at + 6i64 + before * 2i64;
+    int64:after = raw u16_at(t, p);
+    int64:q = p + 2i64 + after * 2i64;
+    if (index >= (raw u16_at(t, q))) { pass false; }
+    Want:w = Want{ kind: Wanted.Covered, at: at };
+    int64:start = 0i64;
+    int64:stop = 0i64;
+    bool:fine = raw match_before(a, b, t, gdef, before, at + 6i64, w);
+    start = a.stop;
+    if (fine) {
+        fine = raw match_after(a, b, t, gdef, after, p + 2i64, w, b.idx + 1i64);
+        stop = a.stop;
+    }
+    if (!fine) { drop unsafe_to_concat_from_out(b, start, stop); pass false; }
+    drop unsafe_to_break_from_out(b, start, stop);
+    int64:glyph = raw u16_at(t, q + 2i64 + index * 2i64);
+    drop note_kind(a, b, gdef, glyph, 0i64, false, false);
+    GlyphInfo:g = raw cur(b);
+    g.glyph_id = glyph =>! uint32;
+    drop put_info(b, b.idx, g);
+    pass true;
+};
+
+// Tries a subtable of kind 1, 2, 3, 4 or 8 on the current glyph. True when it did something.
+pub func:substitute = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:kind, int64:at) never fails {
+    int64:glyph = (raw cur(b)).glyph_id => int64;
+    int64:format = raw u16_at(t, at);
+    int64:i = raw coverage(t, raw part16(t, at, at + 2i64), glyph);
+    if (i < 0i64) { pass false; }
+    if (kind == 1i64) {
+        if (format == 1i64) { drop replace_by(a, b, gdef, (glyph + (raw u16_at(t, at + 4i64))) & 65535i64); pass true; }
+        if ((format != 2i64) || (i >= (raw u16_at(t, at + 4i64)))) { pass false; }
+        drop replace_by(a, b, gdef, raw u16_at(t, at + 6i64 + i * 2i64));
+        pass true;
+    }
+    if (format != 1i64) { pass false; }
+    if (kind == 8i64) { pass (raw try_reverse(a, b, t, gdef, at, i)); }
+    int64:set = is (i < (raw u16_at(t, at + 4i64))) : (raw part16(t, at, at + 6i64 + i * 2i64)) : 0i64;
+    if (kind == 2i64) { drop multiply(a, b, t, gdef, set); pass true; }
+    if (kind == 3i64) { pass (raw choose_alternate(a, b, t, gdef, set)); }
+    if (kind == 4i64) { pass (raw try_ligatures(a, b, t, gdef, set)); }
+    pass false;
+};

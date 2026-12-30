@@ -1,0 +1,397 @@
+mod:gpos_engine;
+
+// The rules of `GPOS` that move glyphs: one glyph, a pair, letters that join at a point, and marks on bases, on parts of ligatures and on other marks. Text
+// runs from left to right or from right to left here, never downwards.
+//
+// A glyph that is attached to another keeps how far away that is in the lower 16 bits of `scratch`, and above them which way it is attached; when all
+// lookups are done, `finish_offsets` adds up what this means. After HarfBuzz's OT/Layout/GPOS.
+use "../contracts/buffer_types.npk".*;
+use "../contracts/ot_types.npk".{saturated};
+use "../buffer/hb_buffer.npk".*;
+use "../session/sfnt_cursor.npk".*;
+use "../sfnt/variations.npk".{delta_at, FINE_ONE};
+use "./gdef_common.npk".*;
+use "./matching.npk".*;
+
+pub fixed uint32:HAS_ATTACHMENT = 1u32;         // in the buffer's `scratch`: there is something for `finish_offsets`
+
+fixed int64:BY_MARK = 1i64;
+fixed int64:BY_CURSIVE = 2i64;
+
+func:chain_of = int64(GlyphPos:p) pure never fails {
+    int64:v = (p.scratch & 65535u32) => int64;
+    pass (is (v > 32767i64) : (v - 65536i64) : v);
+};
+func:type_of = int64(GlyphPos:p) pure never fails { pass (((p.scratch >> 16u32) & 255u32) => int64); };
+func:attached = GlyphPos(GlyphPos:p, int64:chain, int64:type) pure never fails {
+    GlyphPos:r = p;
+    r.scratch = ((chain & 65535i64) | (type << 16i64)) =>! uint32;
+    pass r;
+};
+func:fits_chain = bool(int64:v) pure never fails { pass ((v >= -32768i64) && (v <= 32767i64)); };
+
+func:plus = int32(int32:v, int64:by) never fails { pass (raw saturated((v => int64) + by)); };
+
+// --- One glyph, and two ----------------------------------------------------
+
+func:value_size = int64(int64:format) never fails {
+    int64:n = 0i64;
+    int64:rest = format & 255i64;
+    while (rest != 0i64) decreases rest { n = n + (rest & 1i64); rest = rest >> 1i64; }
+    pass (n * 2i64);
+};
+
+// Adds a value to the place of a glyph. The offsets in it are from `base`. True when something other than 0 was there.
+func:add_value = bool(Apply->:a, Buffer->:b, int64:i, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:base, int64:format, int64:at) never fails {
+    bool:some = false;
+    int64:p = at;
+    GlyphPos:g = raw pos_at(b, i);
+    if ((format & 1i64) != 0i64) { int64:v = raw i16_at(t, p); if (v != 0i64) { some = true; g.x_offset = raw plus(g.x_offset, v); } p = p + 2i64; }
+    if ((format & 2i64) != 0i64) { int64:v = raw i16_at(t, p); if (v != 0i64) { some = true; g.y_offset = raw plus(g.y_offset, v); } p = p + 2i64; }
+    if ((format & 4i64) != 0i64) { int64:v = raw i16_at(t, p); if (v != 0i64) { some = true; g.x_advance = raw plus(g.x_advance, v); } p = p + 2i64; }
+    if ((format & 8i64) != 0i64) { p = p + 2i64; }
+    if (((format & 240i64) != 0i64) && (coords.len > 0i64)) {
+        int64:store = a.gdef.store;
+        if ((format & 16i64) != 0i64) {
+            int64:d = raw part16(t, base, p);
+            if (d != 0i64) { some = true; g.x_offset = raw plus(g.x_offset, raw device_delta(t, d, gdef, store, coords)); }
+            p = p + 2i64;
+        }
+        if ((format & 32i64) != 0i64) {
+            int64:d = raw part16(t, base, p);
+            if (d != 0i64) { some = true; g.y_offset = raw plus(g.y_offset, raw device_delta(t, d, gdef, store, coords)); }
+            p = p + 2i64;
+        }
+        if ((format & 64i64) != 0i64) {
+            int64:d = raw part16(t, base, p);
+            if (d != 0i64) { some = true; g.x_advance = raw plus(g.x_advance, raw device_delta(t, d, gdef, store, coords)); }
+        }
+    }
+    drop put_pos(b, i, g);
+    pass some;
+};
+
+func:place_one = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:at, int64:index) never fails {
+    int64:format = raw u16_at(t, at);
+    int64:value = raw u16_at(t, at + 4i64);
+    if (format == 1i64) { discard(raw add_value(a, b, b.idx, t, gdef, coords, at, value, at + 6i64)); }
+    else if ((format == 2i64) && (index < (raw u16_at(t, at + 6i64)))) {
+        discard(raw add_value(a, b, b.idx, t, gdef, coords, at, value, at + 8i64 + index * (raw value_size(value))));
+    }
+    else { pass false; }
+    b.idx = b.idx + 1i64;
+    pass true;
+};
+
+func:place_pair = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:at, int64:index) never fails {
+    int64:format = raw u16_at(t, at);
+    if ((format < 1i64) || (format > 2i64)) { pass false; }
+    int64:next = raw find_next(a, b, t, gdef, b.idx, false, 0u32, WANT_ANY, 0i64);
+    if (next < 0i64) { drop unsafe_to_concat(b, b.idx, a.stop); pass false; }
+    int64:one = raw u16_at(t, at + 4i64);
+    int64:two = raw u16_at(t, at + 6i64);
+    int64:size = (raw value_size(one)) + (raw value_size(two));
+    int64:glyph = (raw info_at(b, next)).glyph_id => int64;
+    int64:base = at;
+    int64:value = -1i64;
+    if (format == 1i64) {
+        base = is (index < (raw u16_at(t, at + 8i64))) : (raw part16(t, at, at + 10i64 + index * 2i64)) : 0i64;
+        int64:k = is (base > 0i64) : (raw find_u16(t, base + 2i64, raw u16_at(t, base), size + 2i64, glyph)) : -1i64;
+        if (k >= 0i64) { value = base + 4i64 + k * (size + 2i64); }
+    } else {
+        int64:c = raw class_of(t, raw part16(t, at, at + 8i64), (raw cur(b)).glyph_id => int64);
+        int64:d = raw class_of(t, raw part16(t, at, at + 10i64), glyph);
+        int64:classes = raw u16_at(t, at + 14i64);
+        if ((c < (raw u16_at(t, at + 12i64))) && (d < classes)) { value = at + 16i64 + (c * classes + d) * size; }
+    }
+    if (value < 0i64) { drop unsafe_to_concat(b, b.idx, next + 1i64); pass false; }
+    bool:first = raw add_value(a, b, b.idx, t, gdef, coords, base, one, value);
+    bool:second = raw add_value(a, b, next, t, gdef, coords, base, two, value + (raw value_size(one)));
+    // Even a pair of zeros means that the next glyph was looked at.
+    if (first || second) { drop unsafe_to_break(b, b.idx, next + 1i64); } else { drop unsafe_to_concat(b, b.idx, next + 1i64); }
+    if ((raw value_size(two)) > 0i64) { next = next + 1i64; drop unsafe_to_break(b, b.idx, next + 1i64); }
+    b.idx = next;
+    pass true;
+};
+
+// --- Points where glyphs meet ----------------------------------------------
+
+#[derive(Copy)]
+struct:Meet = { int64:x; int64:y; };            // with 30 bits behind the point
+
+func:meet_at = Meet(Apply->:a, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:at) never fails {
+    int64:format = raw u16_at(t, at);
+    if ((at <= 0i64) || (format < 1i64) || (format > 3i64)) { pass Meet{ x: 0i64, y: 0i64 }; }
+    int64:x = (raw i16_at(t, at + 2i64)) * FINE_ONE;
+    int64:y = (raw i16_at(t, at + 4i64)) * FINE_ONE;
+    if ((format == 3i64) && (coords.len > 0i64) && (a.gdef.store > 0i64)) {
+        int64:dx = raw part16(t, at, at + 6i64);
+        int64:dy = raw part16(t, at, at + 8i64);
+        if ((dx > 0i64) && ((raw u16_at(t, dx + 4i64)) == 32768i64)) { x = x + (raw delta_at(gdef, a.gdef.store, raw u32_at(t, dx), coords)); }
+        if ((dy > 0i64) && ((raw u16_at(t, dy + 4i64)) == 32768i64)) { y = y + (raw delta_at(gdef, a.gdef.store, raw u32_at(t, dy), coords)); }
+    }
+    pass Meet{ x: x, y: y };
+};
+func:whole = int64(int64:v) pure never fails { pass ((v + (FINE_ONE >> 1i64)) >> 30i64); };
+
+// `child` gets a new parent, but has one already, and that one another perhaps: turns this chain round, so that all of it hangs on `child`. It ends where it reaches
+// the new parent.
+func:turn_chain = NIL(Apply->:a, Buffer->:b, int64:child, int64:parent) never fails {
+    int64:n = 0i64;
+    int64:i = child;
+    drop set_place(a, 0i64, child);
+    while (n <= DEEPEST_NESTING) decreases (DEEPEST_NESTING + 1i64 - n) {
+        GlyphPos:p = raw pos_at(b, i);
+        int64:chain = raw chain_of(p);
+        int64:type = raw type_of(p);
+        if ((chain == 0i64) || ((type & BY_CURSIVE) == 0i64)) { break; }
+        drop put_pos(b, i, raw attached(p, 0i64, type));
+        i = i + chain;
+        if ((i < 0i64) || (i >= b.len) || (i == parent) || (chain == -32768i64)) { break; }
+        n = n + 1i64;
+        drop set_place(a, n, i);
+    }
+    while (n > 0i64) decreases n {
+        int64:to = raw place_at(a, n);
+        n = n - 1i64;
+        int64:from = raw place_at(a, n);
+        GlyphPos:p = raw pos_at(b, to);
+        p.y_offset = raw saturated(0i64 - ((raw pos_at(b, from)).y_offset => int64));
+        drop put_pos(b, to, raw attached(p, from - to, BY_CURSIVE));
+    }
+    pass NIL;
+};
+
+func:join = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:at, int64:index) never fails {
+    if ((raw u16_at(t, at)) != 1i64) { pass false; }
+    int64:n = raw u16_at(t, at + 4i64);
+    int64:entry_at = is (index < n) : (raw part16(t, at, at + 6i64 + index * 4i64)) : 0i64;
+    if (entry_at == 0i64) { pass false; }
+    int64:i = raw find_prev(a, b, t, gdef, b.idx, false, 0u32, WANT_ANY, 0i64);
+    if (i < 0i64) { drop unsafe_to_concat_from_out(b, a.stop, b.idx + 1i64); pass false; }
+    int64:before = raw coverage(t, raw part16(t, at, at + 2i64), (raw info_at(b, i)).glyph_id => int64);
+    int64:exit_at = is ((before >= 0i64) && (before < n)) : (raw part16(t, at, at + 8i64 + before * 4i64)) : 0i64;
+    if (exit_at == 0i64) { drop unsafe_to_concat_from_out(b, i, b.idx + 1i64); pass false; }
+    int64:j = b.idx;
+    drop unsafe_to_break(b, i, j + 1i64);
+    Meet:out = raw meet_at(a, t, gdef, coords, exit_at);
+    Meet:in_ = raw meet_at(a, t, gdef, coords, entry_at);
+    GlyphPos:p = raw pos_at(b, i);
+    GlyphPos:q = raw pos_at(b, j);
+    if (a.leftwards) {
+        int64:d = (raw whole(out.x)) + (p.x_offset => int64);
+        p.x_advance = raw plus(p.x_advance, 0i64 - d);
+        p.x_offset = raw plus(p.x_offset, 0i64 - d);
+        q.x_advance = raw saturated((raw whole(in_.x)) + (q.x_offset => int64));
+    } else {
+        p.x_advance = raw saturated((raw whole(out.x)) + (p.x_offset => int64));
+        int64:d = (raw whole(in_.x)) + (q.x_offset => int64);
+        q.x_advance = raw plus(q.x_advance, 0i64 - d);
+        q.x_offset = raw plus(q.x_offset, 0i64 - d);
+    }
+    drop put_pos(b, i, p);
+    drop put_pos(b, j, q);
+    // One of them hangs on the other, which stays where it is.
+    int64:child = j;
+    int64:parent = i;
+    int64:rise = 0i64 - (raw whole(in_.y - out.y));
+    if ((a.flag & 1i64) != 0i64) { child = i; parent = j; rise = raw whole(in_.y - out.y); }
+    drop turn_chain(a, b, child, parent);
+    int64:chain = parent - child;
+    if (raw fits_chain(chain)) {
+        b.scratch = b.scratch | HAS_ATTACHMENT;
+        GlyphPos:c = raw attached(raw pos_at(b, child), chain, BY_CURSIVE);
+        c.y_offset = raw saturated(rise);
+        drop put_pos(b, child, c);
+        GlyphPos:o = raw pos_at(b, parent);
+        if ((raw chain_of(o)) == 0i64 - chain) {                // it hung on the child
+            o = raw attached(o, 0i64, raw type_of(o));
+            o.y_offset = 0i32;
+            drop put_pos(b, parent, o);
+        }
+    } else {
+        GlyphPos:c = raw pos_at(b, child);
+        drop put_pos(b, child, raw attached(c, 0i64, raw type_of(c)));
+    }
+    b.idx = b.idx + 1i64;
+    pass true;
+};
+
+// How far above the line a glyph is, with all that it hangs on.
+func:height_of = int64(Buffer->:b, int64:i) never fails {
+    int64:at = i;
+    GlyphPos:p = raw pos_at(b, i);
+    int64:y = p.y_offset => int64;
+    int64:left = b.len - 1i64;
+    while ((left > 0i64) && (((raw type_of(p)) & BY_CURSIVE) != 0i64)) decreases left {
+        int64:chain = raw chain_of(p);
+        at = at + chain;
+        if ((chain == 0i64) || (at < 0i64) || (at >= b.len)) { break; }
+        p = raw pos_at(b, at);
+        y = (raw saturated(y + (p.y_offset => int64))) => int64;
+        left = left - 1i64;
+    }
+    pass y;
+};
+
+// Puts the current glyph, a mark, on the glyph at `under`, whose point for marks of this class is in a table of `rows` rows. When it has none, another subtable may.
+func:put_on = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:marks, int64:mark, int64:table, int64:row, int64:classes, int64:under) never fails {
+    bool:there = (marks > 0i64) && (mark < (raw u16_at(t, marks)));
+    int64:class = is (there) : (raw u16_at(t, marks + 2i64 + mark * 4i64)) : 0i64;
+    int64:mark_at = is (there) : (raw part16(t, marks, marks + 4i64 + mark * 4i64)) : 0i64;
+    if ((table == 0i64) || (row >= (raw u16_at(t, table))) || (class >= classes)) { pass false; }
+    int64:base_at = raw part16(t, table, table + 2i64 + (row * classes + class) * 2i64);
+    if (base_at == 0i64) { pass false; }
+    drop unsafe_to_break(b, under, b.idx + 1i64);
+    int64:chain = under - b.idx;
+    GlyphPos:p = raw pos_at(b, b.idx);
+    if (raw fits_chain(chain)) {
+        Meet:m = raw meet_at(a, t, gdef, coords, mark_at);
+        Meet:o = raw meet_at(a, t, gdef, coords, base_at);
+        int64:height = raw height_of(b, under);
+        p = raw attached(p, chain, BY_MARK);
+        p.x_offset = raw saturated(raw whole(o.x - m.x));
+        p.y_offset = raw saturated((raw whole(o.y - m.y)) + height);
+        b.scratch = b.scratch | HAS_ATTACHMENT;
+    } else { p = raw attached(p, 0i64, raw type_of(p)); }
+    drop put_pos(b, b.idx, p);
+    b.idx = b.idx + 1i64;
+    pass true;
+};
+
+// Whether a glyph can carry marks. Of the pieces of one that was taken apart only the first does, but where a mark is among them there is a new beginning.
+func:carries = bool(Buffer->:b, int64:i, bool:ligature) never fails {
+    GlyphInfo:g = raw info_at(b, i);
+    int64:part = raw lig_part(g);
+    if (((g.var1 & MULTIPLIED) == 0u32) || (part == 0i64)) { pass true; }
+    if (ligature) { pass false; }
+    if (i == 0i64) { pass true; }
+    GlyphInfo:h = raw info_at(b, i - 1i64);
+    pass ((raw is_mark(h)) || ((h.var1 & MULTIPLIED) == 0u32) || ((raw lig_id(g)) != (raw lig_id(h))) || (part != (raw lig_part(h)) + 1i64));
+};
+
+// The last glyph before the current one that isn't a mark, or -1. It is remembered: a line of marks looks at it only once.
+func:find_base = int64(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:bases, bool:ligature) never fails {
+    if (a.last_base_until > b.idx) { a.last_base_until = 0i64; a.last_base = -1i64; }
+    int64:flag = a.flag;
+    a.flag = SKIP_MARKS;
+    int64:j = b.idx;
+    while (j > a.last_base_until) decreases (j - a.last_base_until) {
+        GlyphInfo:g = raw info_at(b, j - 1i64);
+        Verdict:v = raw judge(a, t, gdef, g, false, 0u32, WANT_ANY, 0i64);
+        if ((v == Verdict.Match) && !(raw carries(b, j - 1i64, ligature)) && ((raw coverage(t, bases, g.glyph_id => int64)) < 0i64)) { v = Verdict.Skip; }
+        if (v != Verdict.Skip) { a.last_base = is (v == Verdict.Match) : (j - 1i64) : -1i64; break; }
+        j = j - 1i64;
+    }
+    a.flag = flag;
+    if (!(raw charge_ops(b, b.idx - j))) { pass -1i64; }
+    a.last_base_until = b.idx;
+    if (a.last_base < 0i64) { drop unsafe_to_concat_from_out(b, 0i64, b.idx + 1i64); }
+    pass a.last_base;
+};
+
+func:put_on_base = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:at, int64:mark, bool:ligature) never fails {
+    if ((raw u16_at(t, at)) != 1i64) { pass false; }
+    int64:bases = raw part16(t, at, at + 4i64);
+    int64:under = raw find_base(a, b, t, gdef, bases, ligature);
+    if (under < 0i64) { pass false; }
+    GlyphInfo:g = raw info_at(b, under);
+    int64:row = raw coverage(t, bases, g.glyph_id => int64);
+    int64:table = raw part16(t, at, at + 10i64);
+    if (ligature && (row >= 0i64)) {
+        // The part that the mark was on before the ligature was made, else the last.
+        table = is ((table > 0i64) && (row < (raw u16_at(t, table)))) : (raw part16(t, table, table + 2i64 + row * 2i64)) : 0i64;
+        int64:parts = is (table > 0i64) : (raw u16_at(t, table)) : 0i64;
+        GlyphInfo:m = raw cur(b);
+        int64:part = raw lig_part(m);
+        row = parts - 1i64;
+        if (((raw lig_id(g)) != 0i64) && ((raw lig_id(g)) == (raw lig_id(m))) && (part > 0i64) && (part < parts)) { row = part - 1i64; }
+    }
+    if (row < 0i64) { drop unsafe_to_concat_from_out(b, under, b.idx + 1i64); pass false; }
+    pass (raw put_on(a, b, t, gdef, coords, raw part16(t, at, at + 8i64), mark, table, row, raw u16_at(t, at + 6i64), under));
+};
+
+func:put_on_mark = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:at, int64:mark) never fails {
+    if ((raw u16_at(t, at)) != 1i64) { pass false; }
+    int64:flag = a.flag;
+    a.flag = a.flag & ~14i64;
+    int64:under = raw find_prev(a, b, t, gdef, b.idx, false, 0u32, WANT_ANY, 0i64);
+    a.flag = flag;
+    if (under < 0i64) { drop unsafe_to_concat_from_out(b, a.stop, b.idx + 1i64); pass false; }
+    GlyphInfo:g = raw info_at(b, under);
+    GlyphInfo:m = raw cur(b);
+    int64:id1 = raw lig_id(m);
+    int64:id2 = raw lig_id(g);
+    int64:part1 = raw lig_part(m);
+    int64:part2 = raw lig_part(g);
+    // Both have to be on the same base, or the same part of a ligature. If they aren't, one of them can be a ligature of marks.
+    bool:fine = is (id1 == id2) : ((id1 == 0i64) || (part1 == part2)) : (((id1 > 0i64) && (part1 == 0i64)) || ((id2 > 0i64) && (part2 == 0i64)));
+    int64:row = is (fine && (raw is_mark(g))) : (raw coverage(t, raw part16(t, at, at + 4i64), g.glyph_id => int64)) : -1i64;
+    if (row < 0i64) { drop unsafe_to_concat_from_out(b, under, b.idx + 1i64); pass false; }
+    pass (raw put_on(a, b, t, gdef, coords, raw part16(t, at, at + 8i64), mark, raw part16(t, at, at + 10i64), row, raw u16_at(t, at + 6i64), under));
+};
+
+// Tries a subtable of kind 1 to 6 on the current glyph. True when it was for this glyph: then the current glyph is behind it.
+pub func:position = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:kind, int64:at) never fails {
+    int64:i = raw coverage(t, raw part16(t, at, at + 2i64), (raw cur(b)).glyph_id => int64);
+    if (i < 0i64) { pass false; }
+    if (kind == 1i64) { pass (raw place_one(a, b, t, gdef, coords, at, i)); }
+    if (kind == 2i64) { pass (raw place_pair(a, b, t, gdef, coords, at, i)); }
+    if (kind == 3i64) { pass (raw join(a, b, t, gdef, coords, at, i)); }
+    if (kind == 4i64) { pass (raw put_on_base(a, b, t, gdef, coords, at, i, false)); }
+    if (kind == 5i64) { pass (raw put_on_base(a, b, t, gdef, coords, at, i, true)); }
+    if (kind == 6i64) { pass (raw put_on_mark(a, b, t, gdef, coords, at, i)); }
+    pass false;
+};
+
+// --- When all lookups are done ---------------------------------------------
+
+// Adds to the place of a glyph that of the one it hangs on. A mark also goes back over the advances between them.
+func:follow_chain = NIL(Apply->:a, Buffer->:b, int64:start) never fails {
+    int64:n = 0i64;
+    int64:i = start;
+    drop set_place(a, 0i64, start);
+    while (n <= DEEPEST_NESTING) decreases (DEEPEST_NESTING + 1i64 - n) {
+        GlyphPos:p = raw pos_at(b, i);
+        int64:chain = raw chain_of(p);
+        if (chain == 0i64) { break; }
+        drop put_pos(b, i, raw attached(p, 0i64, raw type_of(p)));
+        i = i + chain;
+        if ((i < 0i64) || (i >= b.len) || (n == DEEPEST_NESTING)) { break; }
+        n = n + 1i64;
+        drop set_place(a, n, i);
+    }
+    while ((n > 0i64) && b.ok) decreases n {
+        int64:under = raw place_at(a, n);
+        n = n - 1i64;
+        i = raw place_at(a, n);
+        GlyphPos:p = raw pos_at(b, i);
+        GlyphPos:o = raw pos_at(b, under);
+        if (((raw type_of(p)) & BY_CURSIVE) != 0i64) { p.y_offset = raw plus(p.y_offset, o.y_offset => int64); drop put_pos(b, i, p); }
+        else {
+            p.x_offset = raw plus(p.x_offset, o.x_offset => int64);
+            // Always the base first: `GPOS` attaches no mark to what follows.
+            if (raw charge_ops(b, i - under)) {
+                int64:k = under;
+                while (k < i) decreases (i - k) {
+                    if (a.leftwards) { p.x_offset = raw plus(p.x_offset, (raw pos_at(b, k + 1i64)).x_advance => int64); }
+                    else { p.x_offset = raw plus(p.x_offset, 0i64 - ((raw pos_at(b, k)).x_advance => int64)); }
+                    k = k + 1i64;
+                }
+            }
+            drop put_pos(b, i, p);
+        }
+    }
+    pass NIL;
+};
+
+pub func:finish_offsets = NIL(Apply->:a, Buffer->:b) never fails {
+    if ((b.scratch & HAS_ATTACHMENT) == 0u32) { pass NIL; }
+    int64:k = 0i64;
+    while ((k < b.len) && b.ok) decreases (b.len - k) {
+        int64:i = is (a.leftwards) : (b.len - 1i64 - k) : k;
+        if ((raw chain_of(raw pos_at(b, i))) != 0i64) { drop follow_chain(a, b, i); }
+        k = k + 1i64;
+    }
+    pass NIL;
+};

@@ -1,0 +1,285 @@
+mod:matching;
+
+// How a rule looks at the glyphs around it. A lookup says which glyphs it doesn't see: marks, ligatures, bases, all marks but those of a class or a set.
+// Joiners and other characters that aren't drawn are passed over too, unless a rule names them.
+//
+// This is hb-ot-layout-gsubgpos.hh, part one: the state while lookups are applied, the search for the next glyph, and matching the glyphs of a rule.
+use "../contracts/buffer_types.npk".*;
+use "../contracts/arrays.npk".{filled};
+use "../buffer/hb_buffer.npk".*;
+use "../ucd/norm_tables_u18.npk".{GC_CF, GC_MN, GC_MC, GC_ME};
+use "../session/sfnt_cursor.npk".*;
+use "./gdef_common.npk".*;
+
+pub fixed int64:LONGEST_RULE = 64i64;           // glyphs in the input of a rule
+pub fixed int64:DEEPEST_NESTING = 64i64;        // lookups inside of one another
+
+// --- What a glyph knows about itself ---------------------------------------
+// `var1` has its kind from GDEF in the lower half, with three bits for its history, then the ligature that it belongs to, and the syllable. `var2` has what
+// Unicode says about its character in the lower half.
+
+pub fixed uint32:SUBSTITUTED = 16u32;
+pub fixed uint32:LIGATED = 32u32;
+pub fixed uint32:MULTIPLIED = 64u32;
+pub fixed uint32:HISTORY = 112u32;
+
+pub fixed uint32:IS_IGNORABLE = 32u32;          // in `var2`, after five bits for the general category
+pub fixed uint32:IS_HIDDEN = 64u32;
+pub fixed uint32:IS_CONTINUATION = 128u32;
+pub fixed uint32:IS_ZWJ = 256u32;               // these for formats only. Marks have their combining class in the same place
+pub fixed uint32:IS_ZWNJ = 512u32;
+
+pub func:props_of = int64(GlyphInfo:g) pure never fails { pass ((g.var1 & 65535u32) => int64); };
+pub func:with_props = GlyphInfo(GlyphInfo:g, int64:props) pure never fails {
+    GlyphInfo:r = g;
+    r.var1 = (g.var1 & 4294901760u32) | ((props & 65535i64) =>! uint32);
+    pass r;
+};
+pub func:is_mark = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 8u32) != 0u32); };
+pub func:is_base = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 2u32) != 0u32); };
+pub func:is_ligature = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 4u32) != 0u32); };
+pub func:syllable_of = uint32(GlyphInfo:g) pure never fails { pass (g.var1 >> 24u32); };
+pub func:unicode_category = int64(GlyphInfo:g) pure never fails { pass ((g.var2 & 31u32) => int64); };
+
+// The ligature that a glyph is or belongs to, 0 for none, and which of its parts a mark is on, 0 for the ligature itself. Pieces of a glyph that was
+// taken apart are numbered in the same place.
+pub func:lig_id = int64(GlyphInfo:g) pure never fails { pass (((g.var1 >> 21u32) & 7u32) => int64); };
+pub func:lig_part = int64(GlyphInfo:g) pure never fails { pass (is ((g.var1 & 1048576u32) != 0u32) : 0i64 : (((g.var1 >> 16u32) & 15u32) => int64)); };
+pub func:lig_parts = int64(GlyphInfo:g) pure never fails {
+    pass (is (((g.var1 & 4u32) != 0u32) && ((g.var1 & 1048576u32) != 0u32)) : (((g.var1 >> 16u32) & 15u32) => int64) : 1i64);
+};
+// The same for a glyph that becomes a part of a ligature: all pieces of one that was taken apart count as one.
+pub func:lig_parts_added = int64(GlyphInfo:g) pure never fails {
+    if (((g.var1 & MULTIPLIED) != 0u32) && ((raw lig_part(g)) != 0i64)) { pass 0i64; }
+    pass (raw lig_parts(g));
+};
+func:with_lig = GlyphInfo(GlyphInfo:g, int64:lig) pure never fails {
+    GlyphInfo:r = g;
+    r.var1 = (g.var1 & 4278255615u32) | (((lig & 255i64) << 16i64) =>! uint32);
+    pass r;
+};
+pub func:as_ligature = GlyphInfo(GlyphInfo:g, int64:id, int64:parts) never fails { pass (raw with_lig(g, (id << 5i64) | 16i64 | (parts & 15i64))); };
+pub func:as_part = GlyphInfo(GlyphInfo:g, int64:id, int64:part) never fails { pass (raw with_lig(g, (id << 5i64) | (part & 15i64))); };
+
+pub func:is_unicode_mark = bool(GlyphInfo:g) never fails {
+    int64:c = raw unicode_category(g);
+    pass ((c == GC_MN) || (c == GC_MC) || (c == GC_ME));
+};
+pub func:ignorable = bool(GlyphInfo:g) pure never fails { pass (((g.var2 & IS_IGNORABLE) != 0u32) && ((g.var1 & SUBSTITUTED) == 0u32)); };
+pub func:zwj = bool(GlyphInfo:g) never fails { pass (((raw unicode_category(g)) == GC_CF) && ((g.var2 & IS_ZWJ) != 0u32)); };
+pub func:zwnj = bool(GlyphInfo:g) never fails { pass (((raw unicode_category(g)) == GC_CF) && ((g.var2 & IS_ZWNJ) != 0u32)); };
+
+// --- The state while lookups are applied -----------------------------------
+
+pub struct:Apply = {
+    bool:positioning;           // `GPOS`, else `GSUB`
+    bool:leftwards;             // the text runs from right to left
+    uint32:mask;                // the glyphs with one of these bits are looked at
+    int64:flag;                 // of the lookup: what it skips
+    bool:auto_zwnj;
+    bool:auto_zwj;
+    bool:per_syllable;
+    bool:random;
+    int64:chance;               // the last number that was drawn
+    Gdef:gdef;
+    int64:sets;                 // of marks
+    int64:nesting;              // lookups that are open inside of one another
+    List<int64>:places;         // where the glyphs of the rule that matched are. Always LONGEST_RULE + 2
+    int64:stop;                 // where the last search ended
+    int64:parts;                // what the glyphs of a new ligature stand for
+    int64:last_base;            // for marks: the base that was found last, and from where on it has to be looked for
+    int64:last_base_until;
+    List<Rule>:rules;           // of contexts that are open. Always DEEPEST_NESTING
+    List<int64>:rule_places;    // LONGEST_RULE for each of them
+};
+
+// A context whose lookups are being applied: `count` glyphs matched, and its records say which lookup is for which.
+#[derive(Copy)]
+pub struct:Rule = { int64:count; int64:records; int64:left; int64:at; int64:stop; int64:len; int64:missed; };
+pub fixed Rule:NO_RULE = Rule{ count: 0i64, records: 0i64, left: 0i64, at: 0i64, stop: 0i64, len: 0i64, missed: 0i64 };
+
+pub func:apply_make = Apply() never fails {
+    pass Apply{ positioning: false, leftwards: false, mask: 1u32, flag: 0i64, auto_zwnj: true, auto_zwj: true, per_syllable: false, random: false, chance: 1i64,
+                gdef: Gdef{ classes: 0i64, carets: 0i64, mark_classes: 0i64, mark_sets: 0i64, store: 0i64 }, sets: 0i64, nesting: 0i64,
+                places: raw filled(LONGEST_RULE + 2i64, 0i64), stop: 0i64, parts: 0i64, last_base: -1i64, last_base_until: 0i64,
+                rules: raw filled(DEEPEST_NESTING, NO_RULE), rule_places: raw filled(DEEPEST_NESTING * LONGEST_RULE, 0i64) };
+};
+
+// Takes the flag of a lookup. A set of marks that isn't there filters nothing.
+pub func:set_flag = NIL(Apply->:a, int64:flag) never fails {
+    a.flag = is (((flag & ONLY_MARK_SET) != 0i64) && ((flag >> 16i64) >= a.sets)) : (flag & ~ONLY_MARK_SET) : flag;
+    pass NIL;
+};
+
+pub func:place_at = int64(Apply->:a, int64:i) never fails { pass (is ((i >= 0i64) && (i < a.places.count)) : a.places[i] : 0i64); };
+pub func:set_place = NIL(Apply->:a, int64:i, int64:v) never fails { if ((i >= 0i64) && (i < a.places.count)) { a.places[i] = v; } pass NIL; };
+
+// Whether a lookup sees a glyph
+pub func:is_seen = bool(Apply->:a, fixed uint8[]:gdef, GlyphInfo:g) never fails {
+    int64:p = raw props_of(g);
+    if ((p & a.flag & 14i64) != 0i64) { pass false; }
+    if ((p & MARK_GLYPH) == 0i64) { pass true; }
+    if ((a.flag & ONLY_MARK_SET) != 0i64) { pass (raw in_mark_set(gdef, a.gdef, a.flag >> 16i64, g.glyph_id => int64)); }
+    if ((a.flag & ONLY_MARK_CLASS) != 0i64) { pass ((a.flag & ONLY_MARK_CLASS) == (p & ONLY_MARK_CLASS)); }
+    pass true;
+};
+
+// --- Looking for a glyph ---------------------------------------------------
+
+// What a glyph has to be: any that isn't passed over, any at all, a glyph with this number, one of this class in the ClassDef at `at`, or one in the Coverage table that this offset from `at` is.
+#[derive(Copy)]
+pub enum:Wanted = { Any; Whatever; Glyph; Class; Covered; };
+#[derive(Copy)]
+pub struct:Want = { Wanted:kind; int64:at; };
+pub fixed Want:WANT_ANY = Want{ kind: Wanted.Any, at: 0i64 };
+pub fixed Want:WANT_WHATEVER = Want{ kind: Wanted.Whatever, at: 0i64 };
+pub fixed Want:WANT_GLYPH = Want{ kind: Wanted.Glyph, at: 0i64 };
+
+pub func:fits = bool(fixed uint8[]:t, Want:w, int64:value, int64:glyph) never fails {
+    if (w.kind == Wanted.Glyph) { pass (glyph == value); }
+    if (w.kind == Wanted.Class) { pass ((raw class_of(t, w.at, glyph)) == value); }
+    if (w.kind == Wanted.Covered) { pass ((value > 0i64) && ((raw coverage(t, w.at + value, glyph)) >= 0i64)); }
+    pass true;
+};
+
+#[derive(Copy)]
+pub enum:Verdict = { Match; NoMatch; Skip; };
+
+// Whether a glyph is passed over: always, or only when it isn't what is wanted.
+#[derive(Copy)]
+pub enum:Passing = { Never; Always; Maybe; };
+
+pub func:passes = Passing(Apply->:a, fixed uint8[]:gdef, GlyphInfo:g, bool:context) never fails {
+    if (!(raw is_seen(a, gdef, g))) { pass Passing.Always; }
+    if (!(raw ignorable(g))) { pass Passing.Never; }
+    // Joiners count in `GSUB`, unless the feature leaves them to us; around a rule only ZWNJ can.
+    if ((raw zwnj(g)) && !(a.positioning || (context && a.auto_zwnj))) { pass Passing.Never; }
+    if ((raw zwj(g)) && !(context || a.auto_zwj)) { pass Passing.Never; }
+    if (((g.var2 & IS_HIDDEN) != 0u32) && !a.positioning) { pass Passing.Never; }
+    pass Passing.Maybe;
+};
+
+pub func:judge = Verdict(Apply->:a, fixed uint8[]:t, fixed uint8[]:gdef, GlyphInfo:g, bool:context, uint32:syllable, Want:w, int64:value) never fails {
+    if (!a.positioning && a.per_syllable && (syllable != 0u32) && (syllable != (raw syllable_of(g)))) { pass Verdict.NoMatch; }
+    Passing:p = raw passes(a, gdef, g, context);
+    if (p == Passing.Always) { pass Verdict.Skip; }
+    bool:here = (g.mask_flags & (is (context) : ~0u32 : a.mask)) != 0u32;
+    if (here && (w.kind != Wanted.Any)) { here = raw fits(t, w, value, g.glyph_id => int64); if (here) { pass Verdict.Match; } }
+    if (here && (p == Passing.Never)) { pass Verdict.Match; }
+    pass (is (p == Passing.Never) : Verdict.NoMatch : Verdict.Skip);
+};
+
+// The place of the next glyph behind `from` that the lookup sees, when it is what is wanted. Else -1, and `stop` is where the search can go wrong
+// when text is put there.
+pub func:find_next = int64(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:from, bool:context, uint32:syllable, Want:w, int64:value) never fails {
+    int64:i = from + 1i64;
+    int64:found = -1i64;
+    a.stop = b.len;
+    while (i < b.len) decreases (b.len - i) {
+        Verdict:v = raw judge(a, t, gdef, raw info_at(b, i), context, syllable, w, value);
+        if (v == Verdict.Match) { found = i; break; }
+        if (v == Verdict.NoMatch) { a.stop = i + 1i64; break; }
+        i = i + 1i64;
+    }
+    if (i - from > 32i64) { discard(raw charge_ops(b, (i - from - 1i64) >> 5i64)); }
+    pass found;
+};
+
+// The same backwards, among the glyphs that are finished.
+pub func:find_prev = int64(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:from, bool:context, uint32:syllable, Want:w, int64:value) never fails {
+    int64:i = from - 1i64;
+    int64:found = -1i64;
+    a.stop = 0i64;
+    while (i >= 0i64) decreases (i + 1i64) {
+        Verdict:v = raw judge(a, t, gdef, is (b.have_output) : (raw out_at(b, i)) : (raw info_at(b, i)), context, syllable, w, value);
+        if (v == Verdict.Match) { found = i; break; }
+        if (v == Verdict.NoMatch) { a.stop = is (i > 1i64) : (i - 1i64) : 0i64; break; }
+        i = i - 1i64;
+    }
+    if (from - i > 32i64) { discard(raw charge_ops(b, (from - i - 1i64) >> 5i64)); }
+    pass found;
+};
+
+// --- Matching a rule -------------------------------------------------------
+
+// Whether the glyphs from the one at `idx` on are the input of a rule of `count` glyphs, whose first one is known to fit; the others are 16-bit numbers from `values` on.
+// Then their places are in `places`, and `parts` is what a ligature of them stands for. `stop` is where they end, or where it went wrong.
+pub func:match_input = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:count, int64:values, Want:w) never fails {
+    GlyphInfo:first = raw cur(b);
+    drop set_place(a, 0i64, b.idx);
+    if (count == 1i64) { a.stop = b.idx + 1i64; a.parts = raw lig_parts(first); pass true; }
+    a.stop = 0i64;
+    if ((count > LONGEST_RULE) || (count < 1i64)) { pass false; }
+    // Glyphs on different parts of an older ligature don't become one, unless the lookup doesn't see that ligature. Those on the first glyph itself may.
+    int64:first_lig = raw lig_id(first);
+    int64:first_part = raw lig_part(first);
+    uint32:syllable = raw syllable_of(first);
+    int64:known = 0i64;                 // about that ligature: 1 when it is in the way, 2 when it isn't seen
+    int64:parts = 0i64;
+    int64:at = b.idx;
+    int64:i = 1i64;
+    while (i < count) decreases (count - i) {
+        at = raw find_next(a, b, t, gdef, at, false, syllable, w, raw u16_at(t, values + (i - 1i64) * 2i64));
+        if (at < 0i64) { pass false; }
+        drop set_place(a, i, at);
+        GlyphInfo:g = raw info_at(b, at);
+        int64:lig = raw lig_id(g);
+        int64:part = raw lig_part(g);
+        if ((first_lig != 0i64) && (first_part != 0i64)) {
+            if ((first_lig != lig) || (first_part != part)) {
+                if (known == 0i64) { known = raw ligature_unseen(a, b, gdef, first_lig); }
+                if (known == 1i64) { a.stop = 0i64; pass false; }
+            }
+        } else if ((lig != 0i64) && (part != 0i64) && (lig != first_lig)) { a.stop = 0i64; pass false; }
+        parts = parts + (raw lig_parts_added(g));
+        i = i + 1i64;
+    }
+    a.stop = at + 1i64;
+    a.parts = parts + (raw lig_parts(first));
+    pass true;
+};
+
+// Looks for the ligature with this number just before: 2 when it is there and the lookup doesn't see it, else 1.
+func:ligature_unseen = int64(Apply->:a, Buffer->:b, fixed uint8[]:gdef, int64:lig) never fails {
+    int64:j = b.out_len;
+    int64:from = j;
+    bool:found = false;
+    while (j > 0i64) decreases j {
+        GlyphInfo:g = is (b.have_output) : (raw out_at(b, j - 1i64)) : (raw info_at(b, j - 1i64));
+        if ((raw lig_id(g)) != lig) { break; }
+        j = j - 1i64;
+        if ((raw lig_part(g)) == 0i64) { found = true; break; }
+    }
+    discard(raw charge_ops(b, from - j));
+    if (!found) { pass 1i64; }
+    GlyphInfo:g = is (b.have_output) : (raw out_at(b, j)) : (raw info_at(b, j));
+    pass (is ((raw passes(a, gdef, g, false)) == Passing.Always) : 2i64 : 1i64);
+};
+
+// Whether the glyphs before are what a rule wants, the nearest first. `stop` is the farthest one, or where it went wrong.
+pub func:match_before = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:count, int64:values, Want:w) never fails {
+    int64:at = raw backtrack_len(b);
+    uint32:syllable = raw syllable_of(raw cur(b));
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        at = raw find_prev(a, b, t, gdef, at, true, syllable, w, raw u16_at(t, values + i * 2i64));
+        if (at < 0i64) { pass false; }
+        i = i + 1i64;
+    }
+    a.stop = at;
+    pass true;
+};
+
+// And the glyphs from `from` on.
+pub func:match_after = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:count, int64:values, Want:w, int64:from) never fails {
+    int64:at = from - 1i64;
+    uint32:syllable = raw syllable_of(raw cur(b));
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        at = raw find_next(a, b, t, gdef, at, true, syllable, w, raw u16_at(t, values + i * 2i64));
+        if (at < 0i64) { pass false; }
+        i = i + 1i64;
+    }
+    a.stop = at + 1i64;
+    pass true;
+};

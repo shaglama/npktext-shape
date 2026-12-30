@@ -10,6 +10,11 @@
 #include "hb-ot-cmap-table.hh"
 #include "hb-ot-hmtx-table.hh"
 #include "hb-ot-kern-table.hh"
+#include "OT/glyf/glyf.hh"
+#include "hb-ot-map.hh"
+#include "hb-ot-layout-gdef-table.hh"
+#include "hb-ot-layout-gsub-table.hh"
+#include "hb-ot-layout-gpos-table.hh"
 #include "hb-ot-shaper-arabic-table.hh"
 #include "hb-ot-shaper-indic.hh"
 #include "hb-ot-shaper-indic-machine.hh"
@@ -317,4 +322,184 @@ hbx_paint (hb_font_t *font, hb_codepoint_t glyph, unsigned palette, uint32_t tex
   hb_color_t color = HB_COLOR (text >> 8 & 255, text >> 16 & 255, text >> 24, text & 255);
   if (!hb_font_paint_glyph_or_fail (font, glyph, funcs, &r, palette, color)) return 0;
   return r.used / 14;
+}
+
+struct words_t
+{
+  uint32_t *at; unsigned used, most;
+  void put (uint32_t v) { if (used < most) at[used] = v; used++; }
+};
+
+// HarfBuzz can find a point of an outline, but leaves that out of its own functions for a font.
+static hb_bool_t
+outline_point (hb_font_t *font, void *, hb_codepoint_t glyph, unsigned i, hb_position_t *x, hb_position_t *y, void *)
+{ return font->face->table.glyf->get_contour_point (font, glyph, i, x, y); }
+
+// What the tables for layout say, at the coordinates of the font: for each glyph its kind, a bit for each of the first 32 sets of marks, and its carets,
+// their number first. Then for `GSUB` and `GPOS` the number of lookups, for each its flag, the number of its subtables, whether it is reverse, and the number
+// of glyphs that it can begin with, with their numbers; the set of features for these coordinates; and for each feature its tag, the number of its lookups and
+// these. `ask` has questions of five numbers, a table, three tags of a script and one of a language: the tag that was chosen, whether it is one of the
+// three, the feature that is always there, and the number of other features and these; and for each of these which one is found by its tag.
+DOOR unsigned
+hbx_layout (hb_font_t *font, const uint32_t *ask, unsigned questions, uint32_t *out, unsigned most)
+{
+  words_t w = {out, 0, most};
+  hb_face_t *face = font->face;
+  hb_font_funcs_t *funcs = hb_font_funcs_create ();
+  hb_font_funcs_set_glyph_contour_point_func (funcs, outline_point, nullptr, nullptr);
+  hb_font_t *drawn = hb_font_create_sub_font (font);
+  hb_font_set_funcs (drawn, funcs, nullptr, nullptr);
+  const auto &gdef = *face->table.GDEF;
+  unsigned glyphs = face->get_num_glyphs ();
+  for (unsigned g = 0; g < glyphs; g++)
+  {
+    w.put (gdef.get_glyph_props (g));
+    uint32_t sets = 0;
+    for (unsigned i = 0; i < 32; i++) sets |= (uint32_t) gdef.table->mark_set_covers (i, g) << i;
+    w.put (sets);
+    hb_position_t carets[64];
+    unsigned n = 64, all = hb_ot_layout_get_ligature_carets (drawn, HB_DIRECTION_LTR, g, 0, &n, carets);
+    w.put (all);
+    for (unsigned i = 0; i < n; i++) w.put (carets[i]);
+  }
+  hb_tag_t tables[] = {HB_OT_TAG_GSUB, HB_OT_TAG_GPOS};
+  for (unsigned t = 0; t < 2; t++)
+  {
+    unsigned lookups = hb_ot_layout_table_get_lookup_count (face, tables[t]);
+    w.put (lookups);
+    for (unsigned i = 0; i < lookups; i++)
+    {
+      hb_set_t set;
+      const OT::Lookup *l;
+      bool reverse = false;
+      if (t == 0) { const auto &s = face->table.GSUB->table->get_lookup (i); s.collect_coverage (&set); reverse = s.get_subtable_count () && s.is_reverse (); l = &s; }
+      else { const auto &p = face->table.GPOS->table->get_lookup (i); p.collect_coverage (&set); l = &p; }
+      w.put (l->get_props ());
+      w.put (l->get_subtable_count ());
+      w.put (reverse);
+      w.put (set.get_population ());
+      hb_codepoint_t g = HB_SET_VALUE_INVALID;
+      while (set.next (&g)) w.put (g);
+    }
+    unsigned variation = 0, n;
+    const int *coords = hb_font_get_var_coords_normalized (font, &n);
+    hb_ot_layout_table_find_feature_variations (face, tables[t], coords, n, &variation);
+    w.put (variation);
+    unsigned features = hb_ot_layout_table_get_feature_tags (face, tables[t], 0, nullptr, nullptr);
+    w.put (features);
+    for (unsigned i = 0; i < features; i++)
+    {
+      unsigned one = 1, index[256], some = 256;
+      hb_tag_t tag = 0;
+      hb_ot_layout_table_get_feature_tags (face, tables[t], i, &one, &tag);
+      w.put (tag);
+      unsigned all = hb_ot_layout_feature_with_variations_get_lookups (face, tables[t], i, variation, 0, &some, index);
+      w.put (all);
+      for (unsigned k = 0; k < some; k++) w.put (index[k]);
+    }
+  }
+  for (; questions; questions--, ask += 5)
+  {
+    hb_tag_t table = tables[ask[0]], chosen = 0;
+    unsigned script = 0, language = 0, required = 0, some = 256, index[256], n = 0;
+    hb_tag_t tags[3];
+    for (unsigned i = 1; i < 4; i++) if (ask[i]) tags[n++] = ask[i];
+    bool own = hb_ot_layout_table_select_script (face, table, n, tags, &script, &chosen);
+    hb_ot_layout_script_select_language (face, table, script, ask[4] ? 1 : 0, ask + 4, &language);
+    w.put (chosen);
+    w.put (own);
+    hb_ot_layout_language_get_required_feature_index (face, table, script, language, &required);
+    w.put (required);
+    unsigned all = hb_ot_layout_language_get_feature_indexes (face, table, script, language, 0, &some, index);
+    w.put (all);
+    for (unsigned k = 0; k < some; k++)
+    {
+      unsigned one = 1, found = 0;
+      hb_tag_t tag = 0;
+      hb_ot_layout_table_get_feature_tags (face, table, index[k], &one, &tag);
+      hb_ot_layout_language_find_feature (face, table, script, language, tag, &found);
+      w.put (index[k]);
+      w.put (found);
+    }
+  }
+  hb_font_destroy (drawn);
+  hb_font_funcs_destroy (funcs);
+  return w.used;
+}
+
+// Applies lookups to texts of glyphs. A text begins with nine numbers: its glyphs, its lookups, whether it runs from right to left, the flags and the
+// cluster level of the buffer, the work and the length that are allowed, and what random numbers begin with. For each lookup there are its number, the bits
+// that glyphs have for it, and four bits: ZWNJ and ZWJ are passed over, alternates are random, and syllables are kept apart. For each glyph there are its
+// number, cluster and mask, the two upper bytes of `var1` and more bits for its lower half << 16, and `var2`. Writes for a text whether the buffer is good and its glyphs, for each glyph number, cluster, mask, `var1` and
+// `var2`, and for `GPOS`, where a glyph is 500 + number % 100 wide, its advance and both offsets.
+DOOR unsigned
+hbx_lookups (hb_font_t *font, unsigned table, const uint32_t *in, unsigned words, uint32_t *out, unsigned most)
+{
+  words_t w = {out, 0, most};
+  const uint32_t *stop = in + words;
+  while (in < stop)
+  {
+    unsigned n = in[0], count = in[1];
+    hb_buffer_t *b = hb_buffer_create ();
+    b->flags = (hb_buffer_flags_t) (in[3] & 4 ? HB_BUFFER_FLAG_PRODUCE_UNSAFE_TO_CONCAT : 0);
+    b->cluster_level = (hb_buffer_cluster_level_t) in[4];
+    b->props.direction = in[2] ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+    const uint32_t *l = in + 8, *g = l + 3 * count;
+    for (unsigned i = 0; i < n; i++) b->add (g[5 * i], g[5 * i + 1]);
+    b->enter ();
+    _hb_buffer_allocate_unicode_vars (b);
+    _hb_buffer_allocate_gsubgpos_vars (b);
+    HB_BUFFER_XALLOCATE_VAR (b, allocate_var, var1.u8[3]);          // the syllable. It would be used as a cache
+    b->max_ops = in[5];
+    b->max_len = in[6];
+    b->random_state = in[7];
+    hb_ot_layout_substitute_start_with_digest (font, b);
+    for (unsigned i = 0; i < n; i++)
+    {
+      b->info[i].mask = g[5 * i + 2];
+      b->info[i].var1.u8[2] = g[5 * i + 3];
+      b->info[i].var1.u8[3] = g[5 * i + 3] >> 8;
+      b->info[i].var1.u16[0] |= g[5 * i + 3] >> 16;
+      b->info[i].var2.u32 = g[5 * i + 4];
+    }
+    hb_ot_map_t map;
+    map.init ();
+    for (unsigned i = 0; i < count; i++)
+    {
+      hb_ot_map_t::lookup_map_t *one = map.lookups[table].push ();
+      one->index = l[3 * i];
+      one->mask = l[3 * i + 1];
+      one->auto_zwnj = l[3 * i + 2] & 1;
+      one->auto_zwj = l[3 * i + 2] >> 1 & 1;
+      one->random = l[3 * i + 2] >> 2 & 1;
+      one->per_syllable = l[3 * i + 2] >> 3 & 1;
+    }
+    hb_ot_map_t::stage_map_t *stage = map.stages[table].push ();
+    stage->last_lookup = count;
+    stage->pause_func = nullptr;
+    if (table == 0) map.substitute (nullptr, font, b);
+    else
+    {
+      b->clear_positions ();
+      for (unsigned i = 0; i < n; i++) b->pos[i].x_advance = 500 + b->info[i].codepoint % 100;
+      OT::Layout::GPOS::position_start (font, b);
+      map.position (nullptr, font, b);
+      OT::Layout::GPOS::position_finish_offsets (font, b);
+    }
+    map.fini ();
+    w.put (b->successful);
+    w.put (b->len);
+    for (unsigned i = 0; i < b->len; i++)
+    {
+      const hb_glyph_info_t &o = b->info[i];
+      for (uint32_t v : {o.codepoint, o.cluster, o.mask, o.var1.u32, o.var2.u32}) w.put (v);
+      if (table == 1) for (int v : {b->pos[i].x_advance, b->pos[i].x_offset, b->pos[i].y_offset}) w.put (v);
+    }
+    HB_BUFFER_XALLOCATE_VAR (b, deallocate_var, var1.u8[3]);
+    _hb_buffer_deallocate_gsubgpos_vars (b);
+    _hb_buffer_deallocate_unicode_vars (b);
+    hb_buffer_destroy (b);
+    in = g + 5 * n;
+  }
+  return w.used;
 }

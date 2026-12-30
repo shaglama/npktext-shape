@@ -125,14 +125,37 @@ class Program:
                 print(line)
 
 
+# Errors of HarfBuzz 15.2.0 that this library doesn't share. The reference is built without them: file, what is there once, what it should be.
+#   A rule with text before or after it whose input doesn't fit leaves no flag that text put here can change the glyphs. The next rule sets it all the same
+#   when there are more than four, and so do rules without text around them.
+HARFBUZZ_ERRORS = [
+    ("hb-ot-layout-gsubgpos.hh", "  if (!(match_input (c,\n\t\t     inputCount, input,\n\t\t     lookup_context.funcs.match[1], lookup_context.match_data[1],\n"
+     "\t\t     &match_end) && (end_index = match_end)\n",
+     "  if (!((match_input (c,\n\t\t     inputCount, input,\n\t\t     lookup_context.funcs.match[1], lookup_context.match_data[1],\n"
+     "\t\t     &match_end) ? (end_index = match_end) : (end_index = hb_max (match_end, end_index), 0u))\n"),
+]
+
+
 def harfbuzz() -> Path:
-    """HarfBuzz at the pinned commit as a shared library, with the doors of tests/hb_internals.cc. The whole of it is one C++ file, which is
-    compiled once."""
+    """HarfBuzz at the pinned commit as a shared library, without the errors above and with the doors of tests/hb_internals.cc. The whole of it is one C++
+    file, which is compiled once."""
     source, doors = asset("harfbuzz"), Path(__file__).with_name("hb_internals.cc")
-    stamp = (source / STAMP).read_bytes()
-    whole = CACHE / f"harfbuzz-{stamp.decode()[:12]}.o"
+    stamp = (source / STAMP).read_bytes() + repr(HARFBUZZ_ERRORS).encode()
+    mended = CACHE / f"harfbuzz-{hashlib.sha256(stamp).hexdigest()[:12]}"
+    whole = Path(f"{mended}.o")
     made = CACHE / f"libharfbuzz-{hashlib.sha256(stamp + doors.read_bytes()).hexdigest()[:12]}.so"
-    flags = ["g++", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti", "-DHB_NO_MT", "-I", source]
+    flags = ["g++", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti", "-DHB_NO_MT", "-I", mended]
+    if not mended.is_dir():
+        half = Path(tempfile.mkdtemp(dir=CACHE))
+        shutil.copytree(source, half, dirs_exist_ok=True)
+        for name, wrong, right in HARFBUZZ_ERRORS:
+            text = (half / name).read_text()
+            assert text.count(wrong) == 1, name
+            (half / name).write_text(text.replace(wrong, right))
+        try:
+            half.rename(mended)
+        except OSError:             # another driver was faster
+            shutil.rmtree(half)
 
     def build(target: Path, *more) -> None:
         if not target.is_file():
@@ -140,8 +163,8 @@ def harfbuzz() -> Path:
             subprocess.run([*flags, "-o", half, *more], check=True)
             half.rename(target)
 
-    build(whole, "-c", source / "harfbuzz.cc")
-    build(made, "-shared", doors, whole)
+    build(whole, "-c", mended / "harfbuzz.cc")
+    build(made, "-shared", "-fno-access-control", doors, whole)
     return made
 
 

@@ -92,6 +92,24 @@ class Reference:
         out = ctypes.c_int()
         return out.value if library.hb_ot_metrics_get_position(self.font, tag(name), ctypes.byref(out)) else None
 
+    def words(self, door, *args) -> np.ndarray:
+        """What a door says that takes a place for 32-bit numbers and their number at the end, and gives how many there are"""
+        room = 1 << 20
+        while True:
+            out = np.zeros(room, np.uint32)
+            n = door(self.font, *args, pointer(out), room)
+            if n <= room:
+                return out[:n]
+            room = n
+
+    def layout(self, questions: np.ndarray) -> np.ndarray:
+        """See hbx_layout in hb_internals.cc"""
+        return self.words(library.hbx_layout, pointer(questions), len(questions) // 5)
+
+    def lookups(self, table: int, texts: np.ndarray) -> np.ndarray:
+        """See hbx_lookups"""
+        return self.words(library.hbx_lookups, table, pointer(texts), len(texts))
+
 
 def fonts() -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
     """The pinned ones, those of HarfBuzz's tests, and the hostile ones"""
@@ -103,10 +121,11 @@ def fonts() -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
 
 
 def with_table(font: bytes, tag: bytes, data: bytes) -> bytes:
-    """The font with another table in place of the one with this tag"""
+    """The font with this table, in place of one with the same tag"""
     [n] = struct.unpack_from(">H", font, 4)
-    out = bytearray(font + bytes(-len(font) % 4))
-    for i in range(n):
-        if out[12 + 16 * i:16 + 16 * i] == tag:
-            struct.pack_into(">II", out, 20 + 16 * i, len(out), len(data))
-    return bytes(out + data)
+    tables = {t: font[at:at + size] for t, _, at, size in struct.iter_unpack(">4s3I", font[12:12 + 16 * n])} | {tag: data}
+    head, body = struct.pack(">4s4H", font[:4], len(tables), 0, 0, 0), b""
+    for t in sorted(tables):
+        head += struct.pack(">4s3I", t, 0, 12 + 16 * len(tables) + len(body), len(tables[t]))
+        body += tables[t] + bytes(-len(tables[t]) % 4)
+    return head + body

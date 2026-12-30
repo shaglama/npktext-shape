@@ -66,6 +66,28 @@ pub func:table_of = TableRange(fixed uint8[]:file, int64:directory, uint32:tag) 
     pass NO_TABLE;
 };
 
+// Some versions of fonts that are in wide use have letters, quotation marks or signs with a width as marks in `GDEF`, and would lose that width: Times New Roman,
+// Tahoma, Courier New, Microsoft Himalaya, Cantarell and Padauk. They are known by the lengths of `GDEF`, `GSUB` and `GPOS`, 20 bits for each. This is
+// HarfBuzz's list; `GDEF` isn't used then.
+fixed int64[40]:BAD_GDEF = [
+    485987153126454i64, 472793013591766i64, 485987153123532i64, 472793013590478i64, 538763891614374i64,
+    525569752081326i64, 987374605612422i64, 1000568757729908i64, 1020371220359108i64, 1033565372476732i64,
+    1059954203093672i64, 1073148338434064i64, 1092940220918704i64, 1106134356259116i64, 1106134467407778i64,
+    1119328602748268i64, 1106134467407784i64, 1119328602748274i64, 914801354127418i64, 927995470590370i64,
+    197925781118038i64, 211119484443734i64, 211119538969686i64, 206708446072588i64, 206708462849378i64,
+    1163332618825258i64, 1150138477195576i64, 1163358585766274i64, 1150164439942598i64, 1150164437844696i64,
+    1163358583669866i64, 1462465707696722i64, 1462465707697756i64, 1103971636754932i64, 646518161815634i64,
+    646518161815454i64, 982981390927016i64, 982981382538920i64, 897209738478236i64, 897209738478322i64 ];
+func:trusted = bool(FaceTables:t) never fails {
+    int64:i = 0i64;
+    while (i < 40i64) decreases (40i64 - i) {
+        int64:k = BAD_GDEF[i];
+        if ((t.gdef.len == (k >> 40i64)) && (t.gsub.len == ((k >> 20i64) & 1048575i64)) && (t.gpos.len == (k & 1048575i64))) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
 // Everything that is kept of a face. `glyphs` is 0 when the font can't be used.
 pub func:read_face = FaceSlot(fixed uint8[]:file, int64:directory) never fails {
     FaceSlot:f = raw no_face_slot();
@@ -108,6 +130,7 @@ pub func:read_face = FaceSlot(fixed uint8[]:file, int64:directory) never fails {
             (*) { }
         }
     }
+    if (!(raw trusted(t))) { t.gdef = NO_TABLE; }
     f.t = t;
     int64:version = raw u32_at(file, t.maxp.at);
     if ((t.head.len < 54i64) || (t.maxp.len < 6i64)) { pass f; }

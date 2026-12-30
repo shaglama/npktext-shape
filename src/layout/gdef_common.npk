@@ -1,0 +1,428 @@
+mod:gdef_common;
+
+// What `GSUB`, `GPOS` and `GDEF` have in common: sets and classes of glyphs, the lists of scripts, features and lookups, features that change with the
+// coordinates of a variable font, and what kind each glyph is.
+//
+// A place is the offset of a structure in its table. 0 is one that isn't there, and has nothing in it.
+use "../session/sfnt_cursor.npk".*;
+use "../session/shape_session.npk".*;
+use "../session/scratch.npk".*;
+use "../sfnt/metrics_cmap.npk".{hmtx_shape, HmtxShape};
+use "../sfnt/variations.npk".{delta_at, rounded, FINE_ONE};
+use "../sfnt/outlines_glyf.npk".{load_glyph, POINT_ONE};
+
+// The place of something that is stored as an offset from `base`
+pub func:part16 = int64(fixed uint8[]:t, int64:base, int64:at) never fails {
+    int64:o = raw u16_at(t, at);
+    pass (is ((o == 0i64) || (base <= 0i64)) : 0i64 : (base + o));
+};
+pub func:part32 = int64(fixed uint8[]:t, int64:base, int64:at) never fails {
+    int64:o = raw u32_at(t, at);
+    pass (is ((o == 0i64) || (base <= 0i64)) : 0i64 : (base + o));
+};
+
+// --- Sets and classes of glyphs --------------------------------------------
+
+// The number that a glyph has in a Coverage table, or -1 when it isn't in it.
+pub func:coverage = int64(fixed uint8[]:t, int64:at, int64:glyph) never fails {
+    if (at <= 0i64) { pass -1i64; }
+    int64:format = raw u16_at(t, at);
+    int64:n = raw u16_at(t, at + 2i64);
+    if (format == 1i64) { pass (raw find_u16(t, at + 4i64, n, 2i64, glyph)); }
+    if (format != 2i64) { pass -1i64; }
+    int64:i = raw find_range16(t, at + 4i64, n, 6i64, glyph);
+    if (i < 0i64) { pass -1i64; }
+    int64:r = at + 4i64 + i * 6i64;
+    pass ((raw u16_at(t, r + 4i64)) + glyph - (raw u16_at(t, r)));
+};
+
+// The class of a glyph in a ClassDef table. All that it doesn't name are in class 0.
+pub func:class_of = int64(fixed uint8[]:t, int64:at, int64:glyph) never fails {
+    if (at <= 0i64) { pass 0i64; }
+    int64:format = raw u16_at(t, at);
+    if (format == 1i64) {
+        int64:i = glyph - (raw u16_at(t, at + 2i64));
+        pass (is ((i >= 0i64) && (i < (raw u16_at(t, at + 4i64)))) : (raw u16_at(t, at + 6i64 + i * 2i64)) : 0i64);
+    }
+    if (format != 2i64) { pass 0i64; }
+    int64:i = raw find_range16(t, at + 4i64, raw u16_at(t, at + 2i64), 6i64, glyph);
+    pass (is (i < 0i64) : 0i64 : (raw u16_at(t, at + 8i64 + i * 6i64)));
+};
+
+// A small filter for a set of glyphs: three words, each of which has a bit for some bits of the glyph's number. What it hasn't isn't in the set.
+#[derive(Copy)]
+pub struct:Digest = { uint64:a; uint64:b; uint64:c; };
+pub fixed Digest:EMPTY_DIGEST = Digest{ a: 0u64, b: 0u64, c: 0u64 };
+pub fixed Digest:FULL_DIGEST = Digest{ a: ~0u64, b: ~0u64, c: ~0u64 };
+
+pub func:may_have = bool(Digest:d, uint32:glyph) pure never fails {
+    uint64:g = glyph => uint64;
+    pass (((d.a >> ((g >> 4u64) & 63u64)) & (d.b >> (g & 63u64)) & (d.c >> ((g >> 6u64) & 63u64)) & 1u64) != 0u64);
+};
+pub func:may_meet = bool(Digest:d, Digest:e) pure never fails { pass (((d.a & e.a) != 0u64) && ((d.b & e.b) != 0u64) && ((d.c & e.c) != 0u64)); };
+pub func:both_digests = Digest(Digest:d, Digest:e) pure never fails { pass Digest{ a: d.a | e.a, b: d.b | e.b, c: d.c | e.c }; };
+pub func:digest_with = Digest(Digest:d, int64:glyph) pure never fails {
+    uint64:g = (glyph & 65535i64) =>! uint64;
+    pass Digest{ a: d.a | (1u64 << ((g >> 4u64) & 63u64)), b: d.b | (1u64 << (g & 63u64)), c: d.c | (1u64 << ((g >> 6u64) & 63u64)) };
+};
+
+// The bits for all numbers from a to b, of which one word sees those from `shift` on.
+func:span_bits = uint64(int64:first, int64:last, int64:shift) pure never fails {
+    int64:n = (last >> shift) - (first >> shift);
+    if (n >= 63i64) { pass ~0u64; }
+    uint64:run = ((2u64 << (n =>! uint64)) - 1u64);
+    uint64:at = ((first >> shift) & 63i64) =>! uint64;
+    if (at == 0u64) { pass run; }
+    pass ((run << at) | (run >> (64u64 - at)));
+};
+
+pub func:coverage_digest = Digest(fixed uint8[]:t, int64:at) never fails {
+    Digest:d = EMPTY_DIGEST;
+    if (at <= 0i64) { pass d; }
+    int64:format = raw u16_at(t, at);
+    int64:n = raw records_there(t, at + 4i64, raw u16_at(t, at + 2i64), is (format == 1i64) : 2i64 : 6i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (format == 1i64) { d = raw digest_with(d, raw u16_at(t, at + 4i64 + i * 2i64)); }
+        else if (format == 2i64) {
+            int64:first = raw u16_at(t, at + 4i64 + i * 6i64);
+            int64:last = raw u16_at(t, at + 6i64 + i * 6i64);
+            if (first <= last) {
+                d = Digest{ a: d.a | (raw span_bits(first, last, 4i64)), b: d.b | (raw span_bits(first, last, 0i64)), c: d.c | (raw span_bits(first, last, 6i64)) };
+            }
+        }
+        i = i + 1i64;
+    }
+    pass d;
+};
+
+// --- Scripts, languages, features ------------------------------------------
+
+// What `GSUB` or `GPOS` begins with
+#[derive(Copy)]
+pub struct:LayoutTable = { int64:scripts; int64:features; int64:lookups; int64:variations; };
+
+pub func:layout_table = LayoutTable(fixed uint8[]:t) never fails {
+    if ((raw u16_at(t, 0i64)) != 1i64) { pass LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 }; }
+    pass LayoutTable{ scripts: raw u16_at(t, 4i64), features: raw u16_at(t, 6i64), lookups: raw u16_at(t, 8i64),
+                      variations: (is ((raw u16_at(t, 2i64)) >= 1i64) : (raw u32_at(t, 10i64)) : 0i64) };
+};
+
+// The number of the record with this tag in a list of tags and offsets of 16 bits, or -1
+func:find_tag = int64(fixed uint8[]:t, int64:at, int64:count, uint32:tag) never fails {
+    int64:key = tag => int64;
+    int64:lo = 0i64;
+    int64:hi = raw records_there(t, at, count, 6i64);
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = (lo + hi - 1i64) >> 1i64;
+        int64:v = raw u32_at(t, at + mid * 6i64);
+        if (v == key) { pass mid; }
+        if (v < key) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    pass -1i64;
+};
+
+#[derive(Copy)]
+pub struct:ScriptChoice = { int64:at; uint32:tag; bool:own; };      // `own` when it is one of the tags of the script
+
+pub fixed uint32:TAG_DFLT = 1145457748u32;
+pub fixed uint32:TAG_dflt = 1684434036u32;
+fixed uint32:TAG_latn = 1818326126u32;
+
+// The rules for a script: under the first of its tags that the table has, or those for any script. Some old fonts have these under other names.
+pub func:choose_script = ScriptChoice(fixed uint8[]:t, LayoutTable:l, uint32[3]:tags) never fails {
+    int64:n = raw u16_at(t, l.scripts);
+    uint32[6]:all = [tags[0i64], tags[1i64], tags[2i64], TAG_DFLT, TAG_dflt, TAG_latn];
+    int64:i = 0i64;
+    while ((i < 6i64) && (l.scripts > 0i64)) decreases (6i64 - i) {
+        if (all[i] != 0u32) {
+            int64:k = raw find_tag(t, l.scripts + 2i64, n, all[i]);
+            if (k >= 0i64) { pass ScriptChoice{ at: raw part16(t, l.scripts, l.scripts + 6i64 + k * 6i64), tag: all[i], own: i < 3i64 }; }
+        }
+        i = i + 1i64;
+    }
+    pass ScriptChoice{ at: 0i64, tag: 0u32, own: false };
+};
+
+// The features of a script for a language, or those for any other: the place of a LangSys table
+pub func:choose_language = int64(fixed uint8[]:t, int64:script, uint32:language) never fails {
+    if (script <= 0i64) { pass 0i64; }
+    uint32[2]:tags = [language, TAG_dflt];
+    int64:i = 0i64;
+    while (i < 2i64) decreases (2i64 - i) {
+        if (tags[i] != 0u32) {
+            int64:k = raw find_tag(t, script + 4i64, raw u16_at(t, script + 2i64), tags[i]);
+            if (k >= 0i64) { pass (raw part16(t, script, script + 8i64 + k * 6i64)); }
+        }
+        i = i + 1i64;
+    }
+    pass (raw part16(t, script, script));
+};
+
+pub func:feature_count = int64(fixed uint8[]:t, LayoutTable:l) never fails { pass (is (l.features > 0i64) : (raw u16_at(t, l.features)) : 0i64); };
+pub func:feature_tag = uint32(fixed uint8[]:t, LayoutTable:l, int64:i) never fails {
+    pass (is ((i >= 0i64) && (i < (raw feature_count(t, l)))) : (raw tag_at(t, l.features + 2i64 + i * 6i64)) : 0u32);
+};
+
+// The feature that a language always has, or -1
+pub func:required_feature = int64(fixed uint8[]:t, int64:language) never fails {
+    if (language <= 0i64) { pass -1i64; }
+    int64:i = raw u16_at(t, language + 2i64);
+    pass (is (i == 65535i64) : -1i64 : i);
+};
+
+// Feature i of a language, or -1 behind the last one
+pub func:language_feature = int64(fixed uint8[]:t, int64:language, int64:i) never fails {
+    if ((language <= 0i64) || (i >= (raw u16_at(t, language + 4i64)))) { pass -1i64; }
+    pass (raw u16_at(t, language + 6i64 + i * 2i64));
+};
+
+// The feature of a language with this tag, or -1
+pub func:find_feature = int64(fixed uint8[]:t, LayoutTable:l, int64:language, uint32:tag) never fails {
+    int64:n = is (language > 0i64) : (raw records_there(t, language + 6i64, raw u16_at(t, language + 4i64), 2i64)) : 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:f = raw u16_at(t, language + 6i64 + i * 2i64);
+        if ((raw feature_tag(t, l, f)) == tag) { pass f; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// The first feature of the whole table with this tag, or -1
+pub func:find_any_feature = int64(fixed uint8[]:t, LayoutTable:l, uint32:tag) never fails {
+    int64:n = raw records_there(t, l.features + 2i64, raw feature_count(t, l), 6i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((raw tag_at(t, l.features + 2i64 + i * 6i64)) == tag) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// --- Features that change with the coordinates -----------------------------
+
+// Whether a condition holds. Its parts can be conditions themselves; these are walked with a list, and one with more than 64 levels or 1,000 parts
+// doesn't hold.
+func:condition_holds = bool(fixed uint8[]:t, int64:root, fixed uint8[]:gdef, int64:store, fixed int32[]:coords) never fails {
+    int64[64]:at = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+                    0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+                    0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+                    0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    int64[64]:part = at;
+    int64:deep = 0i64;
+    int64:next = root;                  // to look at, or -1: then `holds` is what came of the one before
+    bool:holds = true;
+    int64:fuel = 1000i64;
+    while (fuel > 0i64) decreases fuel {
+        fuel = fuel - 1i64;
+        if (next >= 0i64) {
+            int64:format = is (next == 0i64) : 0i64 : (raw u16_at(t, next));
+            if ((format >= 3i64) && (format <= 5i64)) {
+                if (deep >= 64i64) { pass false; }
+                at[deep] = next;
+                part[deep] = 0i64;
+                deep = deep + 1i64;
+                holds = (format == 3i64);
+            } else if (format == 1i64) {
+                int64:axis = raw u16_at(t, next + 2i64);
+                int64:c = is (axis < coords.len) : (coords[axis] => int64) : 0i64;
+                holds = ((raw i16_at(t, next + 4i64)) <= c) && (c <= (raw i16_at(t, next + 6i64)));
+            } else if (format == 2i64) {
+                int64:index = raw u32_at(t, next + 4i64);
+                int64:d = is ((index == 4294967295i64) || (store == 0i64)) : 0i64 : (raw delta_at(gdef, store, index, coords));
+                holds = ((raw i16_at(t, next + 2i64)) * FINE_ONE + d > 0i64);
+            } else { holds = (format == 0i64); }
+            next = -1i64;
+        } else if (deep == 0i64) { pass holds; }
+        else {
+            int64:p = at[deep - 1i64];
+            int64:i = part[deep - 1i64];
+            int64:format = raw u16_at(t, p);
+            if (format == 5i64) {
+                if (i == 0i64) { int64:o = raw u24_at(t, p + 2i64); next = is (o == 0i64) : 0i64 : (p + o); part[deep - 1i64] = 1i64; }
+                else { holds = !holds; deep = deep - 1i64; }
+            } else if ((i > 0i64) && (holds != (format == 3i64))) { deep = deep - 1i64; }          // decided
+            else if (i < (raw u8_at(t, p + 2i64))) {
+                int64:o = raw u24_at(t, p + 3i64 + i * 3i64);
+                next = is (o == 0i64) : 0i64 : (p + o);
+                part[deep - 1i64] = i + 1i64;
+            } else { deep = deep - 1i64; }
+        }
+    }
+    pass false;
+};
+
+fixed int64:MOST_CONDITIONS = 10000i64;         // that are looked at for a table
+
+// Which set of other features holds at these coordinates, or -1
+pub func:find_variations = int64(fixed uint8[]:t, LayoutTable:l, fixed uint8[]:gdef, int64:store, fixed int32[]:coords) never fails {
+    int64:v = l.variations;
+    if ((v == 0i64) || ((raw u16_at(t, v)) != 1i64)) { pass -1i64; }
+    int64:n = raw records_there(t, v + 8i64, raw u32_at(t, v + 4i64), 8i64);
+    int64:left = MOST_CONDITIONS;
+    int64:i = 0i64;
+    while ((i < n) && (left > 0i64)) decreases (n - i) {
+        int64:set = raw part32(t, v, v + 8i64 + i * 8i64);
+        int64:parts = is (set > 0i64) : (raw records_there(t, set + 2i64, raw u16_at(t, set), 4i64)) : 0i64;
+        bool:all = true;
+        int64:k = 0i64;
+        while ((k < parts) && all) decreases (parts - k) {
+            all = (left > 0i64) && (raw condition_holds(t, raw part32(t, set, set + 2i64 + k * 4i64), gdef, store, coords));
+            left = left - 1i64;
+            k = k + 1i64;
+        }
+        if (all) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// The table of a feature, for one of the sets above. It has the numbers of lookups.
+pub func:feature_place = int64(fixed uint8[]:t, LayoutTable:l, int64:feature, int64:variation) never fails {
+    if ((feature < 0i64) || (feature >= (raw feature_count(t, l)))) { pass 0i64; }
+    if (variation >= 0i64) {
+        int64:s = raw part32(t, l.variations, l.variations + 12i64 + variation * 8i64);
+        if ((s > 0i64) && ((raw u16_at(t, s)) == 1i64)) {
+            int64:n = raw records_there(t, s + 6i64, raw u16_at(t, s + 4i64), 6i64);
+            int64:i = 0i64;
+            while (i < n) decreases (n - i) {
+                if ((raw u16_at(t, s + 6i64 + i * 6i64)) == feature) { pass (raw part32(t, s, s + 8i64 + i * 6i64)); }
+                i = i + 1i64;
+            }
+        }
+    }
+    pass (raw part16(t, l.features, l.features + 6i64 + feature * 6i64));
+};
+
+pub func:feature_lookups = int64(fixed uint8[]:t, int64:place) never fails { pass (is (place > 0i64) : (raw records_there(t, place + 4i64, raw u16_at(t, place + 2i64), 2i64)) : 0i64); };
+pub func:feature_lookup = int64(fixed uint8[]:t, int64:place, int64:i) never fails { pass (raw u16_at(t, place + 4i64 + i * 2i64)); };
+
+// --- Lookups ---------------------------------------------------------------
+
+pub func:lookup_count = int64(fixed uint8[]:t, LayoutTable:l) never fails { pass (is (l.lookups > 0i64) : (raw records_there(t, l.lookups + 2i64, raw u16_at(t, l.lookups), 2i64)) : 0i64); };
+
+// What a lookup skips, as bits that glyph kinds have too, and with the number of a set of marks << 16.
+pub fixed int64:SKIP_BASES = 2i64;
+pub fixed int64:SKIP_LIGATURES = 4i64;
+pub fixed int64:SKIP_MARKS = 8i64;
+pub fixed int64:ONLY_MARK_SET = 16i64;
+pub fixed int64:ONLY_MARK_CLASS = 65280i64;
+
+#[derive(Copy)]
+pub struct:Lookup = { int64:at; int64:kind; int64:flag; int64:parts; };
+
+pub func:lookup_at = Lookup(fixed uint8[]:t, LayoutTable:l, int64:i) never fails {
+    int64:at = is ((i >= 0i64) && (i < (raw lookup_count(t, l)))) : (raw part16(t, l.lookups, l.lookups + 2i64 + i * 2i64)) : 0i64;
+    if (at == 0i64) { pass Lookup{ at: 0i64, kind: 0i64, flag: 0i64, parts: 0i64 }; }
+    int64:said = raw u16_at(t, at + 4i64);
+    int64:flag = raw u16_at(t, at + 2i64);
+    if ((flag & ONLY_MARK_SET) != 0i64) { flag = flag | ((raw u16_at(t, at + 6i64 + said * 2i64)) << 16i64); }
+    pass Lookup{ at: at, kind: raw u16_at(t, at), flag: flag, parts: raw records_there(t, at + 6i64, said, 2i64) };
+};
+
+// Subtable i of a lookup, and what kind it is. Those with 32 bits for their place are looked through: `extension` is their kind, 7 in `GSUB` and 9 in `GPOS`.
+#[derive(Copy)]
+pub struct:Subtable = { int64:at; int64:kind; };
+
+pub func:subtable_at = Subtable(fixed uint8[]:t, Lookup:l, int64:i, int64:extension) never fails {
+    int64:at = raw part16(t, l.at, l.at + 6i64 + i * 2i64);
+    if ((l.kind != extension) || (at == 0i64)) { pass Subtable{ at: at, kind: l.kind }; }
+    int64:kind = raw u16_at(t, at + 2i64);
+    if (((raw u16_at(t, at)) != 1i64) || (kind == extension)) { pass Subtable{ at: 0i64, kind: 0i64 }; }
+    pass Subtable{ at: raw part32(t, at, at + 4i64), kind: kind };
+};
+
+// --- GDEF ------------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Gdef = { int64:classes; int64:carets; int64:mark_classes; int64:mark_sets; int64:store; };
+
+pub func:gdef_places = Gdef(fixed uint8[]:t) never fails {
+    if ((raw u16_at(t, 0i64)) != 1i64) { pass Gdef{ classes: 0i64, carets: 0i64, mark_classes: 0i64, mark_sets: 0i64, store: 0i64 }; }
+    int64:minor = raw u16_at(t, 2i64);
+    pass Gdef{ classes: raw u16_at(t, 4i64), carets: raw u16_at(t, 8i64), mark_classes: raw u16_at(t, 10i64), mark_sets: (is (minor >= 2i64) : (raw u16_at(t, 12i64)) : 0i64),
+               store: (is (minor >= 3i64) : (raw u32_at(t, 14i64)) : 0i64) };
+};
+
+pub fixed int64:BASE_GLYPH = 2i64;
+pub fixed int64:LIGATURE_GLYPH = 4i64;
+pub fixed int64:MARK_GLYPH = 8i64;
+
+// The kind of a glyph: one of these three or 0, and for a mark its class << 8.
+pub func:glyph_kind = int64(fixed uint8[]:t, Gdef:g, int64:glyph) never fails {
+    int64:c = raw class_of(t, g.classes, glyph);
+    if (c == 1i64) { pass BASE_GLYPH; }
+    if (c == 2i64) { pass LIGATURE_GLYPH; }
+    if (c != 3i64) { pass 0i64; }
+    pass (MARK_GLYPH | (((raw class_of(t, g.mark_classes, glyph)) << 8i64) & 65535i64));
+};
+
+pub func:mark_set_count = int64(fixed uint8[]:t, Gdef:g) never fails {
+    pass (is ((g.mark_sets > 0i64) && ((raw u16_at(t, g.mark_sets)) == 1i64)) : (raw records_there(t, g.mark_sets + 4i64, raw u16_at(t, g.mark_sets + 2i64), 4i64)) : 0i64);
+};
+pub func:in_mark_set = bool(fixed uint8[]:t, Gdef:g, int64:set, int64:glyph) never fails {
+    if (set >= (raw mark_set_count(t, g))) { pass false; }
+    pass ((raw coverage(t, raw part32(t, g.mark_sets, g.mark_sets + 4i64 + set * 4i64), glyph)) >= 0i64);
+};
+
+// What a table for an anchor, a value or a caret adds at these coordinates, in whole units. Tables for sizes in pixels say nothing here.
+pub func:device_delta = int64(fixed uint8[]:t, int64:device, fixed uint8[]:gdef, int64:store, fixed int32[]:coords) never fails {
+    if ((device <= 0i64) || (coords.len == 0i64) || (store == 0i64) || ((raw u16_at(t, device + 4i64)) != 32768i64)) { pass 0i64; }
+    pass (raw rounded(raw delta_at(gdef, store, raw u32_at(t, device), coords)));
+};
+
+// --- Carets in ligatures ---------------------------------------------------
+
+// `t` is GDEF. The tables for outlines are for carets that are points of the glyph.
+pub func:carets_in = int64(GlyfWork->:w, fixed uint8[]:t, fixed uint8[]:glyf, fixed uint8[]:loca, bool:long, fixed uint8[]:gvar, fixed uint8[]:hmtx, HmtxShape:shape, int64:glyphs, int64:em,
+                           fixed int32[]:coords, int64:glyph, int32[]:out) never fails {
+    Gdef:g = raw gdef_places(t);
+    int64:i = raw coverage(t, raw part16(t, g.carets, g.carets), glyph);
+    if ((i < 0i64) || (i >= (raw u16_at(t, g.carets + 2i64)))) { pass 0i64; }
+    int64:lig = raw part16(t, g.carets, g.carets + 4i64 + i * 2i64);
+    int64:n = is (lig > 0i64) : (raw records_there(t, lig + 2i64, raw u16_at(t, lig), 2i64)) : 0i64;
+    if (n > out.len) { pass n; }
+    bool:tried = false;
+    bool:loaded = false;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:c = raw part16(t, lig, lig + 2i64 + k * 2i64);
+        int64:format = raw u16_at(t, c);
+        int64:v = raw i16_at(t, c + 2i64);
+        if ((format < 1i64) || (format > 3i64) || (c == 0i64)) { v = 0i64; }
+        if (format == 3i64) { v = v + (raw device_delta(t, raw part16(t, c, c + 4i64), t, g.store, coords)); }
+        if (format == 2i64) {               // a point of the outline
+            if (!tried && (glyf.len > 0i64)) { loaded = raw load_glyph(w, glyf, loca, long, gvar, hmtx, shape, glyphs, em, coords, glyph); }
+            tried = true;
+            int64:p = raw u16_at(t, c + 2i64);
+            v = 0i64;
+            if (loaded && (p < w.count - 4i64) && (p < w.points.count) && (w.count - 4i64 < w.points.count)) {
+                v = (w.points[p].x - w.points[w.count - 4i64].x + (POINT_ONE >> 1i64)) >> 20i64;
+            }
+        }
+        if (k < out.len) { out[k] = raw saturated(v); }
+        k = k + 1i64;
+    }
+    pass n;
+};
+
+func:carets_of = int64(ShapeSession->:s, GlyfWork->:w, int64:font, FaceSlot->:f, int64:glyph, int32[]:out) never fails {
+    fixed uint8[]:file = raw face_file(s, s.fonts[font].face);
+    fixed uint8[]:hmtx = raw table_in(file, f.t.hmtx);
+    pass (raw carets_in(w, raw table_in(file, f.t.gdef), raw table_in(file, f.t.glyf), raw table_in(file, f.t.loca), (raw u16_at(raw table_in(file, f.t.head), 50i64)) != 0i64,
+                        raw table_in(file, f.t.gvar), hmtx, raw hmtx_shape(raw table_in(file, f.t.hhea), hmtx, f.glyphs, f.units_per_em), f.glyphs, f.units_per_em,
+                        s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph, out));
+};
+
+// Where a cursor can stand inside of a ligature, in font units from its left side, the same for both directions. Writes all places when there is room, and says
+// how many there are. Most fonts say nothing: then the caller divides the advance.
+pub func:lig_carets = int64(ShapeSession->:s, FontId:font, uint32:glyph, Direction:dir, int32[]:out) {
+    int64:k = raw font_place(s, font);
+    if (k == 0i64) { fail ShapeStaleHandle; }
+    FaceSlot:f = s.faces[s.fonts[k].face];
+    GlyfWork:w = raw lend_glyf_work(s);
+    int64:n = raw carets_of(s, @w, k, @f, glyph => int64, out);
+    drop return_glyf_work(s, move(w));
+    pass n;
+};

@@ -1,0 +1,529 @@
+mod:wp24_lookups;
+
+// Each case is a font file, whose length is the first number, then coordinates, a tag and a value in 16.16 for each of as many as the third number says, and
+// then 32-bit numbers. The second number says what they are:
+//   0: questions about scripts. The answer is all that the tables for layout say, in the order of hbx_layout in tests/hb_internals.cc.
+//   1, 2: texts of glyphs for `GSUB` or `GPOS`, as hbx_lookups there takes them, and the same answer.
+use "../src/sfnt/directory_woff.npk".*;
+use "../src/sfnt/variations.npk".*;
+use "../src/session/sfnt_cursor.npk".{table_in};
+use "../src/session/shape_session.npk".*;
+use "../src/session/scratch.npk".*;
+use "../src/sfnt/metrics_cmap.npk".{HmtxShape};
+use "../src/buffer/hb_buffer.npk".*;
+use "../src/layout/lookups.npk".*;
+use "../src/layout/gdef_common.npk".*;
+use "../src/layout/matching.npk".*;
+use "../src/layout/gpos_engine.npk".{finish_offsets, position};
+use "../src/layout/gsub_engine.npk".{substitute};
+use "../src/contracts/arrays.npk".{filled};
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+struct:Out = { buffer:bytes; int64:n; };
+
+func:set_word = NIL(Out->:o, int64:at, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { o.bytes[at + i] = (v >> (8i64 * i)) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+
+func:put = NIL(Out->:o, int64:v) never fails {
+    if (o.n + 4i64 > o.bytes.len) {
+        buffer:more = buffer_new(2i64 * o.bytes.len);
+        int64:k = 0i64;
+        while (k < o.n) decreases (o.n - k) { more[k] = o.bytes[k]; k = k + 1i64; }
+        o.bytes = move(more);
+    }
+    drop set_word(o, o.n, v);
+    o.n = o.n + 4i64;
+    pass NIL;
+};
+
+func:word = int64(fixed uint8[]:b, int64:at) never fails {
+    pass ((b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64));
+};
+
+// --- What the tables say ---------------------------------------------------
+
+func:about_table = NIL(fixed uint8[]:t, fixed uint8[]:gdef, int64:store, fixed int32[]:coords, bool:positioning, Out->:o) never fails {
+    TableLookups:l = raw table_lookups(t, positioning);
+    drop put(o, l.lookups.count);
+    int64:i = 0i64;
+    while (i < l.lookups.count) decreases (l.lookups.count - i) {
+        LookupInfo:k = l.lookups[i];
+        drop put(o, k.flag); drop put(o, k.count); drop put(o, is (k.reverse) : 1i64 : 0i64);
+        int64:at = o.n;
+        drop put(o, 0i64);
+        int64:g = 0i64;
+        while (g < 65536i64) decreases (65536i64 - g) {
+            int64:j = 0i64;
+            while ((j < k.count) && (raw may_have(k.digest, g =>! uint32))) decreases (k.count - j) {
+                PartInfo:p = l.parts[k.first + j];
+                if ((raw may_have(p.digest, g =>! uint32)) && ((raw coverage(t, raw first_coverage(t, Subtable{ at: p.at, kind: p.kind }, positioning), g)) >= 0i64)) {
+                    drop put(o, g);
+                    break;
+                }
+                j = j + 1i64;
+            }
+            g = g + 1i64;
+        }
+        drop set_word(o, at, (o.n - at) / 4i64 - 1i64);
+        i = i + 1i64;
+    }
+    int64:variation = raw find_variations(t, l.layout, gdef, store, coords);
+    drop put(o, variation);
+    int64:n = raw feature_count(t, l.layout);
+    drop put(o, n);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop put(o, (raw feature_tag(t, l.layout, i)) => int64);
+        int64:f = raw feature_place(t, l.layout, i, variation);
+        int64:m = raw feature_lookups(t, f);
+        drop put(o, m);
+        int64:j = 0i64;
+        while (j < m) decreases (m - j) { drop put(o, raw feature_lookup(t, f, j)); j = j + 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:or_none = int64(int64:feature) never fails { pass (is (feature < 0i64) : 65535i64 : feature); };     // HarfBuzz's number for none
+
+func:about_script = NIL(fixed uint8[]:t, fixed uint8[]:ask, Out->:o) never fails {
+    LayoutTable:l = raw layout_table(t);
+    ScriptChoice:s = raw choose_script(t, l, [(raw word(ask, 4i64)) =>! uint32, (raw word(ask, 8i64)) =>! uint32, (raw word(ask, 12i64)) =>! uint32]);
+    drop put(o, s.tag => int64);
+    drop put(o, is (s.own) : 1i64 : 0i64);
+    int64:language = raw choose_language(t, s.at, (raw word(ask, 16i64)) =>! uint32);
+    drop put(o, raw or_none(raw required_feature(t, language)));
+    int64:n = 0i64;
+    while ((raw language_feature(t, language, n)) >= 0i64) decreases (65536i64 - n) { n = n + 1i64; }
+    drop put(o, n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:f = raw language_feature(t, language, i);
+        drop put(o, f);
+        drop put(o, raw or_none(raw find_feature(t, l, language, raw feature_tag(t, l, f))));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:tables = NIL(ShapeSession->:s, FontId:font, fixed uint8[]:ask, Out->:o) {
+    int64:k = raw font_place(s, font);
+    FaceSlot:f = s.faces[s.fonts[k].face];
+    int32[64]:carets = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+                        0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    int64:g = 0i64;
+    while (g < f.glyphs) decreases (f.glyphs - g) {
+        drop glyph_facts(s, k, f, g, o);
+        int64:n = relay lig_carets(s, font, g =>! uint32, Direction.Ltr, carets[0i64...64i64]);
+        drop put(o, n);
+        int64:i = 0i64;
+        while ((i < n) && (i < 64i64)) decreases (n - i) { drop put(o, carets[i] => int64); i = i + 1i64; }
+        g = g + 1i64;
+    }
+    drop lists(s, k, f, ask, o);
+    pass NIL;
+};
+
+func:glyph_facts = NIL(ShapeSession->:s, int64:k, FaceSlot:f, int64:g, Out->:o) never fails {
+    fixed uint8[]:gdef = raw table_in(raw face_file(s, s.fonts[k].face), f.t.gdef);
+    Gdef:places = raw gdef_places(gdef);
+    drop put(o, raw glyph_kind(gdef, places, g));
+    int64:sets = 0i64;
+    int64:i = 0i64;
+    while (i < 32i64) decreases (32i64 - i) { if (raw in_mark_set(gdef, places, i, g)) { sets = sets | (1i64 << i); } i = i + 1i64; }
+    drop put(o, sets);
+    pass NIL;
+};
+
+func:lists = NIL(ShapeSession->:s, int64:k, FaceSlot:f, fixed uint8[]:ask, Out->:o) never fails {
+    fixed uint8[]:file = raw face_file(s, s.fonts[k].face);
+    fixed uint8[]:gdef = raw table_in(file, f.t.gdef);
+    fixed uint8[]:gsub = raw table_in(file, f.t.gsub);
+    fixed uint8[]:gpos = raw table_in(file, f.t.gpos);
+    fixed int32[]:coords = s.fonts[k].coords[0i64...s.fonts[k].coords.count];
+    int64:store = (raw gdef_places(gdef)).store;
+    drop about_table(gsub, gdef, store, coords, false, o);
+    drop about_table(gpos, gdef, store, coords, true, o);
+    int64:at = 0i64;
+    while (at < ask.len) decreases (ask.len - at) {
+        drop about_script(is ((raw word(ask, at)) == 0i64) : gsub : gpos, ask[at...(at + 20i64)], o);
+        at = at + 20i64;
+    }
+    pass NIL;
+};
+
+// --- Lookups ---------------------------------------------------------------
+
+func:level_of = ClusterLevel(int64:v) never fails {
+    if (v == 0i64) { pass ClusterLevel.MonotoneGraphemes; }
+    if (v == 1i64) { pass ClusterLevel.MonotoneCharacters; }
+    pass (is (v == 2i64) : ClusterLevel.Characters : ClusterLevel.Graphemes);
+};
+
+func:texts = NIL(ShapeSession->:s, FontId:font, bool:positioning, fixed uint8[]:in_, Out->:o) never fails {
+    int64:k = raw font_place(s, font);
+    fixed uint8[]:file = raw face_file(s, s.fonts[k].face);
+    FaceSlot:f = s.faces[s.fonts[k].face];
+    fixed uint8[]:gdef = raw table_in(file, f.t.gdef);
+    fixed uint8[]:t = raw table_in(file, is (positioning) : f.t.gpos : f.t.gsub);
+    fixed int32[]:coords = s.fonts[k].coords[0i64...s.fonts[k].coords.count];
+    TableLookups:l = raw table_lookups(t, positioning);
+    Buffer:b = raw buffer_make();
+    Apply:a = raw apply_make();
+    a.positioning = positioning;
+    a.gdef = raw gdef_places(gdef);
+    a.sets = raw mark_set_count(gdef, a.gdef);
+    int64:at = 0i64;
+    while (at < in_.len) decreases (in_.len - at) {
+        int64:n = raw word(in_, at);
+        int64:lookups = raw word(in_, at + 4i64);
+        a.leftwards = (raw word(in_, at + 8i64)) != 0i64;
+        drop buffer_begin(@b, n, DEFAULT_SHAPE_LIMITS, raw level_of(raw word(in_, at + 16i64)), (raw word(in_, at + 12i64)) =>! uint32);
+        b.ops = raw word(in_, at + 20i64);
+        b.max_len = raw word(in_, at + 24i64);
+        a.chance = raw word(in_, at + 28i64);
+        int64:first = at + 32i64;
+        int64:g = first + 12i64 * lookups;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            drop add_char(@b, (raw word(in_, g + 20i64 * i)) =>! uint32, (raw word(in_, g + 20i64 * i + 4i64)) =>! uint32);
+            i = i + 1i64;
+        }
+        drop begin_kinds(@b, gdef, a.gdef);
+        i = 0i64;
+        while (i < n) decreases (n - i) {
+            GlyphInfo:c = raw info_at(@b, i);
+            c.mask_flags = (raw word(in_, g + 20i64 * i + 8i64)) =>! uint32;
+            int64:extra = raw word(in_, g + 20i64 * i + 12i64);
+            c.var1 = c.var1 | (((extra & 65535i64) << 16i64) =>! uint32) | ((extra >> 16i64) =>! uint32);
+            c.var2 = (raw word(in_, g + 20i64 * i + 16i64)) =>! uint32;
+            drop put_info(@b, i, c);
+            i = i + 1i64;
+        }
+        if (positioning) {
+            drop clear_positions(@b);
+            i = 0i64;
+            while (i < b.len) decreases (b.len - i) {
+                GlyphPos:p = NO_POSITION;
+                p.x_advance = (500i64 + ((raw info_at(@b, i)).glyph_id => int64) % 100i64) =>! int32;
+                drop put_pos(@b, i, p);
+                i = i + 1i64;
+            }
+        }
+        i = 0i64;
+        while (i < lookups) decreases (lookups - i) {
+            a.mask = (raw word(in_, first + 12i64 * i + 4i64)) =>! uint32;
+            int64:bits = raw word(in_, first + 12i64 * i + 8i64);
+            a.auto_zwnj = (bits & 1i64) != 0i64;
+            a.auto_zwj = (bits & 2i64) != 0i64;
+            a.random = (bits & 4i64) != 0i64;
+            a.per_syllable = (bits & 8i64) != 0i64;
+            if (b.ok) { drop apply_lookup(@a, @b, t, gdef, coords, @l, raw word(in_, first + 12i64 * i)); }
+            i = i + 1i64;
+        }
+        if (positioning) { drop finish_offsets(@a, @b); }
+        drop put(o, is (b.ok) : 1i64 : 0i64);
+        drop put(o, b.len);
+        i = 0i64;
+        while (i < b.len) decreases (b.len - i) {
+            GlyphInfo:c = raw info_at(@b, i);
+            drop put(o, c.glyph_id => int64); drop put(o, c.cluster_byte_off => int64); drop put(o, c.mask_flags => int64);
+            drop put(o, c.var1 => int64); drop put(o, c.var2 => int64);
+            if (positioning) { GlyphPos:p = raw pos_at(@b, i); drop put(o, p.x_advance => int64); drop put(o, p.x_offset => int64); drop put(o, p.y_offset => int64); }
+            i = i + 1i64;
+        }
+        at = g + 20i64 * n;
+    }
+    pass NIL;
+};
+
+func:one = NIL(fixed uint8[]:bytes, Case:c) {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    int64:n = c.n[0i64];
+    Out:o = Out{ bytes: buffer_new(1048576i64), n: 0i64 };
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = bytes[c.from + i]; i = i + 1i64; }
+    FaceId:id = relay face_open(@s, move(own), c.n[3i64] =>! int32);
+    List<VariationAxisCoord>:wanted = raw list_init::<VariationAxisCoord>(8i64);
+    int64:at = c.from + n;
+    i = 0i64;
+    while (i < c.n[2i64]) decreases (c.n[2i64] - i) {
+        drop list_push(@wanted, VariationAxisCoord{ axis_tag: (raw word(bytes, at)) =>! uint32, value_q16: (raw word(bytes, at + 4i64)) =>! int32 });
+        at = at + 8i64;
+        i = i + 1i64;
+    }
+    FontId:font = relay font_create(@s, id, wanted[0i64...wanted.count]);
+    if (c.n[1i64] == 0i64) { relay tables(@s, font, bytes[at...c.to], @o); }
+    else { drop texts(@s, font, c.n[1i64] == 2i64, bytes[at...c.to], @o); }
+    drop answer(s.faces[raw face_place(@s, id)].glyphs, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// --- For NIKOS: any tables, and any buffer with room for 40 glyphs, which doesn't grow -------
+
+fixed int64:SOME = 1000i64;
+
+pub func:ensure_model = bool(Buffer->:b, int64:n) never fails { pass (n <= b.room); };
+
+func:some_coords = int32[4]() never fails {
+    int32[4]:coords = [1i32, 2i32, 3i32, 4i32];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { coords[i] = (raw veil_int(5i64, -16384i64, 16384i64)) =>! int32; i = i + 1i64; }
+    pass coords;
+};
+
+func:some_place = int64() never fails { pass (raw veil_int(5i64, -1i64, 65535i64)); };
+
+func:tables_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    int32[4]:c = raw some_coords();
+    LayoutTable:l = raw layout_table(t[0i64...SOME]);
+    ScriptChoice:s = raw choose_script(t[0i64...SOME], l, [7u32, 0u32, 9u32]);
+    int64:language = raw choose_language(t[0i64...SOME], s.at, 5u32);
+    int64:v = raw find_variations(t[0i64...SOME], l, t[0i64...SOME], raw some_place(), c[0i64...4i64]);
+    int64:f = raw feature_place(t[0i64...SOME], l, raw language_feature(t[0i64...SOME], language, raw some_place()), v);
+    int64:sum = (raw required_feature(t[0i64...SOME], language)) + (raw find_feature(t[0i64...SOME], l, language, 5u32)) + (raw find_any_feature(t[0i64...SOME], l, 5u32)) +
+                (raw feature_lookups(t[0i64...SOME], f)) + (raw feature_lookup(t[0i64...SOME], f, raw some_place()));
+    Lookup:k = raw lookup_at(t[0i64...SOME], l, raw some_place());
+    Subtable:p = raw subtable_at(t[0i64...SOME], k, raw veil_int(5i64, 0i64, 65535i64), 7i64);
+    Digest:d = raw coverage_digest(t[0i64...SOME], raw first_coverage(t[0i64...SOME], p, true));
+    if ((sum == 77i64) && (raw may_have(d, 5u32))) { pass 1i32; }
+    pass 0i32;
+};
+
+pub func:load_model = bool(GlyfWork->:w, fixed uint8[]:glyf, fixed uint8[]:loca, bool:long, fixed uint8[]:gvar, fixed uint8[]:hmtx, HmtxShape:m, int64:glyphs, int64:em, fixed int32[]:coords, int64:glyph) never fails {
+    w.count = raw veil_int(9i64, 0i64, 999i64);
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+
+func:lists_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    int32[4]:c = raw some_coords();
+    TableLookups:l = raw some_lookups();
+    drop read_lookups(t[0i64...SOME], raw layout_table(t[0i64...SOME]), (raw veil_int(1i64, 0i64, 1i64)) == 1i64, l.lookups[0i64...9i64], l.parts[0i64...9i64]);
+    LookupInfo:k = raw lookup_info(@l, raw some_place());
+    GlyfWork:w = raw glyf_work();
+    int32[4]:out = [0i32, 0i32, 0i32, 0i32];
+    HmtxShape:m = HmtxShape{ wide: 5i64, bearings: 5i64, missing: 5i64 };
+    int64:n = raw carets_in(@w, t[0i64...SOME], t[0i64...SOME], t[0i64...SOME], true, t[0i64...SOME], t[0i64...SOME], m, 9i64, 1000i64, c[0i64...4i64], raw some_place(), out[0i64...4i64]);
+    if ((k.count == 77i64) && (n == 77i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:some_buffer = Buffer() never fails {
+    Buffer:b = raw buffer_make();
+    b.cells = raw filled(80i64, GlyphInfo{ glyph_id: (raw some_place()) =>! uint32, cluster_byte_off: (raw veil_int(3i64, 0i64, 99i64)) =>! uint32,
+                                           mask_flags: (raw some_place()) =>! uint32, var1: (raw veil_int(3i64, 0i64, 4294967295i64)) =>! uint32,
+                                           var2: (raw veil_int(3i64, 0i64, 65535i64)) =>! uint32 });
+    b.pos = raw filled(40i64, GlyphPos{ x_advance: (raw some_place()) =>! int32, y_advance: 0i32, x_offset: 9i32, y_offset: (raw veil_int(3i64, -2147483648i64, 2147483647i64)) =>! int32,
+                                        scratch: (raw veil_int(3i64, 0i64, 4294967295i64)) =>! uint32 });
+    b.room = 40i64;
+    b.max_len = 40i64;
+    b.ops = raw veil_int(99i64, 0i64, 999i64);
+    b.len = raw veil_int(9i64, 0i64, 40i64);
+    b.flags = SHAPE_PRODUCE_UNSAFE_TO_CONCAT;
+    pass move(b);
+};
+
+func:some_apply = Apply(bool:positioning) never fails {
+    Apply:a = raw apply_make();
+    a.positioning = positioning;
+    a.leftwards = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    a.mask = (raw some_place()) =>! uint32;
+    a.auto_zwj = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    a.auto_zwnj = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    a.random = true;
+    a.gdef = Gdef{ classes: raw some_place(), carets: 0i64, mark_classes: raw some_place(), mark_sets: raw some_place(), store: raw some_place() };
+    a.sets = raw veil_int(1i64, 0i64, 9i64);
+    pass move(a);
+};
+
+func:some_want = Want() never fails {
+    int64:k = raw veil_int(2i64, 0i64, 4i64);
+    pass Want{ kind: is (k == 0i64) : Wanted.Any : (is (k == 1i64) : Wanted.Whatever : (is (k == 2i64) : Wanted.Glyph : (is (k == 3i64) : Wanted.Class : Wanted.Covered))), at: raw some_place() };
+};
+
+// Each of these is proven by itself. Where one calls another, that stands for all that the other can leave behind: places are always in the buffer, or -1.
+func:some_state = NIL(Apply->:a) never fails {
+    a.stop = raw veil_int(3i64, 0i64, 40i64);
+    a.parts = raw veil_int(3i64, 0i64, 999i64);
+    drop set_place(a, raw veil_int(3i64, 0i64, 63i64), raw veil_int(3i64, 0i64, 39i64));
+    pass NIL;
+};
+pub func:find_model = int64(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:from, bool:context, uint32:syllable, Want:w, int64:value) never fails {
+    a.stop = raw veil_int(3i64, 0i64, 40i64);
+    pass (raw veil_int(3i64, -1i64, 39i64));
+};
+pub func:input_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:count, int64:values, Want:w) never fails {
+    drop some_state(a);
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+pub func:before_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:count, int64:values, Want:w) never fails {
+    a.stop = raw veil_int(3i64, 0i64, 40i64);
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+pub func:after_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:count, int64:values, Want:w, int64:from) never fails {
+    a.stop = raw veil_int(3i64, 0i64, 40i64);
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+func:some_step = NIL(Buffer->:b) never fails {
+    if (b.idx < b.len) { b.idx = b.idx + 1i64; }
+    if (b.have_output) { b.out_len = raw veil_int(3i64, 0i64, 40i64); b.len = raw veil_int(3i64, b.idx, 40i64); b.apart = (raw veil_int(1i64, 0i64, 1i64)) == 1i64; }
+    b.ok = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    pass NIL;
+};
+pub func:substitute_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:kind, int64:at) never fails {
+    drop some_state(a);
+    drop some_step(b);
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+pub func:position_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:kind, int64:at) never fails {
+    drop some_state(a);
+    drop some_step(b);
+    pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+};
+
+pub func:around_model = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:at, bool:plain) never fails {
+    drop some_state(a);
+    b.ok = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    if (((raw veil_int(1i64, 0i64, 1i64)) == 1i64) || (a.nesting >= DEEPEST_NESTING)) { pass Tried.No; }
+    if ((a.nesting >= 0i64) && (a.nesting < a.rules.count)) {
+        a.rules[a.nesting] = Rule{ count: raw veil_int(1i64, 1i64, 64i64), records: raw some_place(), left: raw some_place(), at: 0i64, stop: raw veil_int(1i64, 0i64, 80i64), len: 0i64,
+                                   missed: raw veil_int(1i64, 0i64, 40i64) };
+    }
+    a.nesting = a.nesting + 1i64;
+    pass Tried.Opened;
+};
+
+func:some_run = Buffer(bool:output) never fails {
+    Buffer:b = raw some_buffer();
+    b.have_output = output;
+    b.idx = raw veil_int(3i64, 0i64, 39i64);
+    if (output) { b.out_len = raw veil_int(3i64, 0i64, 40i64); b.apart = (raw veil_int(1i64, 0i64, 1i64)) == 1i64; } else { b.have_positions = true; }
+    pass move(b);
+};
+
+func:match_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    bool:output = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    Buffer:b = raw some_run(output);
+    Apply:a = raw some_apply(!output);
+    int64:n = raw some_place();
+    int64:at = raw some_place();
+    Want:w = raw some_want();
+    bool:x = raw match_input(@a, @b, t[0i64...SOME], t[0i64...SOME], n, at, w);
+    bool:y = raw match_before(@a, @b, t[0i64...SOME], t[0i64...SOME], n, at, w);
+    bool:z = raw match_after(@a, @b, t[0i64...SOME], t[0i64...SOME], n, at, w, raw veil_int(3i64, 0i64, 40i64));
+    if (x && y && z && (a.stop == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:substitute_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    Buffer:b = raw some_run(true);
+    Apply:a = raw some_apply(false);
+    drop some_state(@a);
+    if ((raw substitute(@a, @b, t[0i64...SOME], t[0i64...SOME], raw veil_int(3i64, 0i64, 9i64), raw some_place())) && (b.len == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:position_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    int32[4]:c = raw some_coords();
+    Buffer:b = raw some_run(false);
+    Apply:a = raw some_apply(true);
+    drop some_state(@a);
+    a.last_base = raw veil_int(3i64, -1i64, 39i64);
+    a.last_base_until = raw veil_int(3i64, 0i64, 40i64);
+    a.flag = raw some_place();
+    if ((raw position(@a, @b, t[0i64...SOME], t[0i64...SOME], c[0i64...4i64], raw veil_int(3i64, 0i64, 9i64), raw some_place())) && (b.len == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:around_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    bool:output = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    Buffer:b = raw some_run(output);
+    Apply:a = raw some_apply(!output);
+    a.nesting = raw veil_int(1i64, 0i64, 64i64);
+    if (((raw try_around(@a, @b, t[0i64...SOME], t[0i64...SOME], raw some_place(), (raw veil_int(1i64, 0i64, 1i64)) == 1i64)) == Tried.Opened) && (b.ops == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:finish_harness = int32() never fails {
+    Buffer:b = raw some_run(false);
+    b.scratch = 1u32;
+    Apply:a = raw some_apply(true);
+    drop finish_offsets(@a, @b);
+    if (b.ops == 7i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:some_lookups = TableLookups() never fails {
+    pass TableLookups{ layout: LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 },
+                       lookups: raw filled(9i64, LookupInfo{ flag: raw veil_int(8i64, 0i64, 4294967295i64), first: raw veil_int(0i64, 0i64, 9i64),
+                                                             count: raw veil_int(3i64, 0i64, 9i64), reverse: (raw veil_int(1i64, 0i64, 1i64)) == 1i64, digest: FULL_DIGEST }),
+                       parts: raw filled(9i64, PartInfo{ at: raw some_place(), kind: raw veil_int(3i64, 0i64, 9i64), digest: FULL_DIGEST }) };
+};
+
+func:pass_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    int32[4]:c = raw some_coords();
+    bool:positioning = (raw veil_int(1i64, 0i64, 1i64)) == 1i64;
+    Buffer:b = raw some_buffer();
+    b.have_positions = positioning;
+    Apply:a = raw some_apply(positioning);
+    TableLookups:l = raw some_lookups();
+    drop begin_kinds(@b, t[0i64...SOME], a.gdef);
+    drop apply_lookup(@a, @b, t[0i64...SOME], t[0i64...SOME], c[0i64...4i64], @l, raw veil_int(3i64, 0i64, 9i64));
+    if (b.len == 7i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { exit ((raw tables_harness()) + (raw lists_harness()) + (raw match_harness()) + (raw substitute_harness()) + (raw position_harness()) + (raw finish_harness()) + (raw around_harness()) + (raw pass_harness())); }
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        Result<NIL>:r = one(file.bytes[0i64...file.bytes.len], c);
+        if (r.is_error) { drop answer(-1i64, 0i64, 0i64, 0i64, file.bytes[0i64...0i64]); }
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
