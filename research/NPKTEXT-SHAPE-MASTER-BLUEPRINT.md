@@ -75,7 +75,7 @@ npktext-shape/
 │   │   └── ext_ports.npk                # PORT-SHAPE-03: The only file that imports other repositories: npktext-bidi (RunDir, lookup_mirror_cp) and npkcompress (zlib, gzip, Brotli). npkimg is not imported: bitmap strikes are returned as bytes
 │   ├── session/
 │   │   ├── shape_session.npk            # Reusable ShapeSession arena + LRU ShapePlan cache + TickBudget
-│   │   └── sfnt_cursor.npk              # PORT-SHAPE-04: Zero-copy big-endian bounds-checked SfntCursor + monotonic binary-search helper
+│   │   └── sfnt_cursor.npk              # PORT-SHAPE-04: Big-endian numbers of a table, 0 outside of it, and binary searches that end in any table
 │   ├── ucd/
 │   │   ├── norm_tables_u18.npk          # PORT-SHAPE-05: Unicode 18.0.0 ccc, canonical/HarfBuzz compose & decompose, Default_Ignorable, General_Category, Extended_Pictographic
 │   │   ├── script_join_tables_u18.npk   # PORT-SHAPE-05: Script & Script_Extensions per code point, ISO 15924 <-> OT script tags, BCP 47 -> OT language tags, Arabic Joining_Type & ALAPH/DALATH_RISH groups, Indic & USE syllabic/positional categories
@@ -273,7 +273,8 @@ pub struct:GlyphPos = {
 ### 4.2 Bounds-Proved Zero-Copy `SfntCursor` & Malicious Binary-Search Hardening (`PORT-SHAPE-04`)
 
 - **Eliminating `CVE-2025-27363` & `CVE-2026-84524`**:
-  - `SfntCursor` wraps `{ uint8[]:data; int64:base; int64:limit_off; }` where `0 <= base <= limit_off <= data.len` is invariant. Sub-table slicing `sub_cursor(cur, rel_off, byte_len)` checks `(rel_off < 0i64) || (byte_len < 0i64) || (rel_off > (cur.limit_off - cur.base)) || (byte_len > ((cur.limit_off - cur.base) - rel_off))` using **subtraction rather than addition** so `offset + length` wraparound is mathematically impossible!
+  - A table is a view of its bytes (`fixed uint8[]`), and a place in it is an `int64` offset from its beginning. `src/session/sfnt_cursor.npk` reads every number (`u8_at`, `u16_at`, `i16_at`, `u24_at`, `u32_at`, `i32_at`, `tag_at`); whatever lies outside of the table reads as `0`, HarfBuzz's "null" object, so a hostile offset can neither trap nor leave the table. Nothing keeps a cursor: Nitpick lends a slice to a function, not to a struct.
+  - `has_records(table, at, count, size)` and `records_there(...)` compare by **division and subtraction**, so that no `offset + count * size` can wrap around.
   - `CVE-2025-27363` was not an offset wrap but a signed 16-bit count converted to an unsigned size: every `i16` count or index is checked `>= 0` and against its table's length before it is widened into a size, an allocation or a loop bound.
 - **Untrusted `Coverage` / `ClassDef` / `cmap` Binary-Search Invariant**:
   - Malicious fonts purposefully supply unsorted or overlapping `RangeRecord` arrays (`startGlyphID > endGlyphID` or `range[i].start <= range[i-1].end`) to trigger infinite loops or OOB delta lookups (`cmap` format 4 `idRangeOffset` exploit!).
@@ -288,9 +289,9 @@ pub struct:GlyphPos = {
   - `face_open` takes over an owning `buffer` that holds the whole file; the caller reads the file, this library does no I/O. `.ttf`, `.otf` and `.ttc` are parsed in place. For `.woff` and `.woff2` the tables are unpacked through `npkcompress` into a second session-owned buffer and the compressed original is released. Further fonts of a collection share the bytes (`face_open_sibling`).
   - The cost: a CJK collection of more than 100 MB is resident in full. Opening a face over a caller-owned file mapping would avoid that; it needs a mapping primitive the stack does not have yet and is not in the first release.
 - **Directory Hardening**:
-  - At most 1,024 table records. A record whose offset or length leaves the file makes that table absent; `head` and `maxp` must be present and well-formed or `face_open` fails with `ShapeBadFont`. Every other table is optional and its absence has a defined result (no `cmap`: every character is `.notdef`; no `hmtx`: advances are `0`).
+  - At most 1,024 table records. A table whose offset lies outside of the file is absent, and one that is too long ends where the file ends, as in HarfBuzz; `head` and `maxp` must be present and well-formed or `face_open` fails with `ShapeBadFont`. Every other table is optional and its absence has a defined result (no `cmap`: every character is `.notdef`; no `hmtx`: advances are `0`).
   - Tables may overlap or share bytes: every table is a read-only view and nothing is written through one, so overlap is accepted. With duplicate tags the first record wins. Checksums are not verified.
-  - Sizes declared by `WOFF` and `WOFF2` headers (`totalSfntSize`, each table's `origLength` and `transformLength`) are untrusted: each is compared with `max_font_bytes` before anything is allocated, their sum must not exceed the declared total, the decompressor is given exactly the declared output size and producing more is an error, and the `WOFF2` `glyf`/`loca` and `hmtx` reconstruction checks `numGlyphs` and every contour and point count against the bytes left in its sub-streams before each loop.
+  - Sizes declared by `WOFF` and `WOFF2` headers (`totalSfntSize`, each table's `origLength` and `transformLength`) are untrusted: each is compared with `max_font_bytes` before anything is allocated, and so is what is made of them (`totalSfntSize` itself is ignored: files with a wrong one are common); the decompressor is given exactly the declared output size and producing more is an error, and the `WOFF2` `glyf`/`loca` and `hmtx` reconstruction checks `numGlyphs` and every contour and point count against the bytes left in its sub-streams before each loop.
 
 ### 4.3 Pure-Integer Variable Font Math (`PORT-SHAPE-07`, Verified in Phase-0 Seed)
 

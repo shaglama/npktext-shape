@@ -8,12 +8,14 @@ pub use "../../../npktext-bidi/src/ucd/ucd_lookup.npk".{lookup_mirror_cp};
 #[derive(Copy)]
 pub enum:Packing = { Zlib; Gzip; Brotli; };
 
-// Unpacks a whole stream. False unless it is good and has exactly as many bytes as there is room for.
-pub func:unpack = bool(Packing:how, fixed uint8[]:src, uint8[]:dst) never fails {
+// Unpacks the whole stream src[from...from + packed] to dst[at...at + len]. False unless it is good, has exactly these lengths, and both parts are
+// there.
+pub func:unpack = bool(Packing:how, fixed uint8[]:src, int64:from, int64:packed, uint8[]:dst, int64:at, int64:len) never fails {
+    if ((from < 0i64) || (packed < 0i64) || (packed > src.len - from) || (at < 0i64) || (len < 0i64) || (len > dst.len - at)) { pass false; }
     CodecKind:kind = is (how == Packing.Zlib) : CodecKind.Zlib : (is (how == Packing.Gzip) : CodecKind.Gzip : CodecKind.Brotli);
-    CompressLimits:lim = CompressLimits{ max_output_bytes: dst.len, max_window_bytes: 16777216i64, max_expansion_ratio: 0i64, max_members: 1i64,
+    CompressLimits:lim = CompressLimits{ max_output_bytes: len, max_window_bytes: 16777216i64, max_expansion_ratio: 0i64, max_members: 1i64,
                                          max_header_bytes: 65536i64, max_ticks: 0i64 };
     CompressSession:z = raw cmp_session_new(lim);
-    StepOutcome:r = raw cmp_decode_all(@z, kind, NO_DICT, src, dst);
-    pass ((r.status == StepStatus.StreamDone) && (r.total_out == dst.len));
+    StepOutcome:r = raw cmp_decode_all(@z, kind, NO_DICT, src[from...(from + packed)], dst[at...(at + len)]);
+    pass ((r.status == StepStatus.StreamDone) && (r.total_out == len));
 };

@@ -1,0 +1,840 @@
+mod:directory_woff;
+
+// Font files: SFNT, collections, and the two packed forms for the web, which become SFNT when they are opened. So all other parsers know one form.
+pub use "../session/shape_session.npk".*;
+use "../session/sfnt_cursor.npk".*;
+use "../contracts/arrays.npk".{filled};
+use "../contracts/ext_ports.npk".{Packing, unpack};
+
+fixed int64:MOST_TABLES = 1024i64;
+fixed int64:MOST_FACES  = 65535i64;
+fixed int64:OFFSETS = 262144i64;            // bytes in a `loca` table for the most glyphs
+
+fixed uint32:TAG_TTCF = 1953784678u32;
+fixed uint32:TAG_OTTO = 1330926671u32;
+fixed uint32:TAG_TRUE = 1953658213u32;
+fixed uint32:TAG_TYP1 = 1954115633u32;
+fixed uint32:TRUETYPE = 65536u32;
+fixed uint32:TAG_WOFF = 2001684038u32;
+fixed uint32:TAG_WOF2 = 2001684018u32;
+pub fixed uint32:TAG_GLYF = 1735162214u32;
+fixed uint32:TAG_LOCA = 1819239265u32;
+fixed uint32:TAG_HMTX = 1752003704u32;
+fixed uint32:TAG_HHEA = 1751672161u32;
+fixed uint32:TAG_HEAD = 1751474532u32;
+fixed uint32:TAG_MAXP = 1835104368u32;
+
+func:is_sfnt = bool(uint32:v) pure never fails { pass ((v == TRUETYPE) || (v == TAG_OTTO) || (v == TAG_TRUE) || (v == TAG_TYP1)); };
+
+// --- Tables ----------------------------------------------------------------
+
+// Where the directory of a face is in an SFNT file or a collection, or -1.
+pub func:directory_of = int64(fixed uint8[]:file, int64:index) never fails {
+    if (index < 0i64) { pass -1i64; }
+    uint32:mark = raw tag_at(file, 0i64);
+    if (raw is_sfnt(mark)) { pass (is (index == 0i64) : 0i64 : -1i64); }
+    if ((mark != TAG_TTCF) || (index >= (raw u32_at(file, 8i64)))) { pass -1i64; }
+    if (!(raw has_records(file, 12i64, index + 1i64, 4i64))) { pass -1i64; }
+    int64:at = raw u32_at(file, 12i64 + index * 4i64);
+    pass (is (raw is_sfnt(raw tag_at(file, at))) : at : -1i64);
+};
+
+// How many tables the directory really has
+pub func:tables_in = int64(fixed uint8[]:file, int64:directory) never fails {
+    int64:n = raw records_there(file, directory + 12i64, raw u16_at(file, directory + 4i64), 16i64);
+    pass (is (n > MOST_TABLES) : MOST_TABLES : n);
+};
+
+// What a record of the directory says, cut where the file ends.
+func:range_of = TableRange(fixed uint8[]:file, int64:record) never fails {
+    int64:at = raw u32_at(file, record + 8i64);
+    int64:len = raw u32_at(file, record + 12i64);
+    if (at >= file.len) { pass NO_TABLE; }
+    pass TableRange{ at: at, len: (is (len > file.len - at) : (file.len - at) : len) };
+};
+
+// The first table with this tag
+pub func:table_of = TableRange(fixed uint8[]:file, int64:directory, uint32:tag) never fails {
+    int64:n = raw tables_in(file, directory);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:record = directory + 12i64 + i * 16i64;
+        if ((raw tag_at(file, record)) == tag) { pass (raw range_of(file, record)); }
+        i = i + 1i64;
+    }
+    pass NO_TABLE;
+};
+
+// Everything that is kept of a face. `glyphs` is 0 when the font can't be used.
+pub func:read_face = FaceSlot(fixed uint8[]:file, int64:directory) never fails {
+    FaceSlot:f = raw no_face_slot();
+    f.directory = directory;
+    FaceTables:t = f.t;
+    int64:n = raw tables_in(file, directory);
+    int64:i = n;
+    while (i > 0i64) decreases i {                      // from the last on, so that of two tables with one tag the first one stays
+        i = i - 1i64;
+        int64:record = directory + 12i64 + i * 16i64;
+        TableRange:r = raw range_of(file, record);
+        pick (raw tag_at(file, record)) {
+            (1751474532u32) { t.head = r; },
+            (1835104368u32) { t.maxp = r; },
+            (1751672161u32) { t.hhea = r; },
+            (1752003704u32) { t.hmtx = r; },
+            (1330851634u32) { t.os2 = r; },
+            (1886352244u32) { t.post = r; },
+            (1851878757u32) { t.name = r; },
+            (1668112752u32) { t.cmap = r; },
+            (1801810542u32) { t.kern = r; },
+            (1719034226u32) { t.fvar = r; },
+            (1635148146u32) { t.avar = r; },
+            (1213612370u32) { t.hvar = r; },
+            (1297498450u32) { t.mvar = r; },
+            (1819239265u32) { t.loca = r; },
+            (1735162214u32) { t.glyf = r; },
+            (1735811442u32) { t.gvar = r; },
+            (1128678944u32) { t.cff = r; },
+            (1128678962u32) { t.cff2 = r; },
+            (1129333068u32) { t.cpal = r; },
+            (1129270354u32) { t.colr = r; },
+            (1398163232u32) { t.svg = r; },
+            (1128416340u32) { t.cbdt = r; },
+            (1128418371u32) { t.cblc = r; },
+            (1935829368u32) { t.sbix = r; },
+            (1195656518u32) { t.gdef = r; },
+            (1196643650u32) { t.gsub = r; },
+            (1196445523u32) { t.gpos = r; },
+            (*) { }
+        }
+    }
+    f.t = t;
+    if ((t.head.len < 54i64) || (t.maxp.len < 6i64)) { pass f; }
+    int64:em = raw u16_at(file, t.head.at + 18i64);
+    f.units_per_em = is ((em < 16i64) || (em > 16384i64)) : 1000i64 : em;
+    f.glyphs = raw u16_at(file, t.maxp.at + 4i64);
+    pass f;
+};
+
+// --- Building a file -------------------------------------------------------
+
+func:put16 = NIL(uint8[]:dst, int64:at, int64:v) never fails {
+    if ((at < 0i64) || (at >= dst.len - 1i64)) { pass NIL; }
+    dst[at] = (v >> 8i64) =>! uint8;
+    dst[at + 1i64] = v =>! uint8;
+    pass NIL;
+};
+func:put32 = NIL(uint8[]:dst, int64:at, int64:v) never fails {
+    drop put16(dst, at, (v >> 16i64) & 65535i64);
+    drop put16(dst, at + 2i64, v & 65535i64);
+    pass NIL;
+};
+
+// Copies n bytes. What is missing in the source, or has no room, is left out.
+func:copy_part = NIL(uint8[]:dst, int64:to, fixed uint8[]:src, int64:from, int64:n) never fails {
+    if ((to < 0i64) || (from < 0i64)) { pass NIL; }
+    int64:i = 0i64;
+    while ((i < n) && (to + i < dst.len) && (from + i < src.len)) decreases (n - i) { dst[to + i] = src[from + i]; i = i + 1i64; }
+    pass NIL;
+};
+
+func:aligned = int64(int64:n) pure never fails { pass ((n + 3i64) & -4i64); };
+
+// Bytes that are written one after the other. `ok` is false when there were more than `most`.
+pub struct:ByteSink = { buffer:bytes; int64:len; int64:most; bool:ok; };
+
+pub func:sink_of = ByteSink(int64:room, int64:most) never fails {
+    pass ByteSink{ bytes: buffer_new(is (room < 64i64) : 64i64 : (is (room > most) : most : room)), len: 0i64, most: most, ok: true };
+};
+
+pub func:room_for = bool(ByteSink->:w, int64:n) never fails {
+    if (!w.ok) { pass false; }
+    int64:want = w.len + n;
+    if (want > w.bytes.len) {
+        if (want > w.most) { w.ok = false; pass false; }
+        int64:room = want + (want >> 1i64);
+        if (room > w.most) { room = w.most; }
+        buffer:more = buffer_new(room);
+        drop copy_part(more[0i64...room], 0i64, w.bytes[0i64...w.bytes.len], 0i64, w.len);
+        w.bytes = move(more);
+    }
+    pass true;
+};
+
+pub func:write8 = NIL(ByteSink->:w, int64:v) never fails {
+    if (!(raw room_for(w, 1i64))) { pass NIL; }
+    if ((w.len >= 0i64) && (w.len < w.bytes.len)) { w.bytes[w.len] = v =>! uint8; }
+    w.len = w.len + 1i64;
+    pass NIL;
+};
+func:write16 = NIL(ByteSink->:w, int64:v) never fails { drop write8(w, (v >> 8i64) & 255i64); drop write8(w, v & 255i64); pass NIL; };
+func:put8 = NIL(ByteSink->:w, int64:at, int64:v) never fails {
+    if ((at >= 0i64) && (at < w.bytes.len)) { w.bytes[at] = v =>! uint8; }
+    pass NIL;
+};
+func:write32 = NIL(ByteSink->:w, int64:v) never fails { drop write16(w, (v >> 16i64) & 65535i64); drop write16(w, v & 65535i64); pass NIL; };
+func:write_padding = NIL(ByteSink->:w) never fails {
+    int64:i = (0i64 - w.len) & 3i64;
+    while (i > 0i64) decreases i { drop write8(w, 0i64); i = i - 1i64; }
+    pass NIL;
+};
+func:write_part = NIL(ByteSink->:w, fixed uint8[]:src, int64:from, int64:n) never fails {
+    if ((n < 0i64) || (!(raw room_for(w, n)))) { pass NIL; }
+    drop copy_part(w.bytes[0i64...w.bytes.len], w.len, src, from, n);
+    w.len = w.len + n;
+    pass NIL;
+};
+
+// The header of an SFNT directory, with the numbers that help with a binary search.
+func:put_header = NIL(uint8[]:dst, int64:at, uint32:flavor, int64:tables) never fails {
+    int64:log = 0i64;
+    while ((log < 15i64) && ((2i64 << log) <= tables)) decreases (15i64 - log) { log = log + 1i64; }
+    int64:span = 16i64 << log;
+    drop put32(dst, at, flavor => int64);
+    drop put16(dst, at + 4i64, tables);
+    drop put16(dst, at + 6i64, span);
+    drop put16(dst, at + 8i64, log);
+    drop put16(dst, at + 10i64, tables * 16i64 - span);
+    pass NIL;
+};
+
+func:put_record = NIL(uint8[]:dst, int64:at, uint32:tag, int64:checksum, int64:place, int64:len) never fails {
+    drop put32(dst, at, tag => int64);
+    drop put32(dst, at + 4i64, checksum);
+    drop put32(dst, at + 8i64, place);
+    drop put32(dst, at + 12i64, len);
+    pass NIL;
+};
+
+// --- WOFF ------------------------------------------------------------------
+
+// A file, or an empty buffer when the packed one is no good. `large` says that it is, but for the limit.
+pub struct:Unpacked = { buffer:file; bool:large; };
+
+func:no_file = Unpacked(bool:large) never fails { pass Unpacked{ file: buffer_new(0i64), large: large }; };
+
+// How long the SFNT file is, or -1 when the directory is no good.
+pub func:woff_size = int64(fixed uint8[]:src) never fails {
+    int64:n = raw u16_at(src, 12i64);
+    if ((n == 0i64) || (n > MOST_TABLES) || (!(raw has_records(src, 44i64, n, 20i64)))) { pass -1i64; }
+    int64:total = 12i64 + n * 16i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:e = 44i64 + i * 20i64;
+        int64:packed = raw u32_at(src, e + 8i64);
+        int64:len = raw u32_at(src, e + 12i64);
+        if ((packed > len) || (!(raw has_records(src, raw u32_at(src, e + 4i64), packed, 1i64)))) { pass -1i64; }
+        total = total + (raw aligned(len));
+        i = i + 1i64;
+    }
+    pass total;
+};
+
+// Unpacks the tables into a file that is exactly as long as woff_size says.
+pub func:fill_woff = bool(fixed uint8[]:src, uint8[]:file) never fails {
+    int64:n = raw u16_at(src, 12i64);
+    drop put_header(file, 0i64, raw tag_at(src, 4i64), n);
+    int64:at = 12i64 + n * 16i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:e = 44i64 + i * 20i64;
+        int64:from = raw u32_at(src, e + 4i64);
+        int64:packed = raw u32_at(src, e + 8i64);
+        int64:len = raw u32_at(src, e + 12i64);
+        drop put_record(file, 12i64 + i * 16i64, raw tag_at(src, e), raw u32_at(src, e + 16i64), at, len);
+        if (packed == len) { drop copy_part(file, at, src, from, len); }
+        else if (!(raw unpack(Packing.Zlib, src, from, packed, file, at, len))) { pass false; }
+        at = at + (raw aligned(len));
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+pub func:unpack_woff = Unpacked(fixed uint8[]:src, int64:most) never fails {
+    int64:total = raw woff_size(src);
+    if ((total < 0i64) || (total > most)) { pass (raw no_file(total > most)); }
+    buffer:file = buffer_new(total);
+    if (!(raw fill_woff(src, file[0i64...total]))) { pass (raw no_file(false)); }
+    pass Unpacked{ file: move(file), large: false };
+};
+
+// --- WOFF2 -----------------------------------------------------------------
+
+// A part of the unpacked bytes that is read from its beginning on. After a read past its end it is no longer ok, and reads give 0.
+#[derive(Copy)]
+pub struct:Stream = { int64:at; int64:stop; bool:ok; };
+
+func:next8 = int64(fixed uint8[]:d, Stream->:s) never fails {
+    if (s.at >= s.stop) { s.ok = false; pass 0i64; }
+    int64:v = raw u8_at(d, s.at);
+    s.at = s.at + 1i64;
+    pass v;
+};
+func:next16 = int64(fixed uint8[]:d, Stream->:s) never fails {
+    int64:hi = raw next8(d, s);
+    pass ((hi << 8i64) | (raw next8(d, s)));
+};
+func:next32 = int64(fixed uint8[]:d, Stream->:s) never fails {
+    int64:hi = raw next16(d, s);
+    pass ((hi << 16i64) | (raw next16(d, s)));
+};
+
+// The format's 255UInt16
+func:next_short = int64(fixed uint8[]:d, Stream->:s) never fails {
+    int64:code = raw next8(d, s);
+    if (code == 253i64) { pass (raw next16(d, s)); }
+    if (code == 254i64) { pass (506i64 + (raw next8(d, s))); }
+    if (code == 255i64) { pass (253i64 + (raw next8(d, s))); }
+    pass code;
+};
+
+// The format's UIntBase128: at most five bytes, none of them a needless 0 at the front, and 32 bits.
+func:next_long = int64(fixed uint8[]:d, Stream->:s) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        int64:b = raw next8(d, s);
+        if ((i == 0i64) && (b == 128i64)) { break; }
+        v = (v << 7i64) | (b & 127i64);
+        if (v > 4294967295i64) { break; }
+        if (b < 128i64) { pass v; }
+        i = i + 1i64;
+    }
+    s.ok = false;
+    pass 0i64;
+};
+
+// Goes over n bytes, and says where they began.
+func:next_part = int64(Stream->:s, int64:n) never fails {
+    int64:at = s.at;
+    if ((n < 0i64) || (n > s.stop - at)) { s.ok = false; pass at; }
+    s.at = at + n;
+    pass at;
+};
+
+// A table as it is in the unpacked bytes, and where it is in the file that is made of them.
+#[derive(Copy)]
+pub struct:WebTable = { uint32:tag; bool:changed; int64:from; int64:len; int64:at; int64:size; };
+
+// The tags with a number, four characters each. Number 63 says that the tag follows.
+fixed string:KNOWN_TAGS = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill";
+
+func:next_table = WebTable(fixed uint8[]:src, Stream->:s, int64:from) never fails {
+    int64:flags = raw next8(src, s);
+    int64:known = flags & 63i64;
+    uint32:tag = 0u32;
+    if (known == 63i64) { tag = (raw next32(src, s)) =>! uint32; } else { tag = raw tag_at(string_bytes(KNOWN_TAGS), known * 4i64); }
+    int64:version = flags >> 6i64;
+    bool:outlines = (tag == TAG_GLYF) || (tag == TAG_LOCA);
+    int64:size = raw next_long(src, s);
+    bool:changed = is (outlines) : (version != 3i64) : (version != 0i64);
+    int64:len = is (changed) : (raw next_long(src, s)) : size;
+    // Only these are ever stored in another form, in one each
+    bool:right = is (outlines) : ((version == 0i64) || (version == 3i64)) : ((version == 0i64) || ((version == 1i64) && (tag == TAG_HMTX)));
+    if (!right || ((tag == TAG_LOCA) && changed && (len != 0i64))) { s.ok = false; }
+    pass WebTable{ tag: tag, changed: changed, from: from, len: len, at: 0i64, size: size };
+};
+
+pub fixed WebTable:NO_WEB_TABLE = WebTable{ tag: 0u32, changed: false, from: 0i64, len: 0i64, at: 0i64, size: 0i64 };
+
+// The directory of a WOFF2 file. Behind the tables a collection says which of them belong to each face.
+pub struct:WebFont = {
+    bool:ok;
+    bool:collection;
+    uint32:flavor;
+    int64:count;            // of tables
+    List<WebTable>:tables;  // always MOST_TABLES
+    int64:faces;
+    Stream:list;            // of the faces
+    int64:packed_at;
+    int64:unpacked;         // bytes
+};
+
+// One face: how many tables it has, and where their numbers are.
+#[derive(Copy)]
+struct:WebFace = { uint32:flavor; int64:count; };
+
+func:next_face = WebFace(fixed uint8[]:src, WebFont->:f, Stream->:s) never fails {
+    if (!f.collection) { pass WebFace{ flavor: f.flavor, count: f.count }; }
+    int64:n = raw next_short(src, s);
+    pass WebFace{ flavor: (raw next32(src, s)) =>! uint32, count: n };
+};
+
+// The number of the face's table i. All are read one after the other.
+func:next_number = int64(fixed uint8[]:src, WebFont->:f, Stream->:s, int64:i) never fails {
+    int64:k = is (f.collection) : (raw next_short(src, s)) : i;
+    if (k >= f.count) { s.ok = false; pass 0i64; }
+    pass k;
+};
+
+pub func:read_web_directory = WebFont(fixed uint8[]:src) never fails {
+    WebFont:f = WebFont{ ok: false, collection: false, flavor: raw tag_at(src, 4i64), count: raw u16_at(src, 12i64), tables: raw filled(MOST_TABLES, NO_WEB_TABLE),
+                         faces: 1i64, list: Stream{ at: 0i64, stop: 0i64, ok: true }, packed_at: 0i64, unpacked: 0i64 };
+    if ((f.count == 0i64) || (f.count > MOST_TABLES) || (src.len < 48i64)) { pass f; }
+    Stream:s = Stream{ at: 48i64, stop: src.len, ok: true };
+    int64:i = 0i64;
+    while ((i < f.count) && s.ok) decreases (f.count - i) {
+        WebTable:t = raw next_table(src, @s, f.unpacked);
+        f.unpacked = f.unpacked + t.len;
+        if (i < f.tables.count) { f.tables[i] = t; }
+        i = i + 1i64;
+    }
+    f.collection = (f.flavor == TAG_TTCF);
+    if (f.collection) {
+        discard(raw next32(src, @s));
+        f.faces = raw next_short(src, @s);
+        f.list = s;
+        int64:k = 0i64;
+        while ((k < f.faces) && s.ok) decreases (f.faces - k) {
+            WebFace:face = raw next_face(src, @f, @s);
+            if ((face.count == 0i64) || (face.count > MOST_TABLES)) { s.ok = false; }
+            i = 0i64;
+            while ((i < face.count) && s.ok) decreases (face.count - i) { discard(raw next_number(src, @f, @s, i)); i = i + 1i64; }
+            k = k + 1i64;
+        }
+    }
+    f.packed_at = s.at;
+    f.ok = s.ok && (f.faces > 0i64);
+    pass f;
+};
+
+// The parts of a `glyf` table in its other form
+#[derive(Copy)]
+struct:GlyfParts = { Stream:contours; Stream:points; Stream:flags; Stream:coords; Stream:composites; Stream:boxes; Stream:code; int64:with_box; int64:overlaps; };
+
+func:bit_at = bool(fixed uint8[]:d, int64:at, int64:i) never fails {
+    pass (((raw u8_at(d, at + (i >> 3i64))) & (128i64 >> (i & 7i64))) != 0i64);
+};
+
+#[derive(Copy)]
+struct:Step = { int64:dx; int64:dy; int64:curve; };
+
+func:signed_by = int64(int64:bit, int64:v) pure never fails { pass (is ((bit & 1i64) == 1i64) : v : (0i64 - v)); };
+
+// The way from a point to the next one: one byte of flags, one to four of numbers.
+func:next_step = Step(fixed uint8[]:d, Stream->:flags, Stream->:coords) never fails {
+    int64:f = raw next8(d, flags);
+    int64:curve = is (f < 128i64) : 1i64 : 0i64;
+    int64:k = f & 127i64;
+    int64:a = raw next8(d, coords);
+    if (k < 10i64) { pass Step{ dx: 0i64, dy: raw signed_by(k, ((k & 14i64) << 7i64) + a), curve: curve }; }
+    if (k < 20i64) { pass Step{ dx: raw signed_by(k, (((k - 10i64) & 14i64) << 7i64) + a), dy: 0i64, curve: curve }; }
+    if (k < 84i64) {
+        int64:m = k - 20i64;
+        pass Step{ dx: raw signed_by(k, 1i64 + (m & 48i64) + (a >> 4i64)), dy: raw signed_by(k >> 1i64, 1i64 + ((m & 12i64) << 2i64) + (a & 15i64)), curve: curve };
+    }
+    int64:b = raw next8(d, coords);
+    if (k < 120i64) {
+        int64:m = k - 84i64;
+        pass Step{ dx: raw signed_by(k, 1i64 + ((m / 12i64) << 8i64) + a), dy: raw signed_by(k >> 1i64, 1i64 + (((m % 12i64) >> 2i64) << 8i64) + b), curve: curve };
+    }
+    int64:c = raw next8(d, coords);
+    if (k < 124i64) {
+        pass Step{ dx: raw signed_by(k, (a << 4i64) + (b >> 4i64)), dy: raw signed_by(k >> 1i64, ((b & 15i64) << 8i64) + c), curve: curve };
+    }
+    int64:e = raw next8(d, coords);
+    pass Step{ dx: raw signed_by(k, (a << 8i64) + b), dy: raw signed_by(k >> 1i64, (c << 8i64) + e), curve: curve };
+};
+
+// How `glyf` stores a number: 0 not at all, up to 255 in a byte, others in two.
+func:step_flags = int64(int64:v, int64:short, int64:same) pure never fails {
+    if (v == 0i64) { pass same; }
+    if ((v > 255i64) || (v < -255i64)) { pass 0i64; }
+    pass (is (v > 0i64) : (short | same) : short);
+};
+
+func:write_step = NIL(ByteSink->:w, int64:v) never fails {
+    if (v == 0i64) { pass NIL; }
+    if ((v > 255i64) || (v < -255i64)) { drop write16(w, v & 65535i64); } else { drop write8(w, is (v < 0i64) : (0i64 - v) : v); }
+    pass NIL;
+};
+
+// The flags and the coordinates of n points. They are read once for the flags, once for x and once for y, so that nothing has to be kept.
+func:write_points = NIL(ByteSink->:w, fixed uint8[]:d, GlyfParts->:p, int64:n, bool:overlap, int64:box) never fails {
+    Stream:flags = p.flags;
+    Stream:coords = p.coords;
+    int64:x = 0i64;  int64:y = 0i64;
+    int64:x0 = 0i64; int64:x1 = 0i64; int64:y0 = 0i64; int64:y1 = 0i64;
+    int64:before = -1i64;
+    int64:again = 0i64;
+    int64:i = 0i64;
+    while ((i < n) && p.flags.ok && p.coords.ok && w.ok) decreases (n - i) {
+        Step:s = raw next_step(d, @p.flags, @p.coords);
+        x = x + s.dx;
+        y = y + s.dy;
+        if ((i == 0i64) || (x < x0)) { x0 = x; }
+        if ((i == 0i64) || (x > x1)) { x1 = x; }
+        if ((i == 0i64) || (y < y0)) { y0 = y; }
+        if ((i == 0i64) || (y > y1)) { y1 = y; }
+        int64:f = s.curve | (raw step_flags(s.dx, 2i64, 16i64)) | (raw step_flags(s.dy, 4i64, 32i64));
+        if (overlap && (i == 0i64)) { f = f | 64i64; }
+        if ((f == before) && (again < 255i64)) {
+            again = again + 1i64;
+            if (again == 1i64) { drop put8(w, w.len - 1i64, f | 8i64); drop write8(w, 1i64); }
+            else { drop put8(w, w.len - 1i64, again); }
+        } else {
+            drop write8(w, f);
+            before = f;
+            again = 0i64;
+        }
+        i = i + 1i64;
+    }
+    Stream:f2 = flags;
+    Stream:c2 = coords;
+    i = 0i64;
+    while ((i < n) && f2.ok && c2.ok && w.ok) decreases (n - i) { drop write_step(w, (raw next_step(d, @f2, @c2)).dx); i = i + 1i64; }
+    i = 0i64;
+    while ((i < n) && flags.ok && coords.ok && w.ok) decreases (n - i) { drop write_step(w, (raw next_step(d, @flags, @coords)).dy); i = i + 1i64; }
+    if (box >= 0i64) {
+        int64:room = w.bytes.len;
+        drop put16(w.bytes[0i64...room], box, x0 & 65535i64);
+        drop put16(w.bytes[0i64...room], box + 2i64, y0 & 65535i64);
+        drop put16(w.bytes[0i64...room], box + 4i64, x1 & 65535i64);
+        drop put16(w.bytes[0i64...room], box + 6i64, y1 & 65535i64);
+    }
+    pass NIL;
+};
+
+// How long the components of a composite glyph are, and whether instructions follow them.
+#[derive(Copy)]
+struct:Components = { int64:len; bool:code; };
+
+func:components_at = Components(fixed uint8[]:d, Stream:from) never fails {
+    Stream:s = from;
+    bool:code = false;
+    int64:flags = 32i64;
+    while (((flags & 32i64) != 0i64) && s.ok) decreases (s.stop - s.at + 1i64) {
+        flags = raw next16(d, @s);
+        if ((flags & 256i64) != 0i64) { code = true; }
+        int64:n = is ((flags & 1i64) != 0i64) : 6i64 : 4i64;        // the glyph and two arguments
+        if ((flags & 8i64) != 0i64) { n = n + 2i64; }
+        else if ((flags & 64i64) != 0i64) { n = n + 4i64; }
+        else if ((flags & 128i64) != 0i64) { n = n + 8i64; }
+        discard(raw next_part(@s, n));
+    }
+    pass Components{ len: (is (s.ok) : (s.at - from.at) : -1i64), code: code };
+};
+
+func:write_code = NIL(ByteSink->:w, fixed uint8[]:d, GlyfParts->:p, int64:n) never fails {
+    drop write16(w, n);
+    drop write_part(w, d, raw next_part(@p.code, n), n);
+    pass NIL;
+};
+
+// One glyph. False when something is missing.
+func:rebuild_glyph = bool(ByteSink->:w, fixed uint8[]:d, GlyfParts->:p, int64:glyph) never fails {
+    int64:contours = raw next16(d, @p.contours);
+    bool:boxed = raw bit_at(d, p.with_box, glyph);
+    if (contours == 0i64) { pass (p.contours.ok && !boxed); }
+    int64:box = -1i64;
+    drop write16(w, contours);
+    if (boxed) { drop write_part(w, d, raw next_part(@p.boxes, 8i64), 8i64); }
+    else { box = w.len; drop write32(w, 0i64); drop write32(w, 0i64); }
+    if (contours == 65535i64) {
+        Components:c = raw components_at(d, p.composites);
+        if (!boxed || (c.len < 0i64)) { pass false; }
+        drop write_part(w, d, raw next_part(@p.composites, c.len), c.len);
+        if (c.code) { drop write_code(w, d, p, raw next_short(d, @p.coords)); }
+    } else {
+        int64:n = 0i64;
+        int64:i = 0i64;
+        while ((i < contours) && p.points.ok) decreases (contours - i) {
+            n = n + (raw next_short(d, @p.points));
+            drop write16(w, (n - 1i64) & 65535i64);
+            i = i + 1i64;
+        }
+        if (n > 65535i64) { pass false; }
+        // The length of the instructions stands behind the coordinates, but before them in `glyf`.
+        Stream:flags = p.flags;
+        Stream:coords = p.coords;
+        i = 0i64;
+        while ((i < n) && flags.ok && coords.ok) decreases (n - i) { discard(raw next_step(d, @flags, @coords)); i = i + 1i64; }
+        int64:code = raw next_short(d, @coords);
+        if (!coords.ok) { pass false; }
+        drop write_code(w, d, p, code);
+        drop write_points(w, d, p, n, (p.overlaps >= 0i64) && (raw bit_at(d, p.overlaps, glyph)), box);
+        p.coords = coords;
+    }
+    drop write_padding(w);
+    pass (p.contours.ok && p.points.ok && p.flags.ok && p.coords.ok && p.composites.ok && p.boxes.ok && p.code.ok && w.ok);
+};
+
+// Where the two tables have got to
+#[derive(Copy)]
+pub struct:Rebuilt = { bool:ok; TableRange:glyf; TableRange:loca; bool:long; };
+fixed Rebuilt:NOT_REBUILT = Rebuilt{ ok: false, glyf: NO_TABLE, loca: NO_TABLE, long: false };
+
+func:part_of = Stream(fixed uint8[]:d, Stream->:head, Stream->:all) never fails {
+    int64:n = raw next32(d, head);
+    int64:at = raw next_part(all, n);
+    pass Stream{ at: at, stop: (is (all.ok) : (at + n) : at), ok: all.ok };
+};
+
+// Makes `glyf` and `loca` of the form that WOFF2 has for both.
+func:rebuild_glyf = Rebuilt(ByteSink->:w, fixed uint8[]:d, WebTable:t) never fails {
+    Stream:head = Stream{ at: t.from, stop: t.from + t.len, ok: true };
+    discard(raw next16(d, @head));
+    int64:options = raw next16(d, @head);
+    int64:glyphs = raw next16(d, @head);
+    bool:long = ((raw next16(d, @head)) != 0i64);
+    Stream:all = Stream{ at: head.at, stop: head.stop, ok: true };
+    discard(raw next_part(@all, 28i64));
+    GlyfParts:p = GlyfParts{ contours: raw part_of(d, @head, @all), points: raw part_of(d, @head, @all), flags: raw part_of(d, @head, @all),
+                             coords: raw part_of(d, @head, @all), composites: raw part_of(d, @head, @all), boxes: raw part_of(d, @head, @all),
+                             code: raw part_of(d, @head, @all), with_box: 0i64, overlaps: -1i64 };
+    if ((options & 1i64) != 0i64) { p.overlaps = raw next_part(@all, (glyphs + 7i64) >> 3i64); }
+    p.with_box = raw next_part(@p.boxes, ((glyphs + 31i64) >> 5i64) << 2i64);
+    if (!(head.ok && all.ok && p.boxes.ok)) { pass NOT_REBUILT; }
+    buffer:loca = buffer_new(OFFSETS);
+    int64:start = w.len;
+    int64:i = 0i64;
+    while (i < glyphs) decreases (glyphs - i) {
+        drop put32(loca[0i64...OFFSETS], i * 4i64, w.len - start);
+        if (!(raw rebuild_glyph(w, d, @p, i))) { pass NOT_REBUILT; }
+        i = i + 1i64;
+    }
+    int64:len = w.len - start;
+    drop put32(loca[0i64...OFFSETS], glyphs * 4i64, len);
+    Rebuilt:r = Rebuilt{ ok: true, glyf: TableRange{ at: start, len: len }, loca: TableRange{ at: w.len, len: 0i64 }, long: long || (len > 131070i64) };
+    i = 0i64;
+    while (i <= glyphs) decreases (glyphs + 1i64 - i) {
+        int64:v = raw u32_at(loca[0i64...OFFSETS], i * 4i64);
+        if (r.long) { drop write32(w, v); } else { drop write16(w, v >> 1i64); }
+        i = i + 1i64;
+    }
+    r.loca.len = w.len - r.loca.at;
+    drop write_padding(w);
+    r.ok = w.ok;
+    pass r;
+};
+
+func:web_table = WebTable(WebFont->:f, int64:k) never fails { pass (is ((k >= 0i64) && (k < f.tables.count)) : f.tables[k] : NO_WEB_TABLE); };
+
+// A table has got its place.
+func:place_table = NIL(WebFont->:f, int64:k, TableRange:r) never fails {
+    WebTable:t = raw web_table(f, k);
+    t.at = r.at;
+    t.size = r.len;
+    t.changed = false;
+    if ((k >= 0i64) && (k < f.tables.count)) { f.tables[k] = t; }
+    pass NIL;
+};
+
+// The numbers of the tables that a face has, among those of the file, or -1
+#[derive(Copy)]
+struct:FaceNumbers = { int64:head; int64:maxp; int64:hhea; int64:hmtx; int64:glyf; int64:loca; };
+
+func:face_numbers = FaceNumbers(fixed uint8[]:src, WebFont->:f, Stream->:s) never fails {
+    FaceNumbers:t = FaceNumbers{ head: -1i64, maxp: -1i64, hhea: -1i64, hmtx: -1i64, glyf: -1i64, loca: -1i64 };
+    int64:n = (raw next_face(src, f, s)).count;
+    int64:i = 0i64;
+    while ((i < n) && s.ok) decreases (n - i) {
+        int64:k = raw next_number(src, f, s, i);
+        pick ((raw web_table(f, k)).tag) {
+            (1751474532u32) { if (t.head < 0i64) { t.head = k; } },
+            (1835104368u32) { if (t.maxp < 0i64) { t.maxp = k; } },
+            (1751672161u32) { if (t.hhea < 0i64) { t.hhea = k; } },
+            (1752003704u32) { if (t.hmtx < 0i64) { t.hmtx = k; } },
+            (1735162214u32) { if (t.glyf < 0i64) { t.glyf = k; } },
+            (1819239265u32) { if (t.loca < 0i64) { t.loca = k; } },
+            (*) { }
+        }
+        i = i + 1i64;
+    }
+    pass t;
+};
+
+// A number in a table that is written already
+func:written = int64(ByteSink->:w, WebTable:t, int64:at) never fails {
+    if ((at < 0i64) || (at > t.size - 2i64)) { pass 0i64; }
+    int64:room = w.bytes.len;
+    pass (raw u16_at(w.bytes[0i64...room], t.at + at));
+};
+
+// Makes `hmtx`, where the left side bearings that are the smallest x of their glyph were left out.
+func:rebuild_hmtx = bool(ByteSink->:w, fixed uint8[]:d, WebFont->:f, FaceNumbers:face) never fails {
+    if ((face.head < 0i64) || (face.maxp < 0i64) || (face.hhea < 0i64) || (face.glyf < 0i64) || (face.loca < 0i64)) { pass false; }
+    WebTable:t = raw web_table(f, face.hmtx);
+    WebTable:glyf = raw web_table(f, face.glyf);
+    WebTable:loca = raw web_table(f, face.loca);
+    int64:glyphs = raw written(w, raw web_table(f, face.maxp), 4i64);
+    int64:wide = raw written(w, raw web_table(f, face.hhea), 34i64);
+    bool:long = ((raw written(w, raw web_table(f, face.head), 50i64)) != 0i64);
+    Stream:s = Stream{ at: t.from, stop: t.from + t.len, ok: true };
+    int64:flags = raw next8(d, @s);
+    if ((flags == 0i64) || (flags > 3i64) || (wide == 0i64) || (wide > glyphs)) { pass false; }
+    Stream:advances = s;
+    discard(raw next_part(@s, wide * 2i64));
+    int64:start = w.len;
+    int64:i = 0i64;
+    while ((i < glyphs) && s.ok && w.ok) decreases (glyphs - i) {
+        if (i < wide) { drop write16(w, raw next16(d, @advances)); }
+        int64:missing = is (i < wide) : 1i64 : 2i64;
+        if ((flags & missing) == 0i64) { drop write16(w, raw next16(d, @s)); }
+        else {
+            int64:from = 0i64;
+            int64:to = 0i64;
+            if (long) {
+                from = ((raw written(w, loca, i * 4i64)) << 16i64) | (raw written(w, loca, i * 4i64 + 2i64));
+                to = ((raw written(w, loca, i * 4i64 + 4i64)) << 16i64) | (raw written(w, loca, i * 4i64 + 6i64));
+            } else {
+                from = (raw written(w, loca, i * 2i64)) << 1i64;
+                to = (raw written(w, loca, i * 2i64 + 2i64)) << 1i64;
+            }
+            drop write16(w, is (to > from) : (raw written(w, glyf, from + 2i64)) : 0i64);
+        }
+        i = i + 1i64;
+    }
+    drop place_table(f, face.hmtx, TableRange{ at: start, len: w.len - start });
+    drop write_padding(w);
+    pass (s.ok && w.ok);
+};
+
+// The outlines of a face, unless another one that shares them was here before.
+func:rebuild_outlines = bool(ByteSink->:w, fixed uint8[]:d, WebFont->:f, FaceNumbers:face) never fails {
+    WebTable:head = raw web_table(f, face.head);
+    if ((face.loca < 0i64) || (head.size < 54i64) || (!(raw web_table(f, face.loca)).changed)) { pass false; }
+    Rebuilt:r = raw rebuild_glyf(w, d, raw web_table(f, face.glyf));
+    if (!r.ok) { pass false; }
+    drop place_table(f, face.glyf, r.glyf);
+    drop place_table(f, face.loca, r.loca);
+    drop put8(w, head.at + 50i64, 0i64);
+    drop put8(w, head.at + 51i64, is (r.long) : 1i64 : 0i64);
+    pass true;
+};
+
+// How much of the file the directories of the faces take.
+pub func:front_size = int64(fixed uint8[]:src, WebFont->:f) never fails {
+    int64:size = is (f.collection) : (12i64 + f.faces * 4i64) : 0i64;
+    Stream:s = f.list;
+    int64:i = 0i64;
+    while ((i < f.faces) && s.ok) decreases (f.faces - i) {
+        int64:n = (raw next_face(src, f, @s)).count;
+        size = size + 12i64 + n * 16i64;
+        int64:k = 0i64;
+        while ((k < n) && s.ok) decreases (n - k) { discard(raw next_number(src, f, @s, k)); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    pass size;
+};
+
+// Writes them, when every table has its place.
+func:write_front = NIL(fixed uint8[]:src, WebFont->:f, uint8[]:dst) never fails {
+    int64:to = 0i64;
+    if (f.collection) {
+        drop put32(dst, 0i64, TAG_TTCF => int64);
+        drop put32(dst, 4i64, 65536i64);
+        drop put32(dst, 8i64, f.faces);
+        to = 12i64 + f.faces * 4i64;
+    }
+    Stream:s = f.list;
+    int64:i = 0i64;
+    while ((i < f.faces) && s.ok) decreases (f.faces - i) {
+        WebFace:face = raw next_face(src, f, @s);
+        if (f.collection) { drop put32(dst, 12i64 + i * 4i64, to); }
+        drop put_header(dst, to, face.flavor, face.count);
+        to = to + 12i64;
+        int64:k = 0i64;
+        while ((k < face.count) && s.ok) decreases (face.count - k) {
+            WebTable:t = raw web_table(f, raw next_number(src, f, @s, k));
+            drop put_record(dst, to, t.tag, 0i64, t.at, is (t.changed) : 0i64 : t.size);       // one that nobody could make has no bytes
+            to = to + 16i64;
+            k = k + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Makes the SFNT file of the unpacked bytes. The sink has room for the directories already.
+pub func:rebuild_font = bool(ByteSink->:w, fixed uint8[]:src, fixed uint8[]:all, WebFont->:f) never fails {
+    int64:i = 0i64;
+    while (i < f.count) decreases (f.count - i) {
+        WebTable:t = raw web_table(f, i);
+        if (!t.changed) {
+            drop place_table(f, i, TableRange{ at: w.len, len: t.len });
+            drop write_part(w, all, t.from, t.len);
+            drop write_padding(w);
+        }
+        i = i + 1i64;
+    }
+    // Outlines before metrics, which need the boxes of the outlines.
+    int64:turn = 0i64;
+    while (turn < 2i64) decreases (2i64 - turn) {
+        Stream:s = f.list;
+        i = 0i64;
+        while (i < f.faces) decreases (f.faces - i) {
+            FaceNumbers:face = raw face_numbers(src, f, @s);
+            if ((turn == 0i64) && (raw web_table(f, face.glyf)).changed) { if (!(raw rebuild_outlines(w, all, f, face))) { pass false; } }
+            if ((turn == 1i64) && (raw web_table(f, face.hmtx)).changed) { if (!(raw rebuild_hmtx(w, all, f, face))) { pass false; } }
+            i = i + 1i64;
+        }
+        turn = turn + 1i64;
+    }
+    int64:room = w.bytes.len;
+    drop write_front(src, f, w.bytes[0i64...room]);
+    pass w.ok;
+};
+
+pub func:unpack_woff2 = Unpacked(fixed uint8[]:src, int64:most) never fails {
+    WebFont:f = raw read_web_directory(src);
+    if (!f.ok) { pass (raw no_file(false)); }
+    int64:front = raw front_size(src, @f);
+    if ((f.unpacked > most) || (front > most)) { pass (raw no_file(true)); }
+    int64:len = f.unpacked;
+    buffer:all = buffer_new(len);
+    if (!(raw unpack(Packing.Brotli, src, f.packed_at, raw u32_at(src, 20i64), all[0i64...len], 0i64, len))) { pass (raw no_file(false)); }
+    ByteSink:w = raw sink_of(front + len, most);
+    if (!(raw room_for(@w, front))) { pass (raw no_file(true)); }
+    w.len = front;
+    if (!(raw rebuild_font(@w, src, all[0i64...len], @f))) { pass (raw no_file(!w.ok)); }
+    pass Unpacked{ file: move(w.bytes), large: false };
+};
+
+// --- Opening ---------------------------------------------------------------
+
+// How many faces a font file has, 0 when it is none. Only its beginning is read.
+pub func:face_count = int32(fixed uint8[]:font_file) never fails {
+    uint32:mark = raw tag_at(font_file, 0i64);
+    if ((raw is_sfnt(mark)) || (mark == TAG_WOFF)) { pass 1i32; }
+    int64:n = 0i64;
+    if (mark == TAG_TTCF) { n = raw records_there(font_file, 12i64, raw u32_at(font_file, 8i64), 4i64); }
+    if (mark == TAG_WOF2) {
+        WebFont:f = raw read_web_directory(font_file);
+        if (f.ok) { n = f.faces; }
+    }
+    pass ((is (n > MOST_FACES) : MOST_FACES : n) =>! int32);
+};
+
+// Opens a face of an SFNT file or a collection.
+func:open_plain = FaceId(ShapeSession->:s, move buffer:file, int32:index) {
+    int64:n = file.len;
+    int64:directory = raw directory_of(file[0i64...n], index => int64);
+    if (directory < 0i64) { fail ShapeBadFont; }
+    FaceSlot:f = raw read_face(file[0i64...n], directory);
+    if (f.glyphs == 0i64) { fail ShapeBadFont; }
+    pass relay session_add_face(s, f, move(file));
+};
+
+// Opens a face of a font file, which the session takes over. A file for the web is unpacked, and only what comes of it is kept.
+pub func:face_open = FaceId(ShapeSession->:s, move buffer:font_file, int32:index) {
+    int64:n = font_file.len;
+    int64:most = s.lim.max_font_bytes;
+    if (n > most) { fail ShapeTooLarge; }
+    if (s.open_faces >= s.lim.max_faces) { fail ShapeNoSlot; }
+    uint32:mark = raw tag_at(font_file[0i64...n], 0i64);
+    if ((mark != TAG_WOFF) && (mark != TAG_WOF2)) { pass relay open_plain(s, move(font_file), index); }
+    Unpacked:u = is (mark == TAG_WOFF) : (raw unpack_woff(font_file[0i64...n], most)) : (raw unpack_woff2(font_file[0i64...n], most));
+    if (u.large) { fail ShapeTooLarge; }
+    pass relay open_plain(s, move(u.file), index);
+};
+
+// Another face of the collection that a face is in. Both share the bytes.
+pub func:face_open_sibling = FaceId(ShapeSession->:s, FaceId:face, int32:index) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    int64:directory = raw directory_of(raw face_file(s, i), index => int64);
+    if (directory < 0i64) { fail ShapeBadFont; }
+    FaceSlot:f = raw read_face(raw face_file(s, i), directory);
+    if (f.glyphs == 0i64) { fail ShapeBadFont; }
+    pass relay session_add_sibling(s, f, i);
+};

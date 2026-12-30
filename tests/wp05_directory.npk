@@ -1,0 +1,165 @@
+mod:wp05_directory;
+
+// open: each case is a font file, with the index of a face and the most bytes. The first answer has the face's number of glyphs, its units, where its
+// directory is, and how many faces there are. Then come the bytes of the file as the session keeps it; or when the third number of the case is 1, for
+// each record of the directory the place and the length of the table that its tag finds. -1 is a font that is refused, -2 one that is too large.
+use "../src/sfnt/directory_woff.npk".*;
+use "../src/session/sfnt_cursor.npk".*;
+use "../src/contracts/ext_ports.npk".{Packing};
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+func:put8le = NIL(uint8[]:out, int64:at, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { out[at + i] = (v >> (8i64 * i)) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+
+func:ranges = buffer(fixed uint8[]:file, int64:directory) never fails {
+    int64:n = raw tables_in(file, directory);
+    buffer:out = buffer_new(n * 16i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        TableRange:r = raw table_of(file, directory, raw tag_at(file, directory + 12i64 + i * 16i64));
+        drop put8le(out[0i64...n * 16i64], i * 16i64, r.at);
+        drop put8le(out[0i64...n * 16i64], i * 16i64 + 8i64, r.len);
+        i = i + 1i64;
+    }
+    pass out;
+};
+
+func:open_case = NIL(ShapeSession->:s, fixed uint8[]:file, Case:c) never fails {
+    int64:n = c.to - c.from;
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = file[c.from + i]; i = i + 1i64; }
+    int64:faces = (raw face_count(own[0i64...n])) => int64;
+    Result<FaceId>:r = face_open(s, move(own), c.n[0i64] =>! int32);
+    if (r.is_error) {
+        int64:why = -1i64;
+        if (r.err == ShapeTooLarge) { why = -2i64; }
+        drop answer(why, 0i64, 0i64, faces, file[0i64...0i64]);
+        pass NIL;
+    }
+    FaceId:id = r.value;
+    int64:p = raw face_place(s, id);
+    FaceSlot:f = s.faces[p];
+    if (c.n[2i64] == 0i64) { drop answer(f.glyphs, f.units_per_em, f.directory, faces, raw face_file(s, p)); }
+    else {
+        buffer:b = raw ranges(raw face_file(s, p), f.directory);
+        drop answer(f.glyphs, f.units_per_em, f.directory, faces, b[0i64...b.len]);
+    }
+    drop face_close(s, id);
+    pass NIL;
+};
+
+// --- For NIKOS -------------------------------------------------------------
+// Every function here takes any bytes and any numbers. What writes with a sink gets one that is large enough and doesn't grow: room_harness is
+// about the growing.
+
+fixed int64:SOME = 2000i64;
+
+func:any_file = buffer() never fails {
+    buffer:b = buffer_new(SOME);
+    drop veil_bytes(b[0i64...SOME]);
+    pass b;
+};
+
+// `room_for` without the growing
+pub func:room_model = bool(ByteSink->:w, int64:n) never fails {
+    if (!w.ok || (n > w.bytes.len - w.len)) { w.ok = false; pass false; }
+    pass true;
+};
+
+pub func:unpack_model = bool(Packing:how, fixed uint8[]:src, int64:from, int64:packed, uint8[]:dst, int64:at, int64:len) never fails {
+    int64:i = raw veil_int(0i64, 0i64, SOME);
+    if (i < dst.len) { dst[i] = 7u8; }
+    pass (i > 5i64);
+};
+
+func:reads_harness = int32() never fails {
+    buffer:b = raw any_file();
+    int64:at = raw veil_int(0i64, -10i64, 5000000000i64);
+    int64:v = (raw u8_at(b[0i64...SOME], at)) + (raw u16_at(b[0i64...SOME], at)) + (raw i16_at(b[0i64...SOME], at)) + (raw u24_at(b[0i64...SOME], at));
+    v = v + (raw u32_at(b[0i64...SOME], at)) + (raw i32_at(b[0i64...SOME], at)) + ((raw tag_at(b[0i64...SOME], at)) => int64);
+    int64:count = raw veil_int(3i64, -10i64, 5000000000i64);
+    int64:key = raw veil_int(9i64, 0i64, 4294967295i64);
+    v = v + (raw find_u16(b[0i64...SOME], at, count, 6i64, key)) + (raw find_range16(b[0i64...SOME], at, count, 6i64, key));
+    v = v + (raw find_range32(b[0i64...SOME], at, count, 12i64, key));
+    if (v == 77i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:plain_harness = int32() never fails {
+    buffer:b = raw any_file();
+    int64:directory = raw directory_of(b[0i64...SOME], raw veil_int(0i64, -10i64, 70000i64));
+    FaceSlot:f = raw read_face(b[0i64...SOME], directory);
+    TableRange:r = raw table_of(b[0i64...SOME], directory, TAG_GLYF);
+    if ((f.glyphs == 7i64) && (r.len == 3i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:woff_harness = int32() never fails {
+    buffer:b = raw any_file();
+    buffer:out = buffer_new(SOME);
+    int64:n = raw woff_size(b[0i64...SOME]);
+    bool:ok = raw fill_woff(b[0i64...SOME], out[0i64...SOME]);
+    if (ok && (n == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:web_harness = int32() never fails {
+    buffer:b = raw any_file();
+    buffer:all = raw any_file();
+    WebFont:f = raw read_web_directory(b[0i64...SOME]);
+    ByteSink:w = raw sink_of(SOME, SOME);
+    w.len = raw front_size(b[0i64...SOME], @f);
+    if (raw rebuild_font(@w, b[0i64...SOME], all[0i64...SOME], @f)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:room_harness = int32() never fails {
+    ByteSink:w = raw sink_of(4000i64, 5000i64);         // one size to grow to: 5000
+    w.len = raw veil_int(3i64, 0i64, 4000i64);
+    bool:ok = raw room_for(@w, raw veil_int(3i64, 0i64, 5000i64));
+    if (ok) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        ShapeLimits:l = DEFAULT_SHAPE_LIMITS;
+        if (c.n[1i64] > 0i64) { l.max_font_bytes = c.n[1i64]; }
+        ShapeSession:s = raw session_init(l);
+        drop open_case(@s, file.bytes[0i64...file.bytes.len], c);
+        if ((s.held != 0i64) || (s.open_faces != 0i64)) { exit 3i32; }
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

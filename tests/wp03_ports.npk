@@ -37,7 +37,7 @@ func:main = int32(cstring[]:argv) {
         Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
         buffer:out = buffer_new(c.n[1i64]);
         Packing:how = is (c.n[0i64] == 0i64) : Packing.Zlib : (is (c.n[0i64] == 1i64) : Packing.Gzip : Packing.Brotli);
-        bool:good = raw unpack(how, file.bytes[c.from...c.to], out[0i64...c.n[1i64]]);
+        bool:good = raw unpack(how, file.bytes[0i64...file.bytes.len], c.from, c.to - c.from, out[0i64...c.n[1i64]], 0i64, c.n[1i64]);
         drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, out[0i64...c.n[1i64]]);
         at = c.to;
     }

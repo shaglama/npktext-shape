@@ -1,0 +1,89 @@
+mod:sfnt_cursor;
+
+// Big-endian numbers in a table. A table is a view of its bytes, and a place in it an offset from its beginning. What lies outside of it reads as
+// 0, which every parser here takes for "nothing there": no offset of a hostile font can leave the table.
+
+pub func:u8_at = int64(fixed uint8[]:t, int64:at) never fails {
+    if ((at < 0i64) || (at >= t.len)) { pass 0i64; }
+    pass (t[at] => int64);
+};
+
+pub func:u16_at = int64(fixed uint8[]:t, int64:at) never fails {
+    if ((at < 0i64) || (at >= t.len - 1i64)) { pass 0i64; }
+    pass (((t[at] => int64) << 8i64) | (t[at + 1i64] => int64));
+};
+
+pub func:i16_at = int64(fixed uint8[]:t, int64:at) never fails {
+    int64:v = raw u16_at(t, at);
+    pass (is (v > 32767i64) : (v - 65536i64) : v);
+};
+
+pub func:u24_at = int64(fixed uint8[]:t, int64:at) never fails {
+    if ((at < 0i64) || (at >= t.len - 2i64)) { pass 0i64; }
+    pass (((t[at] => int64) << 16i64) | ((t[at + 1i64] => int64) << 8i64) | (t[at + 2i64] => int64));
+};
+
+pub func:u32_at = int64(fixed uint8[]:t, int64:at) never fails {
+    if ((at < 0i64) || (at >= t.len - 3i64)) { pass 0i64; }
+    pass (((t[at] => int64) << 24i64) | ((t[at + 1i64] => int64) << 16i64) | ((t[at + 2i64] => int64) << 8i64) | (t[at + 3i64] => int64));
+};
+
+pub func:i32_at = int64(fixed uint8[]:t, int64:at) never fails {
+    int64:v = raw u32_at(t, at);
+    pass (is (v > 2147483647i64) : (v - 4294967296i64) : v);
+};
+
+pub func:tag_at = uint32(fixed uint8[]:t, int64:at) never fails { pass ((raw u32_at(t, at)) =>! uint32); };
+
+// Whether `count` records of `size` bytes lie in the table from `at` on. No count comes near the point where the product could overflow.
+pub func:has_records = bool(fixed uint8[]:t, int64:at, int64:count, int64:size) never fails {
+    if ((at < 0i64) || (count < 0i64) || (size < 1i64) || (at > t.len)) { pass false; }
+    pass (count <= (t.len - at) / size);
+};
+
+// How many records there really are, when the table says `count`.
+pub func:records_there = int64(fixed uint8[]:t, int64:at, int64:count, int64:size) never fails {
+    if ((at < 0i64) || (count < 0i64) || (size < 1i64) || (at > t.len)) { pass 0i64; }
+    int64:most = (t.len - at) / size;
+    pass (is (count < most) : count : most);
+};
+
+// The record whose first 16 bits are `key`, among `count` records that should be in order, or -1. In a table that isn't in order some key
+// isn't found, and the search ends all the same.
+pub func:find_u16 = int64(fixed uint8[]:t, int64:at, int64:count, int64:size, int64:key) never fails {
+    int64:lo = 0i64;
+    int64:hi = raw records_there(t, at, count, size);
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = lo + ((hi - lo) >> 1i64);
+        int64:v = raw u16_at(t, at + mid * size);
+        if (v == key) { pass mid; }
+        if (v < key) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    pass -1i64;
+};
+
+// The same for records that begin with the first and the last of a range of 16-bit numbers.
+pub func:find_range16 = int64(fixed uint8[]:t, int64:at, int64:count, int64:size, int64:key) never fails {
+    int64:lo = 0i64;
+    int64:hi = raw records_there(t, at, count, size);
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = lo + ((hi - lo) >> 1i64);
+        if (key < (raw u16_at(t, at + mid * size))) { hi = mid; }
+        else if (key > (raw u16_at(t, at + mid * size + 2i64))) { lo = mid + 1i64; }
+        else { pass mid; }
+    }
+    pass -1i64;
+};
+
+// And of 32-bit numbers.
+pub func:find_range32 = int64(fixed uint8[]:t, int64:at, int64:count, int64:size, int64:key) never fails {
+    int64:lo = 0i64;
+    int64:hi = raw records_there(t, at, count, size);
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = lo + ((hi - lo) >> 1i64);
+        if (key < (raw u32_at(t, at + mid * size))) { hi = mid; }
+        else if (key > (raw u32_at(t, at + mid * size + 4i64))) { lo = mid + 1i64; }
+        else { pass mid; }
+    }
+    pass -1i64;
+};
