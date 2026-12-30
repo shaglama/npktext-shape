@@ -1,0 +1,209 @@
+mod:ucd_lookup;
+
+// What Unicode 18.0.0 and HarfBuzz's lists say about characters: categories, combining classes, decompositions, scripts, joining, and the
+// syllables of Indic, Khmer, Myanmar and the Universal Shaping Engine. The tables are generated, and nothing is allocated.
+pub use "./norm_tables_u18.npk".*;
+pub use "./script_join_tables_u18.npk".*;
+pub use "./syllable_dfa_tables_u18.npk".*;
+
+// Everything that every character is asked for, in one number: see CHAR_RECORDS.
+pub func:char_props = uint32(uint32:c) never fails { pass CHAR_RECORDS[raw char_record(c)]; };
+
+pub func:props_category = int64(uint32:p) pure never fails { pass ((p & 31u32) => int64); };
+pub func:props_joining = int64(uint32:p) pure never fails { pass (((p >> 5u32) & 7u32) => int64); };
+pub func:props_class = int64(uint32:p) pure never fails { pass (((p >> 8u32) & 255u32) => int64); };
+pub func:props_sort_class = int64(uint32:p) pure never fails { pass (((p >> 16u32) & 255u32) => int64); };
+pub func:props_picture = bool(uint32:p) pure never fails { pass ((p & 16777216u32) != 0u32); };
+pub func:props_ignorable = bool(uint32:p) pure never fails { pass ((p & 33554432u32) != 0u32); };
+pub func:props_selector = bool(uint32:p) pure never fails { pass ((p & 67108864u32) != 0u32); };
+pub func:props_mark = bool(uint32:p) never fails {
+    int64:g = raw props_category(p);
+    pass ((g == GC_MN) || (g == GC_MC) || (g == GC_ME));
+};
+
+// --- Normalization ---------------------------------------------------------
+
+fixed uint32:HANGUL       = 44032u32;       // U+AC00, the first syllable
+fixed uint32:HANGUL_COUNT = 11172u32;
+fixed uint32:LEADING      = 4352u32;        // U+1100, 19 of them
+fixed uint32:VOWELS       = 4449u32;        // U+1161, 21
+fixed uint32:TRAILING     = 4519u32;        // U+11A7 stands for none, 27 follow
+fixed uint64:MASK21       = 2097151u64;
+
+// The canonical decomposition of a character, of one step. `a` is 0 when it has none, and `b` when it is another character alone.
+#[derive(Copy)]
+pub struct:Decomposition = { uint32:a; uint32:b; };
+
+pub func:decompose = Decomposition(uint32:c) never fails {
+    if ((c >= HANGUL) && (c < HANGUL + HANGUL_COUNT)) {
+        uint32:s = c - HANGUL;
+        uint32:t = s % 28u32;
+        if (t != 0u32) { pass Decomposition{ a: c - t, b: TRAILING + t }; }
+        pass Decomposition{ a: LEADING + s / 588u32, b: VOWELS + (s % 588u32) / 28u32 };
+    }
+    int64:i = raw parts_place(c);
+    if (i == 0i64) { pass Decomposition{ a: 0u32, b: 0u32 }; }
+    uint64:v = PARTS[i - 1i64];
+    pass Decomposition{ a: (v >> 42u64) =>! uint32, b: ((v >> 21u64) & MASK21) =>! uint32 };
+};
+
+// The character that two others compose to, or 0.
+pub func:compose = uint32(uint32:a, uint32:b) never fails {
+    if ((a >= HANGUL) && (a < HANGUL + HANGUL_COUNT) && (b > TRAILING) && (b < TRAILING + 28u32) && ((a - HANGUL) % 28u32 == 0u32)) { pass (a + (b - TRAILING)); }
+    if ((a >= LEADING) && (a < LEADING + 19u32) && (b >= VOWELS) && (b < VOWELS + 21u32)) {
+        pass (HANGUL + (a - LEADING) * 588u32 + (b - VOWELS) * 28u32);
+    }
+    if ((a > 1114111u32) || (b > 1114111u32)) { pass 0u32; }
+    uint64:key = ((a => uint64) << 21u64) | (b => uint64);
+    int64:lo = PAIRS_FROM;
+    int64:hi = PAIRS_TO;
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = lo + ((hi - lo) >> 1i64);
+        uint64:v = PARTS[mid];
+        if ((v >> 21u64) == key) { pass ((v & MASK21) =>! uint32); }
+        if ((v >> 21u64) < key) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    pass 0u32;
+};
+
+// --- Scripts ---------------------------------------------------------------
+
+pub fixed uint32:SCRIPT_MATH = 1517122664u32;       // 'Zmth', which ISO 15924 has and Unicode has not
+
+// The ISO 15924 tag of a character's script: 'Zyyy' for what all scripts share, 'Zinh' for marks that take the script of their base, 'Zzzz' for what
+// isn't assigned.
+pub func:lookup_script = uint32(uint32:cp) never fails { pass SCRIPT_TAGS[raw script_number(cp)]; };
+
+// All scripts that a character is used with. Writes them when there is room for all, and says how many there are. Most have one.
+pub func:script_extensions = int64(uint32:cp, uint32[]:out) never fails {
+    int64:lo = 0i64;
+    int64:hi = EXTENDED;
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = lo + ((hi - lo) >> 1i64);
+        if (cp < EXTENDED_FIRST[mid]) { hi = mid; }
+        else if (cp > EXTENDED_LAST[mid]) { lo = mid + 1i64; }
+        else {
+            int64:s = EXTENDED_SET[mid] => int64;
+            int64:from = EXTENDED_SETS[s] => int64;
+            int64:n = (EXTENDED_SETS[s + 1i64] => int64) - from;
+            if (n > out.len) { pass n; }
+            int64:i = 0i64;
+            while (i < n) decreases (n - i) { out[i] = SCRIPT_TAGS[EXTENDED_SCRIPTS[from + i] => int64]; i = i + 1i64; }
+            pass n;
+        }
+    }
+    if (out.len > 0i64) { out[0i64] = raw lookup_script(cp); }
+    pass 1i64;
+};
+
+fixed uint32:TAG_DFLT = 1145457748u32;
+
+// The tags under which a font can have rules for a script, the best first, and 0 for none: the newest form of Indic scripts, the one before it, and
+// the oldest.
+pub func:script_tags = uint32[3](uint32:script) never fails {
+    uint32:new = 0u32;
+    uint32:plain = script | 536870912u32;             // the first letter small
+    pick (script) {
+        (1113943655u32) { new = 1651402546u32; },   // Beng bng2
+        (1147500129u32) { new = 1684370994u32; },   // Deva dev2
+        (1198877298u32) { new = 1735029298u32; },   // Gujr gjr2
+        (1198879349u32) { new = 1735750194u32; },   // Guru gur2
+        (1265525857u32) { new = 1802396722u32; },   // Knda knd2
+        (1298954605u32) { new = 1835822386u32; },   // Mlym mlm2
+        (1332902241u32) { new = 1869773106u32; },   // Orya ory2
+        (1415671148u32) { new = 1953328178u32; },   // Taml tml2
+        (1415933045u32) { new = 1952803890u32; },   // Telu tel2
+        (1299803506u32) { new = 1836674354u32; },   // Mymr mym2
+        (1517122664u32) { plain = 1835103336u32; },   // Zmth math
+        (1214870113u32) { plain = 1801547361u32; },   // Hira kana
+        (1281453935u32) { plain = 1818324768u32; },   // Laoo 'lao '
+        (1500080489u32) { plain = 2036932640u32; },   // Yiii 'yi  '
+        (1315663727u32) { plain = 1852534560u32; },   // Nkoo 'nko '
+        (1449224553u32) { plain = 1986095392u32; },   // Vaii 'vai '
+        (*) { }
+    }
+    if (new == 0u32) { pass [plain, 0u32, 0u32]; }
+    if (new == 1836674354u32) { pass [new, plain, 0u32]; }        // there is no mym3
+    pass [new + 1u32, new, plain];
+};
+
+// The tags of a language, given as BCP 47 ("de", "zh-Hant"): only what stands before the first '-' counts. The best is the first. Writes them when there is
+// room for all, and says how many there are.
+pub func:language_tags = int64(fixed uint8[]:code, uint32[]:out) never fails {
+    uint32:key = 0u32;
+    int64:n = 0i64;
+    while (n < code.len) decreases (code.len - n) {
+        uint8:b = code[n];
+        if (b == 45u8) { break; }
+        uint8:small = b | 32u8;
+        if ((n == 3i64) || (small < 97u8) || (small > 122u8)) { pass 0i64; }
+        key = (key << 8u32) | (small => uint32);
+        n = n + 1i64;
+    }
+    if (n < 2i64) { pass 0i64; }
+    key = is (n == 2i64) : ((key << 16u32) | 8224u32) : ((key << 8u32) | 32u32);
+    int64:lo = 0i64;
+    int64:hi = LANGUAGES;
+    while (lo < hi) decreases (hi - lo) {           // the first with this code
+        int64:mid = lo + ((hi - lo) >> 1i64);
+        if (LANGUAGE_CODES[mid] < key) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    int64:found = 0i64;
+    while (lo + found < LANGUAGES) decreases (LANGUAGES - found) {
+        if (LANGUAGE_CODES[lo + found] != key) { break; }
+        found = found + 1i64;
+    }
+    if (found > 0i64) {
+        if (found > out.len) { pass found; }
+        int64:i = 0i64;
+        while (i < found) decreases (found - i) { out[i] = LANGUAGE_TAGS[lo + i]; i = i + 1i64; }
+        pass found;
+    }
+    // A code of three letters that nobody has listed is its own tag, in capitals.
+    if (n == 2i64) { pass 0i64; }
+    int64:k = 0i64;
+    while (k < LANGUAGES_BLOCKED) decreases (LANGUAGES_BLOCKED - k) {
+        if (LANGUAGE_BLOCKED[k] == key) { pass 0i64; }
+        k = k + 1i64;
+    }
+    if (out.len > 0i64) { out[0i64] = key & 3755991039u32; }
+    pass 1i64;
+};
+
+// --- Syllables -------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:IndicKind = { uint8:category; uint8:position; };       // OT_* and POS_*
+
+pub func:indic_kind = IndicKind(uint32:c) never fails {
+    uint16:v = INDIC_KINDS[raw indic_number(c)];
+    pass IndicKind{ category: (v & 255u16) =>! uint8, position: (v >> 8u16) =>! uint8 };
+};
+
+#[derive(Copy)]
+pub enum:Machine = { Indic; Use; Myanmar; Khmer; };
+
+// A syllable ends at `stop`. Its kind is INDIC_*_SYLLABLE and the like.
+#[derive(Copy)]
+pub struct:Syllable = { int64:stop; int64:kind; };
+
+// The longest syllable that begins at `from`, which has to be inside of `categories`: numbers of OT_* or USE_*.
+pub func:next_syllable = Syllable(Machine:m, fixed uint8[]:categories, int64:from) never fails {
+    Syllable:best = Syllable{ stop: from + 1i64, kind: 0i64 };
+    int64:state = 1i64;
+    int64:i = from;
+    while ((i >= 0i64) && (i < categories.len)) decreases (categories.len - i) {
+        int64:c = (categories[i] => int64) & 63i64;
+        int64:kind = 0i64;
+        pick (m) {
+            (Machine.Indic)   { state = INDIC_NEXT[state * INDIC_CLASSES + (INDIC_CLASS[c] => int64)] => int64; kind = INDIC_KIND[state] => int64; },
+            (Machine.Use)     { state = USE_NEXT[state * USE_CLASSES + (USE_CLASS[c] => int64)] => int64; kind = USE_KIND[state] => int64; },
+            (Machine.Myanmar) { state = MYANMAR_NEXT[state * MYANMAR_CLASSES + (MYANMAR_CLASS[c] => int64)] => int64; kind = MYANMAR_KIND[state] => int64; },
+            (Machine.Khmer)   { state = KHMER_NEXT[state * KHMER_CLASSES + (KHMER_CLASS[c] => int64)] => int64; kind = KHMER_KIND[state] => int64; }
+        }
+        if (state == 0i64) { break; }
+        i = i + 1i64;
+        if (kind > 0i64) { best = Syllable{ stop: i, kind: kind - 1i64 }; }
+    }
+    pass best;
+};

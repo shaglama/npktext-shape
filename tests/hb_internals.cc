@@ -1,6 +1,15 @@
 // Doors to some inner parts of HarfBuzz, for the drivers of the tests.
 #include "hb.hh"
 #include "hb-buffer.hh"
+#include "hb-unicode.hh"
+#include "hb-ot-layout.hh"
+#include "hb-ot-shaper-arabic-table.hh"
+#include "hb-ot-shaper-indic.hh"
+#include "hb-ot-shaper-indic-machine.hh"
+#include "hb-ot-shaper-khmer-machine.hh"
+#include "hb-ot-shaper-myanmar-machine.hh"
+#include "hb-ot-shaper-use-machine.hh"
+#include "hb-ot-shaper-use-table.hh"
 
 #define DOOR extern "C" __attribute__ ((visibility ("default")))
 #pragma GCC diagnostic ignored "-Wmissing-declarations"
@@ -67,4 +76,56 @@ hbx_buffer (const uint32_t *code, unsigned words, uint32_t *out, unsigned most)
   }
   hb_buffer_destroy (b);
   return used;
+}
+
+// Everything about a character: general category, how it joins as the table has it (7: not there), combining class, the one for sorting, whether it is a
+// picture, isn't drawn, or selects a variation, the script, what it decomposes to, its Indic category and position, and its USE category.
+DOOR void
+hbx_character (uint32_t c, uint32_t *out)
+{
+  hb_unicode_funcs_t *u = hb_unicode_funcs_get_default ();
+  hb_codepoint_t a = 0, b = 0;
+  if (!u->decompose (c, &a, &b)) a = 0;
+  uint32_t all[] = {(uint32_t) u->general_category (c), joining_type (c), (uint32_t) u->combining_class (c), u->modified_combining_class (c),
+                    (uint32_t) _hb_unicode_is_emoji_Extended_Pictographic (c), (uint32_t) u->is_default_ignorable (c),
+                    (uint32_t) u->is_variation_selector (c), (uint32_t) u->script (c), a, b, hb_indic_get_categories (c), hb_use_get_category (c)};
+  for (uint32_t v : all) *out++ = v;
+}
+
+DOOR uint32_t
+hbx_compose (uint32_t a, uint32_t b)
+{
+  hb_codepoint_t ab = 0;
+  return hb_unicode_funcs_get_default ()->compose (a, b, &ab) ? ab : 0;
+}
+
+// The syllables of texts that are given as categories: `lengths` has the length of each of `count` texts, which follow one another in `categories`. Writes
+// for every character the kind of its syllable, and 16 more for the first of a syllable.
+DOOR void
+hbx_syllables (int machine, const uint8_t *categories, const uint32_t *lengths, unsigned count, uint8_t *out)
+{
+  hb_buffer_t *b = hb_buffer_create ();
+  for (unsigned i = 0; i < count; i++)
+  {
+    hb_buffer_clear_contents (b);
+    for (unsigned k = 0; k < lengths[i]; k++) b->add (0, k);
+    b->enter ();
+    for (unsigned k = 0; k < lengths[i]; k++) b->info[k].ot_shaper_var_u8_category () = categories[k];
+    switch (machine)
+    {
+      case 0: find_syllables_indic (b); break;
+      case 1: find_syllables_use (b); break;
+      case 2: find_syllables_myanmar (b); break;
+      default: find_syllables_khmer (b); break;
+    }
+    unsigned before = 0;
+    for (unsigned k = 0; k < lengths[i]; k++)
+    {
+      unsigned s = b->info[k].syllable ();
+      *out++ = (s & 15) | (s == before ? 0 : 16);
+      before = s;
+    }
+    categories += lengths[i];
+  }
+  hb_buffer_destroy (b);
 }

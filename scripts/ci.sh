@@ -54,5 +54,6 @@ step "WP-01 session, handles and fixed-point numbers" python3 -B tests/wp01_sess
 step "WP-02 buffer of glyphs, next to HarfBuzz's (AT-SHP-04)" python3 -B tests/wp02_buffer.py
 step "WP-03 npkcompress and npktext-bidi through one file" python3 -B tests/wp03_ports.py
 step "WP-04, WP-05 SFNT, collections, WOFF and WOFF2 (AT-SHP-05)" python3 -B tests/wp05_directory.py
+step "WP-06, WP-07 Unicode tables and syllable machines, next to HarfBuzz's (AT-SHP-06)" python3 -B tests/wp07_unicode.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

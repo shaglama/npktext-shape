@@ -1,0 +1,173 @@
+mod:wp07_unicode;
+
+// chars: twelve 32-bit numbers for every character, as hbx_character in hb_internals.cc gives them. compose: pairs of 32-bit numbers, and what each
+// composes to. extensions: for every character the number of its scripts and their tags. tags: a case is a script, or a language with a 1 before it.
+// syllables: a machine, the lengths of texts of categories, and these; for every character the kind of its syllable, and 16 more for a first one.
+use "../src/ucd/ucd_lookup.npk".*;
+use "../src/contracts/arrays.npk".{filled};
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+fixed int64:BLOCK = 4096i64;
+
+func:put = NIL(uint8[]:out, int64:at, uint32:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { out[at + i] = (v >> ((8i64 * i) =>! uint32)) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+
+func:word = uint32(fixed uint8[]:b, int64:at) never fails {
+    pass ((b[at] => uint32) | ((b[at + 1i64] => uint32) << 8u32) | ((b[at + 2i64] => uint32) << 16u32) | ((b[at + 3i64] => uint32) << 24u32));
+};
+
+func:flag = uint32(bool:b) pure never fails { pass (is (b) : 1u32 : 0u32); };
+
+func:describe = NIL(uint8[]:out, int64:at, uint32:c) never fails {
+    uint32:p = raw char_props(c);
+    Decomposition:d = raw decompose(c);
+    IndicKind:k = raw indic_kind(c);
+    uint32[12]:all = [(raw props_category(p)) =>! uint32, (raw props_joining(p)) =>! uint32, (raw props_class(p)) =>! uint32, (raw props_sort_class(p)) =>! uint32,
+                      raw flag(raw props_picture(p)), raw flag(raw props_ignorable(p)), raw flag(raw props_selector(p)), raw lookup_script(c), d.a, d.b,
+                      (k.category => uint32) | ((k.position => uint32) << 8u32), (raw use_category(c)) =>! uint32];
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) { drop put(out, at + i * 4i64, all[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+func:chars = NIL() never fails {
+    buffer:out = buffer_new(BLOCK * 48i64);
+    uint32:c = 0u32;
+    while (c < 1114112u32) decreases ((1114112u32 - c) => int64) {
+        drop describe(out[0i64...BLOCK * 48i64], ((c => int64) % BLOCK) * 48i64, c);
+        c = c + 1u32;
+        if ((c => int64) % BLOCK == 0i64) { discard(raw write_full(STDOUT, out[0i64...BLOCK * 48i64])); }
+    }
+    pass NIL;
+};
+
+func:extensions = NIL() never fails {
+    buffer:out = buffer_new(BLOCK * 128i64);
+    int64:n = 0i64;
+    uint32:c = 0u32;
+    while (c < 1114112u32) decreases ((1114112u32 - c) => int64) {
+        List<uint32>:tags = raw filled(40i64, 0u32);
+        int64:k = raw script_extensions(c, tags[0i64...40i64]);
+        drop put(out[0i64...BLOCK * 128i64], n, k =>! uint32);
+        n = n + 4i64;
+        int64:i = 0i64;
+        while (i < k) decreases (k - i) { drop put(out[0i64...BLOCK * 128i64], n, tags[i]); n = n + 4i64; i = i + 1i64; }
+        c = c + 1u32;
+        if ((c => int64) % 1024i64 == 0i64) { discard(raw write_full(STDOUT, out[0i64...n])); n = 0i64; }
+    }
+    pass NIL;
+};
+
+func:pairs = NIL(fixed uint8[]:from) never fails {
+    int64:n = from.len / 8i64;
+    buffer:out = buffer_new(n * 4i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop put(out[0i64...n * 4i64], i * 4i64, raw compose(raw word(from, i * 8i64), raw word(from, i * 8i64 + 4i64)));
+        i = i + 1i64;
+    }
+    discard(raw write_full(STDOUT, out[0i64...n * 4i64]));
+    pass NIL;
+};
+
+func:tags_of = NIL(fixed uint8[]:file, Case:c) never fails {
+    uint32[8]:t = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    int64:n = 0i64;
+    if (c.n[0i64] == 0i64) {
+        uint32[3]:s = raw script_tags(c.n[1i64] =>! uint32);
+        while (n < 3i64) decreases (3i64 - n) {
+            if (s[n] == 0u32) { break; }
+            t[n] = s[n];
+            n = n + 1i64;
+        }
+    } else { n = raw language_tags(file[c.from...c.to], t[0i64...8i64]); }
+    drop answer(n, t[0i64] => int64, t[1i64] => int64, t[2i64] => int64, file[0i64...0i64]);
+    pass NIL;
+};
+
+func:syllables = NIL(Machine:m, fixed uint8[]:from) never fails {
+    int64:texts = (raw word(from, 0i64)) => int64;
+    int64:at = 4i64 + texts * 4i64;
+    int64:n = from.len - at;
+    buffer:out = buffer_new(n);
+    int64:base = at;
+    int64:i = 0i64;
+    while (i < texts) decreases (texts - i) {
+        int64:stop = at + ((raw word(from, 4i64 + i * 4i64)) => int64);
+        while (at < stop) decreases (stop - at) {
+            Syllable:s = raw next_syllable(m, from[0i64...stop], at);
+            int64:first = 16i64;
+            while (at < s.stop) decreases (s.stop - at) { out[at - base] = (s.kind + first) =>! uint8; first = 0i64; at = at + 1i64; }
+        }
+        i = i + 1i64;
+    }
+    discard(raw write_full(STDOUT, out[0i64...n]));
+    pass NIL;
+};
+
+// Any characters, and any categories.
+func:nikos_proof_harness = int32() never fails {
+    uint32:c = (raw veil_int(65i64, 0i64, 4294967295i64)) =>! uint32;
+    uint32:d = (raw veil_int(66i64, 0i64, 4294967295i64)) =>! uint32;
+    uint32[8]:tags = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    buffer:text = buffer_new(64i64);
+    drop veil_bytes(text[0i64...64i64]);
+    int64:n = (raw script_extensions(c, tags[0i64...8i64])) + (raw language_tags(text[0i64...64i64], tags[0i64...8i64]));
+    uint32[3]:s = raw script_tags(c);
+    buffer:out = buffer_new(48i64);
+    drop describe(out[0i64...48i64], 0i64, c);
+    int64:at = raw veil_int(0i64, 0i64, 63i64);
+    n = n + (raw next_syllable(Machine.Indic, text[0i64...64i64], at)).stop + (raw next_syllable(Machine.Use, text[0i64...64i64], at)).stop;
+    n = n + (raw next_syllable(Machine.Myanmar, text[0i64...64i64], at)).stop + (raw next_syllable(Machine.Khmer, text[0i64...64i64], at)).stop;
+    if ((n == 77i64) && ((raw compose(c, d)) == s[0i64]) && (out[3i64] == 5u8)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { exit 0i32; }
+    string:what = raw arg(argv, 1i64);
+    if (string_equals(what, "chars")) { drop chars(); exit 0i32; }
+    if (string_equals(what, "extensions")) { drop extensions(); exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:n = file.bytes.len;
+    if (string_equals(what, "compose")) { drop pairs(file.bytes[0i64...n]); exit 0i32; }
+    if (string_equals(what, "syllables")) {
+        int64:k = raw number(raw arg(argv, 2i64));
+        Machine:m = is (k == 0i64) : Machine.Indic : (is (k == 1i64) : Machine.Use : (is (k == 2i64) : Machine.Myanmar : Machine.Khmer));
+        drop syllables(m, file.bytes[0i64...n]);
+        exit 0i32;
+    }
+    int64:at = 0i64;
+    while (at < n) decreases (n - at) {
+        Case:c = raw case_at(file.bytes[0i64...n], at);
+        drop tags_of(file.bytes[0i64...n], c);
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

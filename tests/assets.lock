@@ -5,6 +5,8 @@
 1c69f0b614b72b55ced5f7c98e86d1e21a086cbd7f645232789b5233bad94d34  git+https://github.com/harfbuzz/harfbuzz@ed51d202cfd0c29372d3ee056eb0dc715688a410#src  harfbuzz
 baa6fbf40d110c9ff56b774041f261ab7285336d642cdc8928bb7e3ef93814b1  git+https://github.com/harfbuzz/harfbuzz@ed51d202cfd0c29372d3ee056eb0dc715688a410#test/shape/data  shape
 4327a9e51c5969bba26eed28d70f66c5453bb08e1edb94ea6f00f50b23f629fb  git+https://github.com/harfbuzz/harfbuzz@ed51d202cfd0c29372d3ee056eb0dc715688a410#test/fuzzing/fonts  hostile
+# The Unicode Character Database (Unicode licence v3), which tools/gen_unicode_shaping_tables.py reads.
+7b3e555514060b92290d154f53655c5eb0fa62b16eb04c03434ff72d1a66a0d8  https://www.unicode.org/Public/18.0.0/ucd/UCD.zip  ucd
 #
 # Fonts, all under the SIL Open Font License 1.1
 bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d  https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf  notosans
