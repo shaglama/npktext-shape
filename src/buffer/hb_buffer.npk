@@ -1,0 +1,607 @@
+mod:hb_buffer;
+
+// The glyphs of a run while they are shaped. This is HarfBuzz's buffer (src/hb-buffer.cc): lookups read the input from `idx` on and write to an
+// output that holds everything before it, and the rules for clusters and flags are the same to the last case.
+//
+// Work is counted. When it is used up, or a font makes more glyphs than allowed, `ok` is false: the buffer stays usable, but nothing changes any
+// more. A place outside of it reads as NO_GLYPH, and writing there does nothing.
+pub use "../contracts/buffer_types.npk".*;
+use "../contracts/arrays.npk".{filled};
+use "../contracts/ot_types.npk".{ShapeLimits, most_glyphs, most_ops};
+
+pub struct:Buffer = {
+    List<GlyphInfo>:cells;          // two halves of `room` glyphs, one for the input and one for the output. After a pass they change places
+    int64:room;
+    int64:base;                     // where the input begins: 0 or `room`
+    List<GlyphPos>:pos;
+    int64:idx;                      // the glyph that a lookup looks at
+    int64:len;
+    int64:out_len;
+    bool:have_output;
+    bool:apart;                     // the output is in its own half. As long as each glyph was replaced by one, it is the beginning of the input
+    bool:have_positions;
+    bool:ok;
+    int64:max_len;
+    int64:ops;                      // that are left
+    ClusterLevel:level;
+    uint32:flags;                   // SHAPE_...
+    uint32:scratch;                 // what the shapers have found: HAS_...
+    int64:serial;                   // of ligatures
+};
+
+pub fixed uint32:UNSAFE_BOTH = 3u32;
+fixed uint32:NO_CLUSTER = 4294967295u32;
+
+pub func:buffer_make = Buffer() never fails {
+    pass Buffer{ cells: raw list_init::<GlyphInfo>(1i64), room: 0i64, base: 0i64, pos: raw list_init::<GlyphPos>(1i64), idx: 0i64, len: 0i64,
+                 out_len: 0i64, have_output: false, apart: false, have_positions: false, ok: true, max_len: 0i64, ops: 0i64, level: ClusterLevel.MonotoneGraphemes,
+                 flags: 0u32, scratch: 0u32, serial: 0i64 };
+};
+
+// Empties it for a text of up to n characters. The memory stays.
+pub func:buffer_begin = NIL(Buffer->:b, int64:n, ShapeLimits:lim, ClusterLevel:level, uint32:flags) never fails {
+    b.idx = 0i64;
+    b.len = 0i64;
+    b.out_len = 0i64;
+    b.have_output = false;
+    b.apart = false;
+    b.have_positions = false;
+    b.ok = true;
+    b.max_len = raw most_glyphs(lim, n);
+    b.ops = raw most_ops(lim, n);
+    b.level = level;
+    b.flags = flags;
+    b.scratch = 0u32;
+    b.serial = 0i64;
+    pass NIL;
+};
+
+// --- Places ----------------------------------------------------------------
+
+pub func:info_at = GlyphInfo(Buffer->:b, int64:i) never fails {
+    int64:at = b.base + i;
+    if ((i < 0i64) || (i >= b.room) || (at < 0i64) || (at >= b.cells.count)) { pass NO_GLYPH; }
+    pass b.cells[at];
+};
+
+pub func:put_info = NIL(Buffer->:b, int64:i, GlyphInfo:g) never fails {
+    int64:at = b.base + i;
+    if ((i >= 0i64) && (i < b.room) && (at >= 0i64) && (at < b.cells.count)) { b.cells[at] = g; }
+    pass NIL;
+};
+
+func:out_place = int64(Buffer->:b, int64:i) never fails {
+    if ((i < 0i64) || (i >= b.room)) { pass -1i64; }
+    pass (i + (is (b.apart) : (b.room - b.base) : b.base));
+};
+
+pub func:out_at = GlyphInfo(Buffer->:b, int64:i) never fails {
+    int64:at = raw out_place(b, i);
+    if ((at < 0i64) || (at >= b.cells.count)) { pass NO_GLYPH; }
+    pass b.cells[at];
+};
+
+pub func:put_out = NIL(Buffer->:b, int64:i, GlyphInfo:g) never fails {
+    int64:at = raw out_place(b, i);
+    if ((at >= 0i64) && (at < b.cells.count)) { b.cells[at] = g; }
+    pass NIL;
+};
+
+pub func:pos_at = GlyphPos(Buffer->:b, int64:i) never fails {
+    if ((i < 0i64) || (i >= b.pos.count)) { pass NO_POSITION; }
+    pass b.pos[i];
+};
+
+pub func:put_pos = NIL(Buffer->:b, int64:i, GlyphPos:p) never fails {
+    if ((i >= 0i64) && (i < b.pos.count)) { b.pos[i] = p; }
+    pass NIL;
+};
+
+pub func:cur = GlyphInfo(Buffer->:b) never fails { pass (raw info_at(b, b.idx)); };
+pub func:prev = GlyphInfo(Buffer->:b) never fails { pass (raw out_at(b, is (b.out_len > 0i64) : (b.out_len - 1i64) : 0i64)); };
+
+// The glyphs before the one that is looked at
+pub func:backtrack_len = int64(Buffer->:b) never fails { pass (is (b.have_output) : b.out_len : b.idx); };
+
+// Pays for work, and ends all of it when there is nothing left to pay with.
+pub func:charge_ops = bool(Buffer->:b, int64:n) never fails {
+    b.ops = b.ops - n;
+    if (b.ops < 0i64) { b.ok = false; b.ops = -1i64; }
+    pass b.ok;
+};
+
+// Room for n glyphs
+pub func:ensure = bool(Buffer->:b, int64:n) never fails {
+    if (n <= b.room) { pass b.ok; }
+    if ((n > b.max_len) || (!b.ok)) { b.ok = false; pass false; }
+    int64:room = n + (n >> 1i64) + 32i64;
+    List<GlyphInfo>:cells = raw filled(2i64 * room, NO_GLYPH);
+    List<GlyphPos>:pos = raw filled(room, NO_POSITION);
+    int64:base = is (b.base > 0i64) : room : 0i64;
+    int64:i = 0i64;
+    while (i < b.room) decreases (b.room - i) {
+        if ((i < b.pos.count) && (i < pos.count)) { pos[i] = b.pos[i]; }
+        if ((i < b.cells.count) && (i < cells.count)) { cells[i] = b.cells[i]; }
+        if ((b.room + i < b.cells.count) && (room + i < cells.count)) { cells[room + i] = b.cells[b.room + i]; }
+        i = i + 1i64;
+    }
+    b.cells = move(cells);
+    b.pos = move(pos);
+    b.base = base;
+    b.room = room;
+    pass true;
+};
+
+// Copies n glyphs from the input to the output, which has room. Without a half of its own the two may overlap.
+func:copy_out = NIL(Buffer->:b, int64:to, int64:from, int64:n) never fails {
+    int64:i = 0i64;
+    if (b.apart || (to <= from)) {
+        while (i < n) decreases (n - i) { drop put_out(b, to + i, raw info_at(b, from + i)); i = i + 1i64; }
+        pass NIL;
+    }
+    i = n;
+    while (i > 0i64) decreases i { i = i - 1i64; drop put_out(b, to + i, raw info_at(b, from + i)); }
+    pass NIL;
+};
+
+// Room for `outs` glyphs in place of the next `ins`. As soon as the output would overwrite what is still to be read, it gets a place of its own.
+func:make_room = bool(Buffer->:b, int64:ins, int64:outs) never fails {
+    if (!(raw ensure(b, b.out_len + outs))) { pass false; }
+    if ((!b.apart) && (b.out_len + outs > b.idx + ins)) {
+        b.apart = true;
+        int64:i = 0i64;
+        while (i < b.out_len) decreases (b.out_len - i) { drop put_out(b, i, raw info_at(b, i)); i = i + 1i64; }
+    }
+    pass true;
+};
+
+// --- Characters ------------------------------------------------------------
+
+pub func:add_char = NIL(Buffer->:b, uint32:cp, uint32:cluster) never fails {
+    if (!(raw ensure(b, b.len + 1i64))) { pass NIL; }
+    GlyphInfo:g = NO_GLYPH;
+    g.glyph_id = cp;
+    g.cluster_byte_off = cluster;
+    drop put_info(b, b.len, g);
+    b.len = b.len + 1i64;
+    pass NIL;
+};
+
+pub func:clear_positions = NIL(Buffer->:b) never fails {
+    b.have_output = false;
+    b.have_positions = true;
+    b.out_len = 0i64;
+    b.apart = false;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop put_pos(b, i, NO_POSITION); i = i + 1i64; }
+    pass NIL;
+};
+
+// --- A pass from input to output -------------------------------------------
+
+pub func:clear_output = NIL(Buffer->:b) never fails {
+    b.have_output = true;
+    b.have_positions = false;
+    b.idx = 0i64;
+    b.out_len = 0i64;
+    b.apart = false;
+    pass NIL;
+};
+
+pub func:next_glyphs = NIL(Buffer->:b, int64:n) never fails {
+    int64:most = b.len - b.idx;
+    int64:m = is (n > most) : most : n;
+    if (m <= 0i64) { pass NIL; }
+    if (b.have_output) {
+        if (b.apart || (b.out_len != b.idx)) {
+            if (!(raw ensure(b, b.out_len + m))) { pass NIL; }
+            drop copy_out(b, b.out_len, b.idx, m);
+        }
+        b.out_len = b.out_len + m;
+    }
+    b.idx = b.idx + m;
+    pass NIL;
+};
+pub func:next_glyph = NIL(Buffer->:b) never fails { drop next_glyphs(b, 1i64); pass NIL; };
+
+// Ends the pass: what was not read is copied, and the output becomes the input. When the work has run out, the input stays as it is.
+pub func:sync = bool(Buffer->:b) never fails {
+    if (!b.have_output) { pass false; }
+    bool:done = false;
+    if (b.ok) {
+        drop next_glyphs(b, b.len - b.idx);
+        if (b.ok) {
+            if (b.apart) { b.base = b.room - b.base; }
+            b.len = b.out_len;
+            done = true;
+        }
+    }
+    b.have_output = false;
+    b.out_len = 0i64;
+    b.apart = false;
+    b.idx = 0i64;
+    pass done;
+};
+
+func:set_cluster = NIL(Buffer->:b, bool:out, int64:i, uint32:cluster, uint32:flags) never fails {
+    GlyphInfo:g = is (out) : (raw out_at(b, i)) : (raw info_at(b, i));
+    if (g.cluster_byte_off != cluster) { g.mask_flags = (g.mask_flags & ~GLYPH_FLAGS) | (flags & GLYPH_FLAGS); }
+    g.cluster_byte_off = cluster;
+    if (out) { drop put_out(b, i, g); } else { drop put_info(b, i, g); }
+    pass NIL;
+};
+
+func:cluster_at = uint32(Buffer->:b, bool:out, int64:i) never fails {
+    pass (is (out) : (raw out_at(b, i)).cluster_byte_off : (raw info_at(b, i)).cluster_byte_off);
+};
+
+func:least_cluster = uint32(Buffer->:b, bool:out, int64:start, int64:stop, uint32:so_far) never fails {
+    uint32:least = so_far;
+    if (start >= stop) { pass least; }
+    if (raw is_monotone(b.level)) {
+        uint32:first = raw cluster_at(b, out, start);
+        uint32:last = raw cluster_at(b, out, stop - 1i64);
+        if (first < least) { least = first; }
+        pass (is (last < least) : last : least);
+    }
+    int64:i = start;
+    while (i < stop) decreases (stop - i) {
+        uint32:c = raw cluster_at(b, out, i);
+        if (c < least) { least = c; }
+        i = i + 1i64;
+    }
+    pass least;
+};
+
+// --- Flags -----------------------------------------------------------------
+
+func:add_mask = NIL(Buffer->:b, bool:out, int64:i, uint32:mask) never fails {
+    if (out) { GlyphInfo:g = raw out_at(b, i); g.mask_flags = g.mask_flags | mask; drop put_out(b, i, g); pass NIL; }
+    GlyphInfo:g = raw info_at(b, i);
+    g.mask_flags = g.mask_flags | mask;
+    drop put_info(b, i, g);
+    pass NIL;
+};
+
+// Sets flags on the glyphs that aren't in `cluster`.
+func:flag_others = NIL(Buffer->:b, bool:out, int64:start, int64:stop, uint32:cluster, uint32:mask) never fails {
+    if (start >= stop) { pass NIL; }
+    discard(raw charge_ops(b, stop - start));
+    uint32:first = raw cluster_at(b, out, start);
+    uint32:last = raw cluster_at(b, out, stop - 1i64);
+    int64:i = start;
+    if ((!(raw is_monotone(b.level))) || ((cluster != first) && (cluster != last))) {
+        while (i < stop) decreases (stop - i) {
+            if ((raw cluster_at(b, out, i)) != cluster) { drop add_mask(b, out, i, mask); }
+            i = i + 1i64;
+        }
+        pass NIL;
+    }
+    if (cluster == first) {
+        i = stop;
+        while (i > start) decreases (i - start) {
+            if ((raw cluster_at(b, out, i - 1i64)) == first) { break; }
+            drop add_mask(b, out, i - 1i64, mask);
+            i = i - 1i64;
+        }
+        pass NIL;
+    }
+    while (i < stop) decreases (stop - i) {
+        if ((raw cluster_at(b, out, i)) == last) { break; }
+        drop add_mask(b, out, i, mask);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// A span longer than this is left without flags, as in HarfBuzz. So is one whose place in the output lies behind its end in the input.
+fixed int64:LONGEST_SPAN = 255i64;
+
+// From `start` in the output (or the input, when `from_out` is false or there is none) to `stop` in the input. With `interior`, the first
+// cluster of the span gets none: a break before it is safe.
+func:flag_span = NIL(Buffer->:b, uint32:mask, int64:start, int64:stop, bool:interior, bool:from_out) never fails {
+    if ((stop < start) || (stop - start > LONGEST_SPAN)) { pass NIL; }
+    int64:last = is (stop > b.len) : b.len : stop;
+    if (interior && (!from_out) && (last - start < 2i64)) { pass NIL; }
+    bool:two = from_out && b.have_output;
+    if (!interior) {
+        int64:i = start;
+        if (two) {
+            while (i < b.out_len) decreases (b.out_len - i) { drop add_mask(b, true, i, mask); i = i + 1i64; }
+            i = b.idx;
+        }
+        while (i < last) decreases (last - i) { drop add_mask(b, false, i, mask); i = i + 1i64; }
+        pass NIL;
+    }
+    if (!two) { drop flag_others(b, false, start, last, raw least_cluster(b, false, start, last, NO_CLUSTER), mask); pass NIL; }
+    uint32:c = raw least_cluster(b, true, start, b.out_len, raw least_cluster(b, false, b.idx, last, NO_CLUSTER));
+    drop flag_others(b, true, start, b.out_len, c, mask);
+    drop flag_others(b, false, b.idx, last, c, mask);
+    pass NIL;
+};
+
+pub func:unsafe_to_break = NIL(Buffer->:b, int64:start, int64:stop) never fails { drop flag_span(b, UNSAFE_BOTH, start, stop, true, false); pass NIL; };
+pub func:unsafe_to_break_from_out = NIL(Buffer->:b, int64:start, int64:stop) never fails { drop flag_span(b, UNSAFE_BOTH, start, stop, true, true); pass NIL; };
+
+pub func:unsafe_to_concat = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) != 0u32) { drop flag_span(b, GLYPH_FLAG_UNSAFE_TO_CONCAT, start, stop, false, false); }
+    pass NIL;
+};
+pub func:unsafe_to_concat_from_out = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) != 0u32) { drop flag_span(b, GLYPH_FLAG_UNSAFE_TO_CONCAT, start, stop, false, true); }
+    pass NIL;
+};
+
+func:unsafe_to_break_in_out = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if (stop - start < 2i64) { pass NIL; }
+    drop flag_others(b, true, start, stop, raw least_cluster(b, true, start, stop, NO_CLUSTER), UNSAFE_BOTH);
+    pass NIL;
+};
+
+// --- Clusters --------------------------------------------------------------
+
+func:min_of = uint32(Buffer->:b, bool:out, int64:start, int64:stop) never fails {
+    uint32:c = raw cluster_at(b, out, start);
+    int64:i = start + 1i64;
+    while (i < stop) decreases (stop - i) {
+        uint32:d = raw cluster_at(b, out, i);
+        if (d < c) { c = d; }
+        i = i + 1i64;
+    }
+    pass c;
+};
+
+// One cluster for a span of the input, and for all other glyphs of the clusters that it touches.
+func:merge = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if (!b.ok) { pass NIL; }
+    uint32:c = raw min_of(b, false, start, stop);
+    int64:to = stop;
+    uint32:last = raw cluster_at(b, false, stop - 1i64);
+    if (c != last) { while (to < b.len) decreases (b.len - to) { if ((raw cluster_at(b, false, to)) != last) { break; } to = to + 1i64; } }
+    int64:from = start;
+    uint32:first = raw cluster_at(b, false, start);
+    if (c != first) { while (from > b.idx) decreases from { if ((raw cluster_at(b, false, from - 1i64)) != first) { break; } from = from - 1i64; } }
+    int64:j = b.out_len;
+    if ((b.idx == from) && (first != c)) {
+        while (j > 0i64) decreases j {
+            if ((raw cluster_at(b, true, j - 1i64)) != first) { break; }
+            drop set_cluster(b, true, j - 1i64, c, 0u32);
+            j = j - 1i64;
+        }
+    }
+    discard(raw charge_ops(b, (to - from) + (b.out_len - j)));
+    int64:i = from;
+    while (i < to) decreases (to - i) { drop set_cluster(b, false, i, c, 0u32); i = i + 1i64; }
+    pass NIL;
+};
+
+// The same for a span of the output.
+func:merge_out = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if (!b.ok) { pass NIL; }
+    uint32:c = raw min_of(b, true, start, stop);
+    int64:from = start;
+    uint32:first = raw cluster_at(b, true, start);
+    if (c != first) { while (from > 0i64) decreases from { if ((raw cluster_at(b, true, from - 1i64)) != first) { break; } from = from - 1i64; } }
+    int64:to = stop;
+    uint32:last = raw cluster_at(b, true, stop - 1i64);
+    if (c != last) { while (to < b.out_len) decreases (b.out_len - to) { if ((raw cluster_at(b, true, to)) != last) { break; } to = to + 1i64; } }
+    int64:j = b.idx;
+    if (to == b.out_len) {
+        while (j < b.len) decreases (b.len - j) {
+            if ((raw cluster_at(b, false, j)) != last) { break; }
+            drop set_cluster(b, false, j, c, 0u32);
+            j = j + 1i64;
+        }
+    }
+    discard(raw charge_ops(b, (to - from) + (j - b.idx)));
+    int64:i = from;
+    while (i < to) decreases (to - i) { drop set_cluster(b, true, i, c, 0u32); i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:merge_clusters = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if (stop - start < 2i64) { pass NIL; }
+    if (raw is_monotone(b.level)) { drop merge(b, start, stop); } else { drop unsafe_to_break(b, start, stop); }
+    pass NIL;
+};
+
+pub func:merge_grapheme_clusters = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if (stop - start < 2i64) { pass NIL; }
+    if (raw is_graphemes(b.level)) { drop merge(b, start, stop); } else { drop unsafe_to_break(b, start, stop); }
+    pass NIL;
+};
+
+pub func:merge_out_clusters = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if ((stop - start >= 2i64) && (raw is_monotone(b.level))) { drop merge_out(b, start, stop); }
+    pass NIL;
+};
+
+pub func:merge_out_grapheme_clusters = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if (stop - start < 2i64) { pass NIL; }
+    if (raw is_graphemes(b.level)) { drop merge_out(b, start, stop); } else { drop unsafe_to_break_in_out(b, start, stop); }
+    pass NIL;
+};
+
+// --- Replacing -------------------------------------------------------------
+
+// Puts a glyph into the output that has everything but its number from the current one, or at the end of the input from the last of the output.
+pub func:output_glyph = NIL(Buffer->:b, uint32:glyph) never fails {
+    if (!(raw make_room(b, 0i64, 1i64))) { pass NIL; }
+    GlyphInfo:g = is (b.idx < b.len) : (raw cur(b)) : (raw prev(b));
+    g.glyph_id = glyph;
+    drop put_out(b, b.out_len, g);
+    b.out_len = b.out_len + 1i64;
+    pass NIL;
+};
+
+pub func:output_info = NIL(Buffer->:b, GlyphInfo:g) never fails {
+    if (!(raw make_room(b, 0i64, 1i64))) { pass NIL; }
+    drop put_out(b, b.out_len, g);
+    b.out_len = b.out_len + 1i64;
+    pass NIL;
+};
+pub func:copy_glyph = NIL(Buffer->:b) never fails { drop output_info(b, raw cur(b)); pass NIL; };
+
+pub func:skip_glyph = NIL(Buffer->:b) never fails { if (b.idx < b.len) { b.idx = b.idx + 1i64; } pass NIL; };
+
+// One glyph in place of the next `ins`, whose clusters become one.
+pub func:replace_glyphs = NIL(Buffer->:b, int64:ins, uint32:glyph) never fails {
+    if ((ins > b.len - b.idx) || (!(raw make_room(b, ins, 1i64)))) { pass NIL; }
+    drop merge_clusters(b, b.idx, b.idx + ins);
+    GlyphInfo:g = is (b.idx < b.len) : (raw cur(b)) : (raw prev(b));
+    g.glyph_id = glyph;
+    drop put_out(b, b.out_len, g);
+    b.idx = b.idx + ins;
+    b.out_len = b.out_len + 1i64;
+    pass NIL;
+};
+pub func:replace_glyph = NIL(Buffer->:b, uint32:glyph) never fails { drop replace_glyphs(b, 1i64, glyph); pass NIL; };
+
+// Leaves the current glyph out. When it is all of its cluster, the glyph before it, or else the one behind it, takes the cluster over.
+pub func:delete_glyph = NIL(Buffer->:b) never fails {
+    if (b.idx >= b.len) { pass NIL; }
+    GlyphInfo:gone = raw cur(b);
+    uint32:c = gone.cluster_byte_off;
+    bool:more = b.idx + 1i64 < b.len;
+    bool:lives = (more && ((raw cluster_at(b, false, b.idx + 1i64)) == c)) || ((b.out_len > 0i64) && ((raw cluster_at(b, true, b.out_len - 1i64)) == c));
+    if (!lives) {
+        if (b.out_len > 0i64) {
+            uint32:was = raw cluster_at(b, true, b.out_len - 1i64);
+            if ((c < was) && b.ok) {
+                int64:i = b.out_len;
+                while (i > 0i64) decreases i {
+                    if ((raw cluster_at(b, true, i - 1i64)) != was) { break; }
+                    drop set_cluster(b, true, i - 1i64, c, gone.mask_flags);
+                    i = i - 1i64;
+                }
+                discard(raw charge_ops(b, b.out_len - i));
+            }
+        } else if (more) { drop merge_clusters(b, b.idx, b.idx + 2i64); }
+    }
+    b.idx = b.idx + 1i64;
+    pass NIL;
+};
+
+// Moves the boundary between output and input to place i of both together: glyphs that were read are put back, or more are copied.
+pub func:move_to = bool(Buffer->:b, int64:i) never fails {
+    if (!b.have_output) {
+        b.idx = is (i > b.len) : b.len : (is (i < 0i64) : 0i64 : i);
+        pass true;
+    }
+    if ((!b.ok) || (i < 0i64) || (i > b.out_len + (b.len - b.idx))) { pass false; }
+    if (b.out_len < i) {
+        int64:n = i - b.out_len;
+        if (!(raw make_room(b, n, n))) { pass false; }
+        if (!(raw charge_ops(b, n))) { pass false; }
+        drop copy_out(b, b.out_len, b.idx, n);
+        b.idx = b.idx + n;
+        b.out_len = b.out_len + n;
+    } else if (b.out_len > i) {
+        int64:n = b.out_len - i;
+        if (b.idx < n) {                    // the input has to move, to make room in front of it
+            int64:by = n - b.idx;
+            if (!(raw ensure(b, b.len + by))) { pass false; }
+            if (!(raw charge_ops(b, b.len - b.idx))) { pass false; }
+            int64:k = b.len;
+            while (k > b.idx) decreases (k - b.idx) { k = k - 1i64; drop put_info(b, k + by, raw info_at(b, k)); }
+            b.len = b.len + by;
+            b.idx = b.idx + by;
+        }
+        if (!(raw charge_ops(b, n))) { pass false; }
+        b.idx = b.idx - n;
+        b.out_len = b.out_len - n;
+        int64:k = n;
+        while (k > 0i64) decreases k { k = k - 1i64; drop put_info(b, b.idx + k, raw out_at(b, b.out_len + k)); }
+    }
+    pass true;
+};
+
+// --- The whole buffer, between passes ---------------------------------------
+
+pub func:reverse_range = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    int64:i = start;
+    int64:j = stop - 1i64;
+    while (i < j) decreases (j - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        drop put_info(b, i, raw info_at(b, j));
+        drop put_info(b, j, g);
+        if (b.have_positions) {
+            GlyphPos:p = raw pos_at(b, i);
+            drop put_pos(b, i, raw pos_at(b, j));
+            drop put_pos(b, j, p);
+        }
+        i = i + 1i64;
+        j = j - 1i64;
+    }
+    pass NIL;
+};
+pub func:reverse = NIL(Buffer->:b) never fails { drop reverse_range(b, 0i64, b.len); pass NIL; };
+
+// Turns the order of the clusters round, and leaves that of the glyphs in each.
+pub func:reverse_clusters = NIL(Buffer->:b) never fails {
+    int64:start = 0i64;
+    int64:i = 1i64;
+    while (i <= b.len) decreases (b.len + 1i64 - i) {
+        if ((i == b.len) || ((raw cluster_at(b, false, i)) != (raw cluster_at(b, false, i - 1i64)))) {
+            drop reverse_range(b, start, i);
+            start = i;
+        }
+        i = i + 1i64;
+    }
+    drop reverse(b);
+    pass NIL;
+};
+
+// Sets the bits `mask` to those of `value` where the cluster is from `lo` to before `hi`.
+pub func:set_masks = NIL(Buffer->:b, uint32:value, uint32:mask, uint32:lo, uint32:hi) never fails {
+    if (mask == 0u32) { pass NIL; }
+    discard(raw charge_ops(b, b.len));
+    bool:whole = (lo == 0u32) && (hi == WHOLE_RUN);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        if (whole || ((g.cluster_byte_off >= lo) && (g.cluster_byte_off < hi))) {
+            g.mask_flags = (g.mask_flags & ~mask) | (value & mask);
+            drop put_info(b, i, g);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Takes the glyphs out that have `mark` in var1 or var2, positions and all, with the rules of delete_glyph for clusters.
+pub func:delete_marked = NIL(Buffer->:b, uint32:mark1, uint32:mark2) never fails {
+    int64:j = 0i64;
+    int64:n = b.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        if (((g.var1 & mark1) != 0u32) || ((g.var2 & mark2) != 0u32)) {
+            uint32:c = g.cluster_byte_off;
+            bool:more = i + 1i64 < n;
+            if (!(more && ((raw cluster_at(b, false, i + 1i64)) == c))) {
+                if (j > 0i64) {
+                    uint32:was = raw cluster_at(b, false, j - 1i64);
+                    if ((c < was) && b.ok) {
+                        int64:k = j;
+                        while (k > 0i64) decreases k {
+                            if ((raw cluster_at(b, false, k - 1i64)) != was) { break; }
+                            drop set_cluster(b, false, k - 1i64, c, g.mask_flags);
+                            k = k - 1i64;
+                        }
+                        discard(raw charge_ops(b, j - k));
+                    }
+                } else if (more) { drop merge_clusters(b, i, i + 2i64); }
+            }
+        } else {
+            if (j != i) {
+                drop put_info(b, j, raw info_at(b, i));
+                drop put_pos(b, j, raw pos_at(b, i));
+            }
+            j = j + 1i64;
+        }
+        i = i + 1i64;
+    }
+    b.len = j;
+    pass NIL;
+};

@@ -1,0 +1,66 @@
+mod:wp03_ports;
+
+// unpack: a case says how, and how many bytes there should be. mirror: the mirror image of each of the first 0x110000 characters that has one.
+use "../src/contracts/ext_ports.npk".*;
+use "../src/contracts/outline_paint_sink.npk".*;
+use "./batch.npk".*;
+
+func:mirrors = NIL() never fails {
+    buffer:out = buffer_new(8000i64);
+    int64:n = 0i64;
+    uint32:cp = 0u32;
+    while (cp < 1114112u32) decreases ((1114112u32 - cp) => int64) {
+        uint32:m = raw lookup_mirror_cp(cp);
+        if (m != cp) {
+            int64:k = 0i64;
+            while (k < 4i64) decreases (4i64 - k) {
+                out[n + k] = (cp >> ((8i64 * k) =>! uint32)) =>! uint8;
+                out[n + 4i64 + k] = (m >> ((8i64 * k) =>! uint32)) =>! uint8;
+                k = k + 1i64;
+            }
+            n = n + 8i64;
+        }
+        cp = cp + 1u32;
+    }
+    drop answer(n / 8i64, 0i64, 0i64, 0i64, out[0i64...n]);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    if ((raw paint_cmd(PaintOp.Solid)).alpha != 16384i32) { exit 3i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    if (string_equals(raw arg(argv, 1i64), "mirror")) { drop mirrors(); exit 0i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        buffer:out = buffer_new(c.n[1i64]);
+        Packing:how = is (c.n[0i64] == 0i64) : Packing.Zlib : (is (c.n[0i64] == 1i64) : Packing.Gzip : Packing.Brotli);
+        bool:good = raw unpack(how, file.bytes[c.from...c.to], out[0i64...c.n[1i64]]);
+        drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, out[0i64...c.n[1i64]]);
+        at = c.to;
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

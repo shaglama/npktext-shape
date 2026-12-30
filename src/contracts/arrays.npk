@@ -1,0 +1,8 @@
+mod:arrays;
+
+// A list of n copies of `value`. The loop asks the list for its length, which shows NIKOS that it never outgrows its room.
+pub func:filled<T: Copy> = List<T>(int64:n, T:value) never fails {
+    List<T>:l = raw list_init::<T>(n);
+    while (l.count < n) decreases (n - l.count) { drop list_push(@l, value); }
+    pass l;
+};

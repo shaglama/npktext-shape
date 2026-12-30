@@ -1,0 +1,92 @@
+mod:ot_types;
+
+// The words of OpenType: tags, fixed-point numbers, and what a consumer sees of a face. Lengths are in font design units, y goes up.
+
+// Four characters, the first in the highest byte.
+pub func:ot_tag = uint32(uint8:a, uint8:b, uint8:c, uint8:d) pure never fails {
+    pass (((a => uint32) << 24u32) | ((b => uint32) << 16u32) | ((c => uint32) << 8u32) | (d => uint32));
+};
+
+// The bytes of a table in a file. A table that isn't there, or that leaves the file, has no bytes.
+#[derive(Copy)]
+pub struct:TableRange = { int64:at; int64:len; };
+pub fixed TableRange:NO_TABLE = TableRange{ at: 0i64, len: 0i64 };
+
+// Numbers with a fixed point. Coordinates of a variable font are F2Dot14 from -16384 to 16384, everything before that is 16.16.
+pub fixed int64:F2DOT14_ONE = 16384i64;
+pub fixed int64:Q16_ONE = 65536i64;
+
+// a * b / c to the nearest, halves away from zero. c is positive, and the product has to fit.
+pub func:mul_div = int64(int64:a, int64:b, int64:c) pure never fails {
+    if (c <= 0i64) { pass 0i64; }
+    int64:p = a * b;
+    pass (is (p < 0i64) : (0i64 - ((c >> 1i64) - p) / c) : ((p + (c >> 1i64)) / c));
+};
+
+// What doesn't fit an int32 becomes the nearest number that does.
+pub func:saturated = int32(int64:v) pure never fails {
+    if (v > 2147483647i64) { pass 2147483647i32; }
+    if (v < 0i64 - 2147483648i64) { pass (0i32 - 2147483647i32 - 1i32); }
+    pass (v =>! int32);
+};
+
+#[derive(Copy)]
+pub enum:Direction = { Ltr; Rtl; };
+
+// A coordinate as people give it: 'wght' 650 is 650 * 65536.
+#[derive(Copy)]
+pub struct:VariationAxisCoord = { uint32:axis_tag; int32:value_q16; };
+
+#[derive(Copy)]
+pub struct:AxisInfo = { uint32:axis_tag; int32:min_q16; int32:default_q16; int32:max_q16; uint16:name_id; bool:is_hidden; };
+
+#[derive(Copy)]
+pub struct:FontMetrics = {
+    int32:units_per_em;
+    int32:ascender; int32:descender; int32:line_gap;            // the descender is negative
+    int32:x_height; int32:cap_height;
+    int32:underline_offset; int32:underline_size;
+    int32:strikeout_offset; int32:strikeout_size;
+    uint16:weight_class; uint16:width_class;
+    bool:italic; bool:monospace;
+};
+
+#[derive(Copy)]
+pub struct:GlyphExtents = { int32:x_min; int32:y_min; int32:x_max; int32:y_max; };
+
+// What the caller allows. The two factors bound the work and the glyphs of a call to `shape` by the length of its text, as HarfBuzz does.
+#[derive(Copy)]
+pub struct:ShapeLimits = {
+    int64:max_font_bytes;       // of a file, and of what a WOFF or WOFF2 file unpacks to
+    int64:max_run_bytes;
+    int64:max_ops_factor;
+    int64:max_len_factor;
+    int64:max_plans;
+    int64:max_faces;
+};
+pub fixed ShapeLimits:DEFAULT_SHAPE_LIMITS = ShapeLimits{
+    max_font_bytes: 268435456i64, max_run_bytes: 1048576i64, max_ops_factor: 65536i64, max_len_factor: 512i64, max_plans: 256i64, max_faces: 1024i64 };
+fixed int64:LEAST_OPS = 524288i64;
+fixed int64:LEAST_LEN = 65536i64;
+fixed int64:MOST = 1073741823i64;           // 2^30 - 1, for both
+
+func:scaled = int64(int64:n, int64:factor, int64:least) pure never fails {
+    if ((n <= 0i64) || (factor <= 0i64)) { pass least; }
+    if (factor > MOST / n) { pass MOST; }
+    int64:v = n * factor;
+    pass (is (v < least) : least : v);
+};
+
+// The work that a text of n characters may cost, and the glyphs that may come of it.
+pub func:most_ops = int64(ShapeLimits:lim, int64:n) pure never fails { pass (raw scaled(n, lim.max_ops_factor, LEAST_OPS)); };
+pub func:most_glyphs = int64(ShapeLimits:lim, int64:n) pure never fails { pass (raw scaled(n, lim.max_len_factor, LEAST_LEN)); };
+
+// What is left of it. When nothing is, the call ends with what it has.
+#[derive(Copy)]
+pub struct:Ticks = { int64:left; };
+
+pub func:spend = bool(Ticks->:t, int64:n) never fails {
+    if ((n < 0i64) || (n > t.left)) { t.left = 0i64; pass false; }
+    t.left = t.left - n;
+    pass true;
+};

@@ -36,4 +36,4 @@ It needs Linux on x86-64, LLVM 20.1.8, and [npkcompress](https://github.com/shag
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE), and [NOTICE](NOTICE) for HarfBuzz, whose algorithms the shaping follows.

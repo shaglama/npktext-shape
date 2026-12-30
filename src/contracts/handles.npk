@@ -1,0 +1,11 @@
+mod:handles;
+
+// One font of a file. A handle of a face that was closed finds nothing: its place is used again under another number.
+#[derive(Copy)]
+pub struct:FaceId = { int64:i; };
+pub fixed FaceId:NO_FACE = FaceId{ i: 0i64 };
+
+// A face at one set of variation coordinates.
+#[derive(Copy)]
+pub struct:FontId = { int64:i; };
+pub fixed FontId:NO_FONT = FontId{ i: 0i64 };

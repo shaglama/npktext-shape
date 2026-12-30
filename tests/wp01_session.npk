@@ -1,0 +1,131 @@
+mod:wp01_session;
+
+use "../src/session/shape_session.npk".*;
+use "./veil.npk".*;
+
+func:file = buffer(int64:n, uint8:mark) never fails {
+    buffer:b = buffer_new(n);
+    if (n > 0i64) { b[0i64] = mark; }
+    pass b;
+};
+
+func:face_of = FaceSlot(int64:glyphs) never fails {
+    FaceSlot:f = raw no_face_slot();
+    f.glyphs = glyphs;
+    pass f;
+};
+
+func:coords = List<int32>(int32:v) never fails {
+    List<int32>:c = raw list_init::<int32>(2i64);
+    drop list_push(@c, v);
+    pass c;
+};
+
+func:numbers_test = int32() never fails {
+    if ((raw ot_tag(71u8, 83u8, 85u8, 66u8)) != 1196643650u32) { pass 1i32; }
+    if (((raw mul_div(7i64, 1i64, 2i64)) != 4i64) || ((raw mul_div(-7i64, 1i64, 2i64)) != -4i64) || ((raw mul_div(5i64, 3i64, 0i64)) != 0i64)) { pass 2i32; }
+    if (((raw mul_div(-7i64, 1i64, 3i64)) != -2i64) || ((raw mul_div(8i64, 1i64, 3i64)) != 3i64) || ((raw mul_div(-8i64, 1i64, 3i64)) != -3i64)) { pass 3i32; }
+    if (((raw saturated(3000000000i64)) != 2147483647i32) || ((raw saturated(-3000000000i64)) != -2147483647i32 - 1i32) || ((raw saturated(-5i64)) != -5i32)) { pass 4i32; }
+    ShapeLimits:l = DEFAULT_SHAPE_LIMITS;
+    if (((raw most_ops(l, 0i64)) != 524288i64) || ((raw most_ops(l, 100i64)) != 6553600i64) || ((raw most_ops(l, 99999999i64)) != 1073741823i64)) { pass 5i32; }
+    if (((raw most_glyphs(l, 1i64)) != 65536i64) || ((raw most_glyphs(l, 1000i64)) != 512000i64)) { pass 6i32; }
+    l.max_ops_factor = 9223372036854775807i64;
+    if (((raw most_ops(l, 1i64)) != 1073741823i64) || ((raw most_ops(l, 9223372036854775807i64)) != 1073741823i64)) { pass 7i32; }
+    Ticks:t = Ticks{ left: 10i64 };
+    if ((!(raw spend(@t, 7i64))) || (!(raw spend(@t, 3i64))) || (raw spend(@t, 1i64)) || (t.left != 0i64)) { pass 8i32; }
+    t.left = 10i64;
+    if ((raw spend(@t, -1i64)) || (t.left != 0i64)) { pass 9i32; }
+    pass 0i32;
+};
+
+func:session_test = int32() never fails {
+    ShapeLimits:l = DEFAULT_SHAPE_LIMITS;
+    l.max_faces = 3i64;
+    ShapeSession:s = raw session_init(l);
+    FaceId:a = (session_add_face(@s, raw face_of(11i64), raw file(100i64, 1u8))) ?| NO_FACE;
+    FaceId:b = (session_add_sibling(@s, raw face_of(12i64), raw face_place(@s, a))) ?| NO_FACE;
+    FaceId:c = (session_add_face(@s, raw face_of(13i64), raw file(50i64, 3u8))) ?| NO_FACE;
+    if ((a.i != 1i64) || (b.i != 2i64) || (c.i != 3i64) || (s.held != 150i64) || (s.open_faces != 3i64)) { pass 21i32; }
+    Result<FaceId>:full = session_add_face(@s, raw face_of(1i64), raw file(5i64, 9u8));
+    if ((!full.is_error) || (s.held != 150i64)) { pass 22i32; }
+    Result<FaceId>:none = session_add_sibling(@s, raw face_of(1i64), raw face_place(@s, a));
+    if (!none.is_error) { pass 23i32; }
+    if (((raw face_file(@s, raw face_place(@s, b))).len != 100i64) || ((raw face_file(@s, raw face_place(@s, c)))[0i64] != 3u8)) { pass 24i32; }
+
+    FontId:x = (session_add_font(@s, raw face_place(@s, a), raw coords(1i32))) ?| NO_FONT;
+    FontId:y = (session_add_font(@s, raw face_place(@s, b), raw coords(2i32))) ?| NO_FONT;
+    FontId:z = (session_add_font(@s, raw face_place(@s, a), raw list_init::<int32>(1i64))) ?| NO_FONT;
+    if ((x.i != 1i64) || (y.i != 2i64) || (z.i != 3i64) || (s.fonts[raw font_place(@s, y)].coords[0i64] != 2i32)) { pass 25i32; }
+    drop font_close(@s, y);
+    drop font_close(@s, y);
+    if ((raw font_place(@s, y)) != 0i64) { pass 26i32; }
+
+    // The file stays for the face that still uses it, and the fonts of a face go with it
+    drop face_close(@s, a);
+    drop face_close(@s, a);
+    if ((s.held != 150i64) || (s.open_faces != 2i64) || ((raw font_place(@s, x)) != 0i64) || ((raw font_place(@s, z)) != 0i64)) { pass 27i32; }
+    if (((raw face_place(@s, a)) != 0i64) || ((raw face_file(@s, raw face_place(@s, a))).len != 0i64)) { pass 28i32; }
+    drop face_close(@s, b);
+    if (s.held != 50i64) { pass 29i32; }
+    // Places are used again, and the old handles find nothing in them
+    FaceId:d = (session_add_face(@s, raw face_of(14i64), raw file(7i64, 4u8))) ?| NO_FACE;
+    FontId:v = (session_add_font(@s, raw face_place(@s, d), raw coords(5i32))) ?| NO_FONT;
+    if ((d.i != 1048578i64) || (s.files.count != 3i64) || (s.held != 57i64) || (s.faces[raw face_place(@s, d)].glyphs != 14i64)) { pass 30i32; }
+    if (((raw face_place(@s, b)) != 0i64) || ((raw font_place(@s, z)) != 0i64) || ((raw font_place(@s, v)) == 0i64) || (s.fonts.count != 4i64)) { pass 31i32; }
+    int64[6]:wrong = [0i64, -1i64, 5i64, 1048576i64, 9223372036854775807i64, 2097154i64];
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) {
+        if (((raw face_place(@s, FaceId{ i: wrong[i] })) != 0i64) || ((raw font_place(@s, FontId{ i: wrong[i] })) != 0i64)) { pass 32i32; }
+        drop face_close(@s, FaceId{ i: wrong[i] });
+        drop font_close(@s, FontId{ i: wrong[i] });
+        i = i + 1i64;
+    }
+    drop face_close(@s, c);
+    drop face_close(@s, d);
+    if ((s.held != 0i64) || (s.open_faces != 0i64) || ((raw font_place(@s, v)) != 0i64)) { pass 33i32; }
+    pass 0i32;
+};
+
+// NIKOS follows two faces and their fonts through the session, and handles of any number.
+pub func:nikos_proof_harness = int32() never fails {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    FaceId:a = (session_add_face(@s, raw face_of(11i64), raw file(100i64, 1u8))) ?| NO_FACE;
+    FaceId:b = (session_add_sibling(@s, raw face_of(12i64), raw face_place(@s, a))) ?| NO_FACE;
+    FontId:x = (session_add_font(@s, raw face_place(@s, a), raw coords(1i32))) ?| NO_FONT;
+    if ((raw face_file(@s, raw face_place(@s, b))).len != 100i64) { pass 41i32; }
+    if (((raw face_place(@s, FaceId{ i: 0i64 - (raw veil_int(9i64, 0i64, 9i64)) })) != 0i64) || ((raw font_place(@s, FontId{ i: 0i64 })) != 0i64)) { pass 42i32; }
+    drop face_close(@s, a);
+    if ((raw font_place(@s, x)) != 0i64) { pass 43i32; }
+    drop face_close(@s, b);
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r = raw numbers_test();
+    if (r != 0i32) { exit r; }
+    r = raw session_test();
+    if (r != 0i32) { exit r; }
+    exit (raw nikos_proof_harness());
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeNoSlot)       { exit 80i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

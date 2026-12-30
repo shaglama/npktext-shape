@@ -50,5 +50,8 @@ else
     step "Phase-0 seed (AT-SHP-01), without NIKOS" bash scripts/verify_seed.sh
 fi
 step "the blueprint and the code agree (AT-SHP-02)" python3 -B tests/check_npktext_shape_plan.py
+step "WP-01 session, handles and fixed-point numbers" python3 -B tests/wp01_session.py
+step "WP-02 buffer of glyphs, next to HarfBuzz's (AT-SHP-04)" python3 -B tests/wp02_buffer.py
+step "WP-03 npkcompress and npktext-bidi through one file" python3 -B tests/wp03_ports.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

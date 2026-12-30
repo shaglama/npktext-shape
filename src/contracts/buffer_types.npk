@@ -1,0 +1,69 @@
+mod:buffer_types;
+
+use "./ot_types.npk".{Direction};
+
+// Glyphs and their positions, with the fields and the meaning that HarfBuzz gives them.
+
+// How clusters are kept. A cluster is the offset of the first byte of the characters that a glyph came from.
+#[derive(Copy)]
+pub enum:ClusterLevel = {
+    MonotoneGraphemes;          // characters of a grapheme are one cluster from the start, and clusters never go back
+    MonotoneCharacters;
+    Characters;                 // each character keeps its own
+    Graphemes;
+};
+
+pub func:is_monotone = bool(ClusterLevel:l) pure never fails { pass ((l == ClusterLevel.MonotoneGraphemes) || (l == ClusterLevel.MonotoneCharacters)); };
+pub func:is_graphemes = bool(ClusterLevel:l) pure never fails { pass ((l == ClusterLevel.MonotoneGraphemes) || (l == ClusterLevel.Graphemes)); };
+
+pub fixed uint32:GLYPH_FLAG_UNSAFE_TO_BREAK  = 1u32;        // shaping the two halves of a line broken here would give other glyphs
+pub fixed uint32:GLYPH_FLAG_UNSAFE_TO_CONCAT = 2u32;        // text that is put here, or taken away, can change the glyphs
+pub fixed uint32:GLYPH_FLAGS = 3u32;
+
+#[derive(Copy)]
+pub struct:GlyphInfo = {
+    uint32:glyph_id;            // a character at first, then a glyph of the font
+    uint32:cluster_byte_off;    // in the paragraph
+    uint32:mask_flags;          // which features apply. After shaping, the two flags above
+    uint32:var1;                // of the shaper, like var2
+    uint32:var2;
+};
+
+// In font design units
+#[derive(Copy)]
+pub struct:GlyphPos = {
+    int32:x_advance; int32:y_advance;
+    int32:x_offset; int32:y_offset;
+    uint32:scratch;             // what the glyph is attached to
+};
+
+pub fixed GlyphInfo:NO_GLYPH = GlyphInfo{ glyph_id: 0u32, cluster_byte_off: 0u32, mask_flags: 0u32, var1: 0u32, var2: 0u32 };
+pub fixed GlyphPos:NO_POSITION = GlyphPos{ x_advance: 0i32, y_advance: 0i32, x_offset: 0i32, y_offset: 0i32, scratch: 0u32 };
+
+// For ShapeProps.flags
+pub fixed uint32:SHAPE_PRESERVE_DEFAULT_IGNORABLES = 1u32;
+pub fixed uint32:SHAPE_REMOVE_DEFAULT_IGNORABLES   = 2u32;
+pub fixed uint32:SHAPE_PRODUCE_UNSAFE_TO_CONCAT    = 4u32;
+pub fixed uint32:SHAPE_NO_FAST_PATH                = 8u32;
+
+#[derive(Copy)]
+pub struct:ShapeProps = {
+    Direction:dir;
+    uint32:script;              // the ISO 15924 tag, which the caller's itemizer decides
+    uint32:language;            // the tag of an OpenType language system, or 0
+    ClusterLevel:cluster_level;
+    uint32:flags;
+};
+
+// For ShapeOutcome.flags
+pub fixed uint32:SHAPE_FAST_PATH            = 1u32;
+pub fixed uint32:SHAPE_BUDGET_EXHAUSTED     = 2u32;
+pub fixed uint32:SHAPE_NO_SHAPER_FOR_SCRIPT = 4u32;
+
+#[derive(Copy)]
+pub struct:ShapeOutcome = { int64:glyph_count; uint32:flags; };
+
+// 0 turns a feature off, 1 on, and k chooses the k-th alternate. It holds from byte_lo to byte_hi of the paragraph.
+#[derive(Copy)]
+pub struct:Feature = { uint32:tag; uint32:value; uint32:byte_lo; uint32:byte_hi; };
+pub fixed uint32:WHOLE_RUN = 4294967295u32;     // as byte_hi, together with 0 as byte_lo

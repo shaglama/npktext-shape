@@ -1,0 +1,70 @@
+mod:outline_paint_sink;
+
+// Outlines and colour glyphs as lists of commands. y goes up. Coordinates of outlines are in 1/64 of a font design unit, because those of a
+// variable font fall between the units.
+
+#[derive(Copy)]
+pub enum:OutlineOp = { MoveTo; LineTo; QuadTo; CubicTo; Close; };
+
+// The curve goes to (x, y). A quadratic one has its control point in (x1, y1), a cubic one the second in (x2, y2).
+#[derive(Copy)]
+pub struct:OutlineCmd = { OutlineOp:op; int32:x1; int32:y1; int32:x2; int32:y2; int32:x; int32:y; };
+pub fixed int64:OUTLINE_UNIT = 64i64;
+
+// What a renderer keeps on stacks: a transform for what follows, a clip that everything is cut by, and layers.
+#[derive(Copy)]
+pub enum:PaintOp = {
+    PushTransform;              // v = xx, yx, xy, yy, dx, dy in 16.16, for all that follows until the PopTransform it belongs to
+    PopTransform;
+    PushClipGlyph;              // `glyph_id`, whose outline is transformed like the rest
+    PushClipBox;                // v = x_min, y_min, x_max, y_max in 16.16
+    PopClip;
+    PushLayer;
+    PopLayer;                   // draws the layer onto what is below it, with `mode`
+    Solid;                      // fills all of the clip with a colour
+    Linear;                     // v = x0, y0, x1, y1, x2, y2 in 16.16, as in COLR. `stops` commands of the kind Stop follow, by their offset
+    Radial;                     // v = x0, y0, r0, x1, y1, r1
+    Sweep;                      // v = x, y, start angle, end angle, in half turns
+    Stop;                       // `offset` and a colour
+};
+
+#[derive(Copy)]
+pub enum:GradientExtend = { Pad; Repeat; Reflect; };
+
+// In the order of COLR version 1
+#[derive(Copy)]
+pub enum:CompositeMode = {
+    Clear; Src; Dest; SrcOver; DestOver; SrcIn; DestIn; SrcOut; DestOut; SrcAtop; DestAtop; Xor; Plus;
+    Screen; Overlay; Darken; Lighten; ColorDodge; ColorBurn; HardLight; SoftLight; Difference; Exclusion; Multiply;
+    HslHue; HslSaturation; HslColor; HslLuminosity;
+};
+
+#[derive(Copy)]
+pub struct:ColorPaintCmd = {
+    PaintOp:op;
+    uint32:glyph_id;
+    uint32:rgba;                // from the palette, red in the highest byte, not premultiplied
+    bool:foreground;            // the colour of the text, and not `rgba`
+    int32:alpha;                // F2Dot14, times that of the colour
+    int32:offset;               // 16.16
+    int32:stops;
+    GradientExtend:extend;
+    CompositeMode:mode;
+    int32[6]:v;
+};
+
+pub func:paint_cmd = ColorPaintCmd(PaintOp:op) pure never fails {
+    pass ColorPaintCmd{ op: op, glyph_id: 0u32, rgba: 0u32, foreground: false, alpha: 16384i32, offset: 0i32, stops: 0i32, extend: GradientExtend.Pad,
+                        mode: CompositeMode.SrcOver, v: [0i32, 0i32, 0i32, 0i32, 0i32, 0i32] };
+};
+
+// Where the glyph of a colour font comes from
+#[derive(Copy)]
+pub enum:ColorKind = { Plain; ColrV0; ColrV1; Svg; Bitmap; };
+
+#[derive(Copy)]
+pub enum:BitmapFormat = { Png; Jpeg; Tiff; Other; };
+
+// The bytes of a picture in the font file, for face_bytes, and where the glyph's origin is in it, in pixels.
+#[derive(Copy)]
+pub struct:EmbeddedBitmap = { int64:byte_lo; int64:byte_hi; BitmapFormat:format; int32:ppem; int32:origin_x; int32:origin_y; };

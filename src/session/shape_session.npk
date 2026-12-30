@@ -1,0 +1,227 @@
+mod:shape_session;
+
+// What a session keeps between calls: the files, the faces in them, and the fonts made of these. Nothing here reads a font: the parsers get a
+// view of the bytes and the numbers of the face.
+pub use "../contracts/errors.npk".*;
+pub use "../contracts/handles.npk".*;
+pub use "../contracts/ot_types.npk".*;
+
+fixed int64:SLOTS = 1048576i64;                 // of each kind, 2^20. A handle is its slot and how often that was used before
+fixed int64:LAST_ID = 9223372036853727231i64;   // 2^63 - 1 - 2^20: no number after this one can follow
+fixed int64:MOST_BYTES = 4294967295i64;         // offsets in a font have 32 bits
+
+// The tables that the parsers of this library read. All others are found in the directory when someone asks for them.
+#[derive(Copy)]
+pub struct:FaceTables = {
+    TableRange:head; TableRange:maxp; TableRange:hhea; TableRange:hmtx; TableRange:os2; TableRange:post; TableRange:name;
+    TableRange:cmap; TableRange:kern;
+    TableRange:fvar; TableRange:avar; TableRange:hvar; TableRange:mvar;
+    TableRange:loca; TableRange:glyf; TableRange:gvar; TableRange:cff; TableRange:cff2;
+    TableRange:cpal; TableRange:colr; TableRange:svg; TableRange:cbdt; TableRange:cblc; TableRange:sbix;
+    TableRange:gdef; TableRange:gsub; TableRange:gpos;
+};
+
+#[derive(Copy)]
+pub struct:FaceSlot = {
+    sealed FaceId:id;           // after a face is closed, the number that its place had last
+    sealed bool:live;
+    sealed int64:next_free;
+    sealed int64:file;          // in `files`
+    int64:directory;            // where the face's table directory is
+    int64:glyphs;
+    int64:units_per_em;
+    FaceTables:t;
+};
+
+pub struct:FontSlot = {
+    sealed FontId:id;
+    sealed bool:live;
+    sealed int64:next_free;
+    sealed int64:face;          // in `faces`
+    List<int32>:coords;         // F2Dot14, one for each axis. None when all are 0
+};
+
+pub struct:ShapeSession = {
+    sealed ShapeLimits:lim;
+    sealed int64:held;          // bytes of all files
+    sealed int64:open_faces;
+    // Place 0 of each list stays empty: it is what every wrong handle finds.
+    sealed List<buffer>:files;
+    sealed List<int64>:users;   // of each file. One without any is closed, and its place is free
+    List<FaceSlot>:faces;
+    List<FontSlot>:fonts;
+    sealed int64:free_face;
+    sealed int64:free_font;
+};
+
+func:no_tables = FaceTables() pure never fails {
+    pass FaceTables{ head: NO_TABLE, maxp: NO_TABLE, hhea: NO_TABLE, hmtx: NO_TABLE, os2: NO_TABLE, post: NO_TABLE, name: NO_TABLE, cmap: NO_TABLE, kern: NO_TABLE,
+                     fvar: NO_TABLE, avar: NO_TABLE, hvar: NO_TABLE, mvar: NO_TABLE, loca: NO_TABLE, glyf: NO_TABLE, gvar: NO_TABLE, cff: NO_TABLE, cff2: NO_TABLE,
+                     cpal: NO_TABLE, colr: NO_TABLE, svg: NO_TABLE, cbdt: NO_TABLE, cblc: NO_TABLE, sbix: NO_TABLE, gdef: NO_TABLE, gsub: NO_TABLE, gpos: NO_TABLE };
+};
+
+pub func:no_face_slot = FaceSlot() never fails {
+    pass FaceSlot{ id: NO_FACE, live: false, next_free: 0i64, file: 0i64, directory: 0i64, glyphs: 0i64, units_per_em: 1000i64, t: raw no_tables() };
+};
+
+func:no_font_slot = FontSlot(FontId:id) never fails {
+    pass FontSlot{ id: id, live: false, next_free: 0i64, face: 0i64, coords: raw list_init::<int32>(1i64) };
+};
+
+func:bounded = int64(int64:v, int64:most) pure never fails { pass (is (v < 0i64) : 0i64 : (is (v > most) : most : v)); };
+
+pub func:session_init = ShapeSession(ShapeLimits:lim) never fails {
+    ShapeLimits:l = lim;
+    l.max_font_bytes = raw bounded(lim.max_font_bytes, MOST_BYTES);
+    l.max_run_bytes = raw bounded(lim.max_run_bytes, 1073741823i64);
+    l.max_plans = raw bounded(lim.max_plans, SLOTS - 1i64);
+    l.max_faces = raw bounded(lim.max_faces, SLOTS - 1i64);
+    ShapeSession:s = ShapeSession{ lim: l, held: 0i64, open_faces: 0i64, files: raw list_init::<buffer>(4i64), users: raw list_init::<int64>(4i64),
+                                   faces: raw list_init::<FaceSlot>(4i64), fonts: raw list_init::<FontSlot>(4i64), free_face: 0i64, free_font: 0i64 };
+    drop list_push(@s.files, buffer_new(0i64));
+    drop list_push(@s.users, 0i64);
+    drop list_push(@s.faces, raw no_face_slot());
+    drop list_push(@s.fonts, raw no_font_slot(NO_FONT));
+    pass s;
+};
+
+// --- Files -----------------------------------------------------------------
+
+// Takes the bytes of a file over, for as long as faces use it. The first face counts already.
+func:add_file = int64(ShapeSession->:s, move buffer:bytes) never fails {
+    s.held = s.held + bytes.len;
+    int64:i = 1i64;
+    while (i < s.users.count) decreases (s.users.count - i) {
+        if (s.users[i] == 0i64) {
+            s.files[i] = move(bytes);
+            s.users[i] = 1i64;
+            pass i;
+        }
+        i = i + 1i64;
+    }
+    drop list_push(@s.files, move(bytes));
+    drop list_push(@s.users, 1i64);
+    pass (s.files.count - 1i64);
+};
+
+func:leave_file = NIL(ShapeSession->:s, int64:i) never fails {
+    s.users[i] = s.users[i] - 1i64;
+    if (s.users[i] == 0i64) {
+        s.held = s.held - s.files[i].len;
+        s.files[i] = buffer_new(0i64);
+    }
+    pass NIL;
+};
+
+// The bytes of the file that a face is in. While a local holds them, nothing may change the session.
+pub func:face_file = fixed uint8[](ShapeSession->:s, int64:face) never fails {
+    int64:i = s.faces[face].file;
+    int64:n = s.files[i].len;
+    pass s.files[i][0i64...n];
+};
+
+// --- Faces -----------------------------------------------------------------
+
+// The place of a face, or 0 for a handle that finds none.
+pub func:face_place = int64(ShapeSession->:s, FaceId:id) never fails {
+    if (id.i <= 0i64) { pass 0i64; }
+    int64:i = id.i % SLOTS;
+    if (i >= s.faces.count) { pass 0i64; }
+    FaceSlot:f = s.faces[i];
+    pass (is (f.live && (f.id.i == id.i)) : i : 0i64);
+};
+
+func:place_face = FaceId(ShapeSession->:s, FaceSlot:info, int64:file) never fails {
+    FaceSlot:f = info;
+    f.live = true;
+    f.next_free = 0i64;
+    f.file = file;
+    s.open_faces = s.open_faces + 1i64;
+    int64:i = s.free_face;
+    if (i > 0i64) {
+        s.free_face = s.faces[i].next_free;
+        f.id = FaceId{ i: s.faces[i].id.i + SLOTS };
+        s.faces[i] = f;
+    } else {
+        f.id = FaceId{ i: s.faces.count };
+        drop list_push(@s.faces, f);
+    }
+    pass f.id;
+};
+
+// Takes over a file that the parser has looked at, and the face `info` that it has found in it.
+pub func:session_add_face = FaceId(ShapeSession->:s, FaceSlot:info, move buffer:bytes) {
+    if (s.open_faces >= s.lim.max_faces) { fail ShapeNoSlot; }
+    pass (raw place_face(s, info, raw add_file(s, move(bytes))));
+};
+
+// Another face in the file of an open one, which face_place has found.
+pub func:session_add_sibling = FaceId(ShapeSession->:s, FaceSlot:info, int64:face) {
+    if (s.open_faces >= s.lim.max_faces) { fail ShapeNoSlot; }
+    int64:file = s.faces[face].file;
+    s.users[file] = s.users[file] + 1i64;
+    pass (raw place_face(s, info, file));
+};
+
+func:free_font_slot = NIL(ShapeSession->:s, int64:i) never fails {
+    FontSlot:gone = raw no_font_slot(s.fonts[i].id);
+    if (gone.id.i <= LAST_ID) {
+        gone.next_free = s.free_font;
+        s.free_font = i;
+    }
+    s.fonts[i] = move(gone);
+    pass NIL;
+};
+
+// Closes a face with all its fonts. A handle that finds nothing is ignored.
+pub func:face_close = NIL(ShapeSession->:s, FaceId:id) never fails {
+    int64:i = raw face_place(s, id);
+    if (i == 0i64) { pass NIL; }
+    int64:k = 1i64;
+    while (k < s.fonts.count) decreases (s.fonts.count - k) {
+        if (s.fonts[k].live && (s.fonts[k].face == i)) { drop free_font_slot(s, k); }
+        k = k + 1i64;
+    }
+    drop leave_file(s, s.faces[i].file);
+    FaceSlot:gone = raw no_face_slot();
+    gone.id = id;
+    if (id.i <= LAST_ID) {
+        gone.next_free = s.free_face;
+        s.free_face = i;
+    }
+    s.faces[i] = gone;
+    s.open_faces = s.open_faces - 1i64;
+    pass NIL;
+};
+
+// --- Fonts -----------------------------------------------------------------
+
+pub func:font_place = int64(ShapeSession->:s, FontId:id) never fails {
+    if (id.i <= 0i64) { pass 0i64; }
+    int64:i = id.i % SLOTS;
+    if (i >= s.fonts.count) { pass 0i64; }
+    pass (is (s.fonts[i].live && (s.fonts[i].id.i == id.i)) : i : 0i64);
+};
+
+// A font of a face, which face_place has found, at these coordinates.
+pub func:session_add_font = FontId(ShapeSession->:s, int64:face, move List<int32>:coords) {
+    int64:i = s.free_font;
+    if ((i == 0i64) && (s.fonts.count >= SLOTS)) { fail ShapeNoSlot; }
+    FontSlot:f = FontSlot{ id: FontId{ i: s.fonts.count }, live: true, next_free: 0i64, face: face, coords: move(coords) };
+    if (i > 0i64) {
+        s.free_font = s.fonts[i].next_free;
+        f.id = FontId{ i: s.fonts[i].id.i + SLOTS };
+        FontId:id = f.id;
+        s.fonts[i] = move(f);
+        pass id;
+    }
+    FontId:id = f.id;
+    drop list_push(@s.fonts, move(f));
+    pass id;
+};
+
+pub func:font_close = NIL(ShapeSession->:s, FontId:id) never fails {
+    int64:i = raw font_place(s, id);
+    if (i > 0i64) { drop free_font_slot(s, i); }
+    pass NIL;
+};

@@ -4,6 +4,7 @@ references: fontTools, and HarfBuzz as a shared library. `python3 tests/suite.py
 from concurrent.futures import ThreadPoolExecutor
 import atexit
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -125,13 +126,22 @@ class Program:
 
 
 def harfbuzz() -> Path:
-    """HarfBuzz at the pinned commit as a shared library. The whole of it is one C++ file."""
-    source = asset("harfbuzz")
-    made = CACHE / f"libharfbuzz-{(source / STAMP).read_text()[:12]}.so"
-    if not made.is_file():
-        half = made.with_suffix(".part")
-        subprocess.run(["g++", "-O2", "-shared", "-fPIC", "-fno-exceptions", "-fno-rtti", "-DHB_NO_MT", "-o", half, source / "harfbuzz.cc"], check=True)
-        half.rename(made)
+    """HarfBuzz at the pinned commit as a shared library, with the doors of tests/hb_internals.cc. The whole of it is one C++ file, which is
+    compiled once."""
+    source, doors = asset("harfbuzz"), Path(__file__).with_name("hb_internals.cc")
+    stamp = (source / STAMP).read_bytes()
+    whole = CACHE / f"harfbuzz-{stamp.decode()[:12]}.o"
+    made = CACHE / f"libharfbuzz-{hashlib.sha256(stamp + doors.read_bytes()).hexdigest()[:12]}.so"
+    flags = ["g++", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti", "-DHB_NO_MT", "-I", source]
+
+    def build(target: Path, *more) -> None:
+        if not target.is_file():
+            half = target.with_name(f"{os.getpid()}-{target.name}")
+            subprocess.run([*flags, "-o", half, *more], check=True)
+            half.rename(target)
+
+    build(whole, "-c", source / "harfbuzz.cc")
+    build(made, "-shared", doors, whole)
     return made
 
 

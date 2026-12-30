@@ -1,0 +1,8 @@
+mod:errors;
+
+// What a call can refuse. A hostile font is no error once it is open: what is damaged in it counts as absent.
+pub error:ShapeBadFont;         // no font file, or one without a usable directory, `head` or `maxp`
+pub error:ShapeTooLarge;        // more than ShapeLimits allows. Nothing was allocated
+pub error:ShapeStaleHandle;     // a face or font that was closed, or never was
+pub error:ShapeBadRange;        // offsets outside of the text, inside a character, or the wrong way round
+pub error:ShapeNoSlot;          // max_faces faces are open
