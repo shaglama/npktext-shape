@@ -1,0 +1,91 @@
+"""HarfBuzz through ctypes, and the fonts that the drivers compare on."""
+
+import ctypes
+import struct
+
+from assets import asset, lock
+from suite import harfbuzz
+import numpy as np
+
+LAST = 0x110000
+library = ctypes.CDLL(str(harfbuzz()))
+for name in "hb_blob_create", "hb_face_create", "hb_font_create":
+    getattr(library, name).restype = ctypes.c_void_p
+library.hb_font_get_var_coords_normalized.restype = ctypes.POINTER(ctypes.c_int)
+
+
+def pointer(values: np.ndarray) -> ctypes.c_void_p:
+    return values.ctypes.data_as(ctypes.c_void_p)
+
+
+def tag(name: str) -> int:
+    return int.from_bytes(name.encode(), "big")
+
+
+class Reference:
+    """A font in HarfBuzz, at coordinates that are (tag, value in 16.16)"""
+
+    def __init__(self, data: bytes, index: int = 0, coords: list[tuple[int, int]] = ()):
+        self.data = data
+        blob = library.hb_blob_create(data, len(data), 0, None, None)
+        self.face = ctypes.c_void_p(library.hb_face_create(ctypes.c_void_p(blob), index))
+        self.font = ctypes.c_void_p(library.hb_font_create(self.face))
+        self.glyphs = library.hb_face_get_glyph_count(self.face)
+        if coords:
+            wanted = np.array([(t, v / 65536) for t, v in coords], np.dtype([("tag", np.uint32), ("value", np.float32)]))
+            library.hb_font_set_variations(self.font, pointer(wanted), len(wanted))
+
+    def __del__(self):
+        library.hb_font_destroy(self.font)
+        library.hb_face_destroy(self.face)
+
+    def characters(self) -> np.ndarray:
+        out = np.zeros(LAST, np.uint32)
+        library.hbx_nominal_glyphs(self.font, pointer(out))
+        return out
+
+    def metrics(self, count: int) -> np.ndarray:
+        """Advance and left side bearing of each glyph as `hmtx` has them"""
+        out = np.zeros(2 * count, np.int32)
+        library.hbx_metrics(self.font, count, pointer(out))
+        return out
+
+    def kerning(self, pairs: np.ndarray) -> np.ndarray:
+        out = np.zeros(len(pairs), np.int32)
+        library.hbx_kerning(self.font, pointer(pairs), len(pairs), pointer(out))
+        return out
+
+    def coords(self) -> list[int]:
+        """In 2.14"""
+        n = ctypes.c_uint()
+        found = library.hb_font_get_var_coords_normalized(self.font, ctypes.byref(n))
+        return found[:n.value]
+
+    def advances(self) -> np.ndarray:
+        """At the coordinates"""
+        glyphs, out = np.arange(self.glyphs, dtype=np.uint32), np.zeros(self.glyphs, np.int32)
+        library.hb_font_get_glyph_h_advances(self.font, len(glyphs), pointer(glyphs), 4, pointer(out), 4)
+        return out
+
+    def metric(self, name: str) -> int | None:
+        out = ctypes.c_int()
+        return out.value if library.hb_ot_metrics_get_position(self.font, tag(name), ctypes.byref(out)) else None
+
+
+def fonts() -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
+    """The pinned ones, those of HarfBuzz's tests, and the hostile ones"""
+    pinned = {name: path.read_bytes() for name in lock() if name not in ("harfbuzz", "shape", "hostile", "ucd")
+              for path in asset(name).iterdir() if path.suffix in (".ttf", ".otf")}
+    tests = {str(path): path.read_bytes() for path in sorted(asset("shape").rglob("*")) if path.suffix in (".ttf", ".otf", ".ttc")}
+    hostile = {path.name: path.read_bytes() for path in sorted(asset("hostile").iterdir()) if path.is_file() and path.name[0] != "."}
+    return pinned, tests, hostile
+
+
+def with_table(font: bytes, tag: bytes, data: bytes) -> bytes:
+    """The font with another table in place of the one with this tag"""
+    [n] = struct.unpack_from(">H", font, 4)
+    out = bytearray(font + bytes(-len(font) % 4))
+    for i in range(n):
+        if out[12 + 16 * i:16 + 16 * i] == tag:
+            struct.pack_into(">II", out, 20 + 16 * i, len(out), len(data))
+    return bytes(out + data)

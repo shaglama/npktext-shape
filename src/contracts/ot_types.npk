@@ -16,11 +16,11 @@ pub fixed TableRange:NO_TABLE = TableRange{ at: 0i64, len: 0i64 };
 pub fixed int64:F2DOT14_ONE = 16384i64;
 pub fixed int64:Q16_ONE = 65536i64;
 
-// a * b / c to the nearest, halves away from zero. c is positive, and the product has to fit.
-pub func:mul_div = int64(int64:a, int64:b, int64:c) pure never fails {
-    if (c <= 0i64) { pass 0i64; }
-    int64:p = a * b;
-    pass (is (p < 0i64) : (0i64 - ((c >> 1i64) - p) / c) : ((p + (c >> 1i64)) / c));
+// n / d to the nearest, up from the middle as HarfBuzz rounds. Without a positive d it is 0.
+pub func:divided = int64(int64:n, int64:d) pure never fails {
+    if (d <= 0i64) { pass 0i64; }
+    int64:v = n + (d >> 1i64);
+    pass (is (v < 0i64) : (0i64 - ((d - 1i64 - v) / d)) : (v / d));
 };
 
 // What doesn't fit an int32 becomes the nearest number that does.

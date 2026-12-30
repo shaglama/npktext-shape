@@ -56,5 +56,6 @@ step "WP-03 npkcompress and npktext-bidi through one file" python3 -B tests/wp03
 step "WP-04, WP-05 SFNT, collections, WOFF and WOFF2 (AT-SHP-05)" python3 -B tests/wp05_directory.py
 step "WP-06, WP-07 Unicode tables and syllable machines, next to HarfBuzz's (AT-SHP-06)" python3 -B tests/wp07_unicode.py
 step "WP-08, WP-09 metrics, names, kerning and characters (AT-SHP-07)" python3 -B tests/wp09_metrics.py
+step "WP-10, WP-11 variable fonts (AT-SHP-08)" python3 -B tests/wp11_variations.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

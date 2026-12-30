@@ -4,60 +4,21 @@ glyph of every character and the advances, side bearings and kerning are HarfBuz
 are what fontTools reads. Character maps that are out of order, overlap or point outside of the table end every lookup."""
 
 from concurrent.futures import ProcessPoolExecutor
-import ctypes
 import io
 from pathlib import Path
 import random
 import struct
 
-from suite import Program, harfbuzz
-from assets import asset, lock
+from suite import Program
+from assets import asset
+from reference import LAST, Reference, fonts, with_table
 import numpy as np
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._c_m_a_p import cmap_format_13
 
-LAST = 0x110000
 GLYPHS, METRICS, NAMES, SELECTED, KERNED = range(5)
 program = Program(Path(__file__).with_suffix(".npk"))
-library = ctypes.CDLL(str(harfbuzz()))
-for name in "hb_blob_create", "hb_face_create", "hb_font_create":
-    getattr(library, name).restype = ctypes.c_void_p
 rng = np.random.default_rng(9)
-
-
-class Reference:
-    """A font in HarfBuzz"""
-
-    def __init__(self, data: bytes, index: int = 0):
-        self.data = data
-        blob = library.hb_blob_create(data, len(data), 0, None, None)
-        self.face = ctypes.c_void_p(library.hb_face_create(ctypes.c_void_p(blob), index))
-        self.font = ctypes.c_void_p(library.hb_font_create(self.face))
-        self.glyphs = library.hb_face_get_glyph_count(self.face)
-
-    def characters(self) -> np.ndarray:
-        out = np.zeros(LAST, np.uint32)
-        library.hbx_nominal_glyphs(self.font, out.ctypes.data_as(ctypes.c_void_p))
-        return out
-
-    def metrics(self, count: int) -> np.ndarray:
-        out = np.zeros(2 * count, np.int32)
-        library.hbx_metrics(self.font, count, out.ctypes.data_as(ctypes.c_void_p))
-        return out
-
-    def kerning(self, pairs: np.ndarray) -> np.ndarray:
-        out = np.zeros(len(pairs), np.int32)
-        library.hbx_kerning(self.font, pairs.ctypes.data_as(ctypes.c_void_p), len(pairs), out.ctypes.data_as(ctypes.c_void_p))
-        return out
-
-
-def fonts() -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
-    """The pinned ones, those of HarfBuzz's tests, and the hostile ones"""
-    pinned = {name: path.read_bytes() for name in lock() if name not in ("harfbuzz", "shape", "hostile", "ucd")
-              for path in asset(name).iterdir() if path.suffix in (".ttf", ".otf")}
-    tests = {str(path): path.read_bytes() for path in sorted(asset("shape").rglob("*")) if path.suffix in (".ttf", ".otf", ".ttc")}
-    hostile = {path.name: path.read_bytes() for path in sorted(asset("hostile").iterdir()) if path.is_file() and path.name[0] != "."}
-    return pinned, tests, hostile
 
 
 def against_harfbuzz(names: list[str], files: list[bytes]) -> tuple[int, int, int, list[str]]:
@@ -223,16 +184,6 @@ def made_maps() -> int:
         want[want >= n] = 0
         assert np.array_equal(np.frombuffer(glyphs, np.uint32), want)
     return 1 + len(cases)
-
-
-def with_table(font: bytes, tag: bytes, data: bytes) -> bytes:
-    """The font with another table in place of the one with this tag"""
-    [n] = struct.unpack_from(">H", font, 4)
-    out = bytearray(font + bytes(-len(font) % 4))
-    for i in range(n):
-        if out[12 + 16 * i:16 + 16 * i] == tag:
-            struct.pack_into(">II", out, 20 + 16 * i, len(out), len(data))
-    return bytes(out + data)
 
 
 if __name__ == "__main__":

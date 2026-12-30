@@ -23,8 +23,8 @@ func:coords = List<int32>(int32:v) never fails {
 
 func:numbers_test = int32() never fails {
     if ((raw ot_tag(71u8, 83u8, 85u8, 66u8)) != 1196643650u32) { pass 1i32; }
-    if (((raw mul_div(7i64, 1i64, 2i64)) != 4i64) || ((raw mul_div(-7i64, 1i64, 2i64)) != -4i64) || ((raw mul_div(5i64, 3i64, 0i64)) != 0i64)) { pass 2i32; }
-    if (((raw mul_div(-7i64, 1i64, 3i64)) != -2i64) || ((raw mul_div(8i64, 1i64, 3i64)) != 3i64) || ((raw mul_div(-8i64, 1i64, 3i64)) != -3i64)) { pass 3i32; }
+    if (((raw divided(7i64, 2i64)) != 4i64) || ((raw divided(-7i64, 2i64)) != -3i64) || ((raw divided(15i64, 0i64)) != 0i64)) { pass 2i32; }
+    if (((raw divided(-7i64, 3i64)) != -2i64) || ((raw divided(8i64, 3i64)) != 3i64) || ((raw divided(-8i64, 3i64)) != -3i64)) { pass 3i32; }
     if (((raw saturated(3000000000i64)) != 2147483647i32) || ((raw saturated(-3000000000i64)) != -2147483647i32 - 1i32) || ((raw saturated(-5i64)) != -5i32)) { pass 4i32; }
     ShapeLimits:l = DEFAULT_SHAPE_LIMITS;
     if (((raw most_ops(l, 0i64)) != 524288i64) || ((raw most_ops(l, 100i64)) != 6553600i64) || ((raw most_ops(l, 99999999i64)) != 1073741823i64)) { pass 5i32; }

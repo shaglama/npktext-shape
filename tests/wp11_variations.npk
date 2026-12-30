@@ -1,0 +1,129 @@
+mod:wp11_variations;
+
+// Each case is a font file, whose length is the first number, and behind it the coordinates: for each a tag and a value in 16.16. The answer has the number of
+// axes and of coordinates that are kept; its bytes are six numbers for each axis, the coordinates in 2.14, the numbers of font_metrics, and the
+// advance of every glyph, all in 32 bits.
+use "../src/sfnt/directory_woff.npk".*;
+use "../src/sfnt/variations.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+struct:Out = { buffer:bytes; int64:n; };
+
+func:put = NIL(Out->:o, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        if (o.n < o.bytes.len) { o.bytes[o.n] = (v >> (8i64 * i)) =>! uint8; }
+        o.n = o.n + 1i64;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:word = int64(fixed uint8[]:b, int64:at) never fails {
+    pass ((b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64));
+};
+
+func:describe = NIL(ShapeSession->:s, FaceId:face, FontId:font) {
+    AxisInfo:none = AxisInfo{ axis_tag: 0u32, min_q16: 0i32, default_q16: 0i32, max_q16: 0i32, name_id: 0u16, is_hidden: false };
+    List<AxisInfo>:axes = raw list_init::<AxisInfo>(64i64);
+    while (axes.count < 64i64) decreases (64i64 - axes.count) { drop list_push(@axes, none); }
+    int64:n = relay face_axes(s, face, axes[0i64...0i64]);
+    int64:same = relay face_axes(s, face, axes[0i64...64i64]);
+    if ((n != same) || (n > 64i64)) { fail ShapeBadRange; }
+    int64:glyphs = s.faces[raw face_place(s, face)].glyphs;
+    int64:kept = s.fonts[raw font_place(s, font)].coords.count;
+    Out:o = Out{ bytes: buffer_new(n * 24i64 + kept * 4i64 + 56i64 + glyphs * 4i64), n: 0i64 };
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        AxisInfo:a = axes[i];
+        drop put(@o, a.axis_tag => int64); drop put(@o, a.min_q16 => int64); drop put(@o, a.default_q16 => int64); drop put(@o, a.max_q16 => int64);
+        drop put(@o, a.name_id => int64); drop put(@o, is (a.is_hidden) : 1i64 : 0i64);
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < kept) decreases (kept - i) { drop put(@o, s.fonts[raw font_place(s, font)].coords[i] => int64); i = i + 1i64; }
+    FontMetrics:m = relay font_metrics(s, font);
+    int64[14]:all = [m.units_per_em => int64, m.ascender => int64, m.descender => int64, m.line_gap => int64, m.x_height => int64, m.cap_height => int64,
+                     m.underline_offset => int64, m.underline_size => int64, m.strikeout_offset => int64, m.strikeout_size => int64, m.weight_class => int64,
+                     m.width_class => int64, is (m.italic) : 1i64 : 0i64, is (m.monospace) : 1i64 : 0i64];
+    i = 0i64;
+    while (i < 14i64) decreases (14i64 - i) { drop put(@o, all[i]); i = i + 1i64; }
+    uint32:g = 0u32;
+    while ((g => int64) < glyphs) decreases (glyphs - (g => int64)) { drop put(@o, (relay glyph_h_advance(s, font, g)) => int64); g = g + 1u32; }
+    drop answer(n, kept, o.n, 0i64, o.bytes[0i64...o.bytes.len]);
+    pass NIL;
+};
+
+func:one = NIL(fixed uint8[]:file, Case:c) {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    int64:n = c.n[0i64];
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = file[c.from + i]; i = i + 1i64; }
+    FaceId:id = relay face_open(@s, move(own), 0i32);
+    List<VariationAxisCoord>:wanted = raw list_init::<VariationAxisCoord>(8i64);
+    int64:at = c.from + n;
+    while (at < c.to) decreases (c.to - at) {
+        drop list_push(@wanted, VariationAxisCoord{ axis_tag: (raw word(file, at)) =>! uint32, value_q16: (raw word(file, at + 4i64)) =>! int32 });
+        at = at + 8i64;
+    }
+    FontId:font = relay font_create(@s, id, wanted[0i64...wanted.count]);
+    relay describe(@s, id, font);
+    drop face_close(@s, id);
+    pass NIL;
+};
+
+// --- For NIKOS: any table and any coordinates --------------------------------
+
+fixed int64:SOME = 1000i64;
+
+func:nikos_proof_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    int32[8]:coords = [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { coords[i] = (raw veil_int(5i64, -65536i64, 65536i64)) =>! int32; i = i + 1i64; }
+    drop map_coords(t[0i64...SOME], coords[0i64...8i64]);
+    AxisInfo:a = raw axis_at(t[0i64...SOME], raw veil_int(5i64, 0i64, 65535i64));
+    int64:v = (raw axis_count(t[0i64...SOME])) + (raw normalized(a, raw veil_int(5i64, -2147483648i64, 2147483647i64)));
+    v = v + (raw advance_delta(t[0i64...SOME], raw veil_int(5i64, 0i64, 4294967295i64), coords[0i64...8i64]) >> 32i64);
+    v = v + (raw metric_delta(t[0i64...SOME], 1751216995u32, coords[0i64...8i64]) >> 32i64);
+    if (v == 77i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        Result<NIL>:r = one(file.bytes[0i64...file.bytes.len], c);
+        if (r.is_error) { drop answer(-1i64, 0i64, 0i64, 0i64, file.bytes[0i64...0i64]); }
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

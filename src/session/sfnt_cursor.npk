@@ -10,6 +10,11 @@ pub func:u8_at = int64(fixed uint8[]:t, int64:at) never fails {
     pass (t[at] => int64);
 };
 
+pub func:i8_at = int64(fixed uint8[]:t, int64:at) never fails {
+    int64:v = raw u8_at(t, at);
+    pass (is (v > 127i64) : (v - 256i64) : v);
+};
+
 pub func:u16_at = int64(fixed uint8[]:t, int64:at) never fails {
     if ((at < 0i64) || (at >= t.len - 1i64)) { pass 0i64; }
     pass (((t[at] => int64) << 8i64) | (t[at + 1i64] => int64));
