@@ -27,14 +27,14 @@ def compare(name: str, data: bytes, places: list[list[tuple[int, int]]], first: 
         want, kinds = reference.outlines(first, stop - first)
         have = np.frombuffer(out, np.int32)
         counts = kinds == 0
-        assert len(have) == len(want) and np.array_equal(np.maximum(have[counts], 0), want[counts]), (name, place, "other lengths")
+        assert len(have) == len(want) and np.array_equal(have[counts], want[counts]), (name, place, "other lengths")
         assert np.array_equal(have[kinds == 2], want[kinds == 2]), (name, place, "other commands")
         a, b = have[kinds == 3] / 64, want[kinds == 3].astype(np.float64)
         off = np.abs(a - b)
         assert (off <= 1 / 32 + np.abs(b) / (1 << 21)).all(), (name, place, float(off.max()))
         worst = max(worst, float(off.max(initial=0)))
         if place and in_points:
-            apart = np.abs(have[kinds == 1] - reference.advances()[first:stop])[have[counts] >= 0]
+            apart = np.abs(have[kinds == 1] - reference.advances()[first:stop])
             assert apart.max(initial=0) <= 1, (name, place, "advances")
             beside += np.count_nonzero(apart)
         glyphs += stop - first
@@ -87,8 +87,8 @@ def bombs() -> int:
              lambda g: [g + 1] * 40 if g < 6 else None, lambda g: [(g + 7) % glyphs, (g + 3) % glyphs]]
     cases = [(len(f), 0, glyphs, f) for f in map(font, kinds)]
     answers = program.batch("cases", cases, True)
-    lengths = [np.frombuffer(out, np.int32)[0] for *_, out in answers]
-    assert lengths[0] == 0 and lengths[2] == -1 and lengths[3] == -1 and lengths[4] == -1, lengths     # too deep, or too many
+    lengths = [int(np.frombuffer(out, np.int32)[0]) for *_, out in answers]
+    assert lengths[:5] == [0] * 5, lengths                          # inside of themselves, too deep, or too many
     assert np.frombuffer(answers[3][-1], np.int32)[2 * 16] == 5, "64 levels are fine"
     return len(cases)
 
