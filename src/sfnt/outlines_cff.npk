@@ -1,0 +1,552 @@
+mod:outlines_cff;
+
+// PostScript outlines: `CFF `, and `CFF2` of variable fonts. A glyph is a small program that pushes numbers and draws with them; it may call others, and
+// in `CFF2` it mixes numbers of several masters.
+//
+// Numbers and points have 20 bits behind the point. HarfBuzz's limits hold: 513 numbers, 10 calls inside of one another, 200,000 steps.
+use "../session/sfnt_cursor.npk".*;
+use "../session/shape_session.npk".*;
+use "../session/scratch.npk".*;
+use "../contracts/outline_paint_sink.npk".*;
+use "./metrics_cmap.npk".{HmtxShape, hmtx_shape};
+use "./variations.npk".{clamped, region_scalar};
+use "./outlines_glyf.npk".{POINT_ONE, load_glyph, write_outline, sixty_fourth};
+
+fixed int64:FARTHEST = 17592186044416i64;       // 2^44
+fixed int64:MOST_STEPS = 200000i64;
+fixed int64:MOST_CALLS = 10i64;
+
+// --- The tables ------------------------------------------------------------
+
+// A list of byte strings. Number i begins at `data` + its offset.
+#[derive(Copy)]
+struct:Index = { int64:count; int64:size; int64:offsets; int64:data; int64:stop; };
+fixed Index:NO_INDEX = Index{ count: 0i64, size: 1i64, offsets: 0i64, data: 0i64, stop: 0i64 };
+
+func:offset_at = int64(fixed uint8[]:t, int64:at, int64:size) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < size) decreases (size - i) { v = (v << 8i64) | (raw u8_at(t, at + i)); i = i + 1i64; }
+    pass v;
+};
+
+// The list at a place. In `CFF2` its count has 32 bits.
+func:index_at = Index(fixed uint8[]:t, int64:at, bool:second) never fails {
+    int64:count = is (second) : (raw u32_at(t, at)) : (raw u16_at(t, at));
+    int64:head = at + (is (second) : 4i64 : 2i64);
+    if ((at <= 0i64) || (count == 0i64)) { pass Index{ count: 0i64, size: 1i64, offsets: 0i64, data: 0i64, stop: head }; }
+    int64:size = raw u8_at(t, head);
+    if ((size < 1i64) || (size > 4i64) || (!(raw has_records(t, head + 1i64, count + 1i64, size)))) { pass NO_INDEX; }
+    int64:data = head + (count + 1i64) * size;                  // offsets count from 1
+    pass Index{ count: count, size: size, offsets: head + 1i64, data: data, stop: data + (raw offset_at(t, head + 1i64 + count * size, size)) };
+};
+
+func:entry_at = TableRange(fixed uint8[]:t, Index:x, int64:i) never fails {
+    if ((i < 0i64) || (i >= x.count)) { pass NO_TABLE; }
+    int64:from = x.data + (raw offset_at(t, x.offsets + i * x.size, x.size));
+    int64:to = x.data + (raw offset_at(t, x.offsets + (i + 1i64) * x.size, x.size));
+    if ((to < from) || (to > t.len)) { pass NO_TABLE; }
+    pass TableRange{ at: from, len: to - from };
+};
+
+// Two numbers in front of an operator of a dictionary: `second` is the last one. Operators of two bytes are 256 and more. Not there, both are -1.
+#[derive(Copy)]
+struct:Operands = { int64:first; int64:second; };
+
+func:operands_of = Operands(fixed uint8[]:t, TableRange:dict, int64:wanted) never fails {
+    int64:first = 0i64;
+    int64:second = 0i64;
+    int64:p = dict.at;
+    int64:stop = dict.at + dict.len;
+    while (p < stop) decreases (stop - p) {
+        int64:b = raw u8_at(t, p);
+        p = p + 1i64;
+        if (b < 28i64) {
+            if (b == 12i64) { b = 256i64 + (raw u8_at(t, p)); p = p + 1i64; }
+            if (b == wanted) { pass Operands{ first: first, second: second }; }
+            first = 0i64;
+            second = 0i64;
+        } else {
+            int64:v = 0i64;
+            if (b == 28i64) { v = raw i16_at(t, p); p = p + 2i64; }
+            else if (b == 29i64) { v = raw i32_at(t, p); p = p + 4i64; }
+            else if (b == 30i64) {          // a decimal fraction, which nobody asks for: up to a half byte of 15
+                while (p < stop) decreases (stop - p) {
+                    int64:d = raw u8_at(t, p);
+                    p = p + 1i64;
+                    if (((d & 15i64) == 15i64) || ((d >> 4i64) == 15i64)) { break; }
+                }
+            }
+            else if (b < 247i64) { v = b - 139i64; }
+            else if (b < 251i64) { v = (b - 247i64) * 256i64 + (raw u8_at(t, p)) + 108i64; p = p + 1i64; }
+            else { v = 0i64 - (b - 251i64) * 256i64 - (raw u8_at(t, p)) - 108i64; p = p + 1i64; }
+            first = second;
+            second = v;
+        }
+    }
+    pass Operands{ first: -1i64, second: -1i64 };
+};
+
+fixed int64:OP_CHARSET      = 15i64;
+fixed int64:OP_CHAR_STRINGS = 17i64;
+fixed int64:OP_PRIVATE      = 18i64;
+fixed int64:OP_SUBRS        = 19i64;
+fixed int64:OP_VS_INDEX     = 22i64;
+fixed int64:OP_VSTORE       = 24i64;
+fixed int64:OP_FD_ARRAY     = 292i64;
+fixed int64:OP_FD_SELECT    = 293i64;
+
+// What all glyphs of a font share
+#[derive(Copy)]
+pub struct:CffFont = {
+    bool:second;                // `CFF2`
+    Index:programs;             // one for each glyph
+    Index:global;               // that all may call
+    Index:dicts;                // of the parts of a font for Chinese, Japanese and Korean, or empty
+    int64:select;               // which of them a glyph has
+    TableRange:top;
+    int64:charset;
+    int64:store;                // of differences
+};
+
+pub func:cff_font = CffFont(fixed uint8[]:t, bool:second) never fails {
+    CffFont:f = CffFont{ second: second, programs: NO_INDEX, global: NO_INDEX, dicts: NO_INDEX, select: 0i64, top: NO_TABLE, charset: 0i64, store: 0i64 };
+    int64:head = raw u8_at(t, 2i64);
+    if ((raw u8_at(t, 0i64)) != (is (second) : 2i64 : 1i64)) { pass f; }
+    if (second) {
+        f.top = TableRange{ at: head, len: raw u16_at(t, 3i64) };
+        f.global = raw index_at(t, head + f.top.len, true);
+        int64:store = (raw operands_of(t, f.top, OP_VSTORE)).second;
+        if (store > 0i64) { f.store = store + 2i64; }       // its length stands before it
+    } else {
+        Index:names = raw index_at(t, head, false);
+        Index:tops = raw index_at(t, names.stop, false);
+        Index:strings = raw index_at(t, tops.stop, false);
+        f.top = raw entry_at(t, tops, 0i64);
+        f.global = raw index_at(t, strings.stop, false);
+        int64:charset = (raw operands_of(t, f.top, OP_CHARSET)).second;
+        f.charset = is (charset < 0i64) : 0i64 : charset;
+    }
+    f.programs = raw index_at(t, (raw operands_of(t, f.top, OP_CHAR_STRINGS)).second, second);
+    int64:dicts = (raw operands_of(t, f.top, OP_FD_ARRAY)).second;
+    int64:select = (raw operands_of(t, f.top, OP_FD_SELECT)).second;
+    if (dicts > 0i64) { f.dicts = raw index_at(t, dicts, second); }
+    if (select > 0i64) { f.select = select; }
+    pass f;
+};
+
+// The number of the part of the font that a glyph is in
+func:part_of_glyph = int64(fixed uint8[]:t, CffFont:f, int64:glyph) never fails {
+    if (f.select == 0i64) { pass 0i64; }
+    int64:format = raw u8_at(t, f.select);
+    if (format == 0i64) { pass (raw u8_at(t, f.select + 1i64 + glyph)); }
+    if ((format != 3i64) && (format != 4i64)) { pass 0i64; }
+    bool:wide = (format == 4i64);
+    int64:size = is (wide) : 6i64 : 3i64;
+    int64:at = f.select + (is (wide) : 5i64 : 3i64);
+    int64:lo = 0i64;
+    int64:hi = raw records_there(t, at, is (wide) : (raw u32_at(t, f.select + 1i64)) : (raw u16_at(t, f.select + 1i64)), size);
+    while (hi - lo > 1i64) decreases (hi - lo) {        // the last range that begins at the glyph or before
+        int64:mid = (lo + hi) >> 1i64;
+        if ((is (wide) : (raw u32_at(t, at + mid * size)) : (raw u16_at(t, at + mid * size))) <= glyph) { lo = mid; } else { hi = mid; }
+    }
+    pass (is (wide) : (raw u16_at(t, at + lo * size + 4i64)) : (raw u8_at(t, at + lo * size + 2i64)));
+};
+
+// Standard characters, as the oldest composites name their halves, by the numbers of their names.
+fixed uint8[256]:STANDARD_NAMES = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8,
+    26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8, 48u8, 49u8, 50u8,
+    51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 62u8, 63u8, 64u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8,
+    76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 91u8, 92u8, 93u8, 94u8, 95u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 96u8,
+    97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 0u8, 111u8, 112u8, 113u8, 114u8, 0u8, 115u8, 116u8,
+    117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 0u8, 123u8, 0u8, 124u8, 125u8, 126u8, 127u8, 128u8, 129u8, 130u8, 131u8, 0u8, 132u8, 133u8, 0u8, 134u8,
+    135u8, 136u8, 137u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 138u8, 0u8, 139u8, 0u8, 0u8, 0u8, 0u8, 140u8,
+    141u8, 142u8, 143u8, 0u8, 0u8, 0u8, 0u8, 0u8, 144u8, 0u8, 0u8, 0u8, 145u8, 0u8, 0u8, 146u8, 147u8, 148u8, 149u8, 0u8, 0u8, 0u8, 0u8
+];
+
+func:standard_glyph = int64(fixed uint8[]:t, CffFont:f, int64:code) never fails {
+    if ((code < 0i64) || (code > 255i64)) { pass 0i64; }
+    int64:name = STANDARD_NAMES[code] => int64;
+    if (name == 0i64) { pass 0i64; }
+    if (f.charset == 0i64) { pass (is (name < f.programs.count) : name : 0i64); }
+    if (f.charset < 3i64) { pass 0i64; }
+    int64:format = raw u8_at(t, f.charset);
+    int64:at = f.charset + 1i64;
+    int64:glyph = 1i64;
+    while (glyph < f.programs.count) decreases (f.programs.count - glyph) {
+        int64:first = raw u16_at(t, at);
+        int64:more = is (format == 0i64) : 0i64 : (is (format == 1i64) : (raw u8_at(t, at + 2i64)) : (raw u16_at(t, at + 2i64)));
+        if ((name >= first) && (name <= first + more)) { pass (glyph + (name - first)); }
+        glyph = glyph + more + 1i64;
+        at = at + (is (format == 0i64) : 2i64 : (is (format == 1i64) : 3i64 : 4i64));
+    }
+    pass 0i64;
+};
+
+// --- Drawing ---------------------------------------------------------------
+
+func:near = int64(int64:v) pure never fails { pass (raw clamped(v, 0i64 - FARTHEST, FARTHEST)); };
+
+func:put_op = NIL(CffWork->:w, OutlineCmd[]:out, OutlineOp:op, int64:ax, int64:ay, int64:bx, int64:by, int64:x, int64:y) never fails {
+    if ((w.commands >= 0i64) && (w.commands < out.len)) {
+        out[w.commands] = OutlineCmd{ op: op, x1: raw sixty_fourth(ax), y1: raw sixty_fourth(ay), x2: raw sixty_fourth(bx), y2: raw sixty_fourth(by),
+                                      x: raw sixty_fourth(x), y: raw sixty_fourth(y) };
+    }
+    w.commands = w.commands + 1i64;
+    pass NIL;
+};
+
+// A contour begins with the first line or curve behind a move, and is closed by the next move.
+func:begin = NIL(CffWork->:w, OutlineCmd[]:out) never fails {
+    if (w.drawing) { pass NIL; }
+    w.drawing = true;
+    w.from_x = w.x;
+    w.from_y = w.y;
+    drop put_op(w, out, OutlineOp.MoveTo, 0i64, 0i64, 0i64, 0i64, w.x + w.dx, w.y + w.dy);
+    pass NIL;
+};
+
+func:finish = NIL(CffWork->:w, OutlineCmd[]:out) never fails {
+    if (!w.drawing) { pass NIL; }
+    w.drawing = false;
+    int64:x = w.from_x + w.dx;
+    int64:y = w.from_y + w.dy;
+    if (((raw sixty_fourth(w.x)) != (raw sixty_fourth(w.from_x))) || ((raw sixty_fourth(w.y)) != (raw sixty_fourth(w.from_y)))) {
+        drop put_op(w, out, OutlineOp.LineTo, 0i64, 0i64, 0i64, 0i64, x, y);
+    }
+    drop put_op(w, out, OutlineOp.Close, 0i64, 0i64, 0i64, 0i64, x, y);
+    pass NIL;
+};
+
+func:line_by = NIL(CffWork->:w, OutlineCmd[]:out, int64:x, int64:y) never fails {
+    drop begin(w, out);
+    w.x = raw near(w.x + x);
+    w.y = raw near(w.y + y);
+    drop put_op(w, out, OutlineOp.LineTo, 0i64, 0i64, 0i64, 0i64, w.x + w.dx, w.y + w.dy);
+    pass NIL;
+};
+
+// Each point is given as the way from the one before.
+func:curve_by = NIL(CffWork->:w, OutlineCmd[]:out, int64:ax, int64:ay, int64:bx, int64:by, int64:x, int64:y) never fails {
+    drop begin(w, out);
+    int64:x1 = raw near(w.x + ax);
+    int64:y1 = raw near(w.y + ay);
+    int64:x2 = raw near(x1 + bx);
+    int64:y2 = raw near(y1 + by);
+    w.x = raw near(x2 + x);
+    w.y = raw near(y2 + y);
+    drop put_op(w, out, OutlineOp.CubicTo, x1 + w.dx, y1 + w.dy, x2 + w.dx, y2 + w.dy, w.x + w.dx, w.y + w.dy);
+    pass NIL;
+};
+
+func:move_by = NIL(CffWork->:w, OutlineCmd[]:out, int64:x, int64:y) never fails {
+    drop finish(w, out);
+    w.x = raw near(w.x + x);
+    w.y = raw near(w.y + y);
+    pass NIL;
+};
+
+// --- The program of a glyph ------------------------------------------------
+
+func:arg = int64(CffWork->:w, int64:i) never fails { pass (is ((i >= 0i64) && (i < w.count) && (i < w.numbers.count)) : w.numbers[i] : 0i64); };
+
+func:push = NIL(CffWork->:w, int64:v) never fails {
+    if ((w.count < 0i64) || (w.count >= w.numbers.count)) { w.ok = false; pass NIL; }
+    w.numbers[w.count] = v;
+    w.count = w.count + 1i64;
+    pass NIL;
+};
+
+func:pop = int64(CffWork->:w) never fails {
+    if (w.count <= 0i64) { w.ok = false; pass 0i64; }
+    int64:v = raw arg(w, w.count - 1i64);
+    w.count = w.count - 1i64;
+    pass v;
+};
+
+// Lines and curves that use all numbers there are.
+func:draw_all = NIL(CffWork->:w, OutlineCmd[]:out, int64:op) never fails {
+    int64:n = w.count;
+    int64:i = 0i64;
+    if (op == 5i64) {                               // rlineto
+        while (i + 2i64 <= n) decreases (n - i) { drop line_by(w, out, raw arg(w, i), raw arg(w, i + 1i64)); i = i + 2i64; }
+    } else if ((op == 6i64) || (op == 7i64)) {      // hlineto, vlineto: across and up in turns
+        bool:across = (op == 6i64);
+        while (i < n) decreases (n - i) {
+            int64:v = raw arg(w, i);
+            drop line_by(w, out, is (across) : v : 0i64, is (across) : 0i64 : v);
+            across = !across;
+            i = i + 1i64;
+        }
+    } else if ((op == 8i64) || ((op == 24i64) && (n >= 8i64))) {            // rrcurveto, rcurveline
+        int64:stop = is (op == 8i64) : n : (n - 2i64);
+        while (i + 6i64 <= stop) decreases (n - i) {
+            drop curve_by(w, out, raw arg(w, i), raw arg(w, i + 1i64), raw arg(w, i + 2i64), raw arg(w, i + 3i64), raw arg(w, i + 4i64), raw arg(w, i + 5i64));
+            i = i + 6i64;
+        }
+        if (op == 24i64) { drop line_by(w, out, raw arg(w, i), raw arg(w, i + 1i64)); }
+    } else if ((op == 25i64) && (n >= 8i64)) {      // rlinecurve
+        while (i + 2i64 <= n - 6i64) decreases (n - i) { drop line_by(w, out, raw arg(w, i), raw arg(w, i + 1i64)); i = i + 2i64; }
+        drop curve_by(w, out, raw arg(w, i), raw arg(w, i + 1i64), raw arg(w, i + 2i64), raw arg(w, i + 3i64), raw arg(w, i + 4i64), raw arg(w, i + 5i64));
+    } else if ((op == 26i64) || (op == 27i64)) {    // vvcurveto, hhcurveto: begin and end upright, or level
+        int64:side = 0i64;
+        if ((n & 1i64) == 1i64) { side = raw arg(w, 0i64); i = 1i64; }
+        while (i + 4i64 <= n) decreases (n - i) {
+            int64:a = raw arg(w, i);
+            int64:d = raw arg(w, i + 3i64);
+            if (op == 26i64) { drop curve_by(w, out, side, a, raw arg(w, i + 1i64), raw arg(w, i + 2i64), 0i64, d); }
+            else { drop curve_by(w, out, a, side, raw arg(w, i + 1i64), raw arg(w, i + 2i64), d, 0i64); }
+            side = 0i64;
+            i = i + 4i64;
+        }
+    } else if ((op == 30i64) || (op == 31i64)) {    // vhcurveto, hvcurveto: one begins as the other ends
+        bool:across = (op == 31i64);
+        while (i + 4i64 <= n) decreases (n - i) {
+            int64:rest = n - i;
+            int64:last = is ((rest > 4i64) && (rest < 8i64) && (((n & 7i64) > 4i64) || ((n & 1i64) == 1i64))) : (raw arg(w, i + 4i64)) : 0i64;
+            int64:a = raw arg(w, i);
+            int64:d = raw arg(w, i + 3i64);
+            if (across) { drop curve_by(w, out, a, 0i64, raw arg(w, i + 1i64), raw arg(w, i + 2i64), last, d); }
+            else { drop curve_by(w, out, 0i64, a, raw arg(w, i + 1i64), raw arg(w, i + 2i64), d, last); }
+            across = !across;
+            i = i + 4i64;
+        }
+    }
+    w.count = 0i64;
+    pass NIL;
+};
+
+// Two curves that may be drawn as a line when they are small.
+func:draw_flex = NIL(CffWork->:w, OutlineCmd[]:out, int64:op) never fails {
+    int64:wanted = is (op == 34i64) : 7i64 : (is (op == 35i64) : 13i64 : (is (op == 36i64) : 9i64 : 11i64));
+    if (w.count != wanted) { w.ok = false; pass NIL; }
+    int64[12]:a = [raw arg(w, 0i64), raw arg(w, 1i64), raw arg(w, 2i64), raw arg(w, 3i64), raw arg(w, 4i64), raw arg(w, 5i64), raw arg(w, 6i64), raw arg(w, 7i64),
+                   raw arg(w, 8i64), raw arg(w, 9i64), raw arg(w, 10i64), raw arg(w, 11i64)];
+    int64:x = w.x;
+    int64:y = w.y;
+    if (op == 34i64) {              // hflex
+        drop curve_by(w, out, a[0i64], 0i64, a[1i64], a[2i64], a[3i64], 0i64);
+        drop curve_by(w, out, a[4i64], 0i64, a[5i64], y - w.y, a[6i64], 0i64);
+    } else if (op == 35i64) {       // flex
+        drop curve_by(w, out, a[0i64], a[1i64], a[2i64], a[3i64], a[4i64], a[5i64]);
+        drop curve_by(w, out, a[6i64], a[7i64], a[8i64], a[9i64], a[10i64], a[11i64]);
+    } else if (op == 36i64) {       // hflex1
+        drop curve_by(w, out, a[0i64], a[1i64], a[2i64], a[3i64], a[4i64], 0i64);
+        drop curve_by(w, out, a[5i64], 0i64, a[6i64], a[7i64], a[8i64], y - w.y - a[7i64]);
+    } else {                        // flex1: the last number goes along the longer side
+        int64:dx = a[0i64] + a[2i64] + a[4i64] + a[6i64] + a[8i64];
+        int64:dy = a[1i64] + a[3i64] + a[5i64] + a[7i64] + a[9i64];
+        bool:across = ((is (dx < 0i64) : (0i64 - dx) : dx) > (is (dy < 0i64) : (0i64 - dy) : dy));
+        drop curve_by(w, out, a[0i64], a[1i64], a[2i64], a[3i64], a[4i64], a[5i64]);
+        drop curve_by(w, out, a[6i64], a[7i64], a[8i64], a[9i64], is (across) : a[10i64] : (0i64 - dx), is (across) : (0i64 - dy) : a[10i64]);
+    }
+    w.count = 0i64;
+    pass NIL;
+};
+
+// Mixes the numbers of the masters: the last one says how many come of it, and each of these is followed by a difference for each region.
+func:blend = NIL(CffWork->:w, fixed uint8[]:t, CffFont:f, fixed int32[]:coords) never fails {
+    if (!w.mixing) {
+        w.mixing = true;
+        w.regions = 0i64;
+        if (f.store > 0i64) {
+            int64:data = f.store + (raw u32_at(t, f.store + 8i64 + w.variation * 4i64));
+            if (w.variation < (raw u16_at(t, f.store + 6i64))) { w.regions = raw u16_at(t, data + 4i64); }
+            int64:i = 0i64;
+            while ((i < w.regions) && (i < w.scalars.count)) decreases (w.regions - i) {
+                w.scalars[i] = raw region_scalar(t, f.store, raw u16_at(t, data + 6i64 + i * 2i64), coords);
+                i = i + 1i64;
+            }
+        }
+    }
+    int64:n = (raw pop(w)) >> 20i64;
+    if ((n < 0i64) || (n > w.numbers.count) || (n * (w.regions + 1i64) > w.count)) { w.ok = false; pass NIL; }
+    int64:start = w.count - n * (w.regions + 1i64);
+    if (coords.len > 0i64) {
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            int64:v = 0i64;
+            int64:j = 0i64;
+            while ((j < w.regions) && (j < w.scalars.count)) decreases (w.regions - j) {
+                // 2^36 times 2^30 is too much for 64 bits. The bits behind the 16th that a font can have are kept.
+                v = v + (((raw arg(w, start + n + i * w.regions + j)) >> 4i64) * (w.scalars[j] >> 4i64));
+                j = j + 1i64;
+            }
+            int64:k = start + i;
+            if ((k >= 0i64) && (k < w.numbers.count)) { w.numbers[k] = raw near(w.numbers[k] + ((v + 2097152i64) >> 22i64)); }
+            i = i + 1i64;
+        }
+    }
+    w.count = start + n;
+    pass NIL;
+};
+
+func:enter = NIL(CffWork->:w, fixed uint8[]:t, Index:subrs) never fails {
+    int64:bias = is (subrs.count < 1240i64) : 107i64 : (is (subrs.count < 33900i64) : 1131i64 : 32768i64);
+    int64:i = ((raw pop(w)) >> 20i64) + bias;
+    if ((i < 0i64) || (i >= subrs.count) || (w.calls >= MOST_CALLS) || (w.calls >= w.back.count)) { w.ok = false; pass NIL; }
+    w.back[w.calls] = TableRange{ at: w.at, len: w.stop - w.at };
+    w.calls = w.calls + 1i64;
+    TableRange:r = raw entry_at(t, subrs, i);
+    w.at = r.at;
+    w.stop = r.at + r.len;
+    pass NIL;
+};
+
+func:leave = NIL(CffWork->:w) never fails {
+    if ((w.calls <= 0i64) || (w.calls > w.back.count)) { w.ok = false; pass NIL; }
+    w.calls = w.calls - 1i64;
+    w.at = w.back[w.calls].at;
+    w.stop = w.at + w.back[w.calls].len;
+    pass NIL;
+};
+
+// Runs the program of a glyph. What it draws goes to `out` as far as there is room. When it ends with the names of two other glyphs, these are in
+// `base` and `accent`.
+func:run_glyph = bool(CffWork->:w, fixed uint8[]:t, CffFont:f, fixed int32[]:coords, int64:glyph, OutlineCmd[]:out) never fails {
+    TableRange:program = raw entry_at(t, f.programs, glyph);
+    TableRange:dict = is (f.dicts.count > 0i64) : (raw entry_at(t, f.dicts, raw part_of_glyph(t, f, glyph))) : f.top;
+    Operands:private = raw operands_of(t, dict, OP_PRIVATE);
+    Index:local = NO_INDEX;
+    w.variation = 0i64;
+    if ((private.second > 0i64) && (private.first > 0i64) && (private.second + private.first <= t.len)) {
+        TableRange:p = TableRange{ at: private.second, len: private.first };
+        int64:subrs = (raw operands_of(t, p, OP_SUBRS)).second;
+        if (subrs > 0i64) { local = raw index_at(t, private.second + subrs, f.second); }
+        if (f.second) { w.variation = raw clamped((raw operands_of(t, p, OP_VS_INDEX)).second, 0i64, 65535i64); }
+    }
+    w.at = program.at;
+    w.stop = program.at + program.len;
+    w.count = 0i64;
+    w.calls = 0i64;
+    w.x = 0i64;
+    w.y = 0i64;
+    w.mixing = false;
+    int64:stems = 0i64;
+    bool:masked = false;
+    int64:steps = MOST_STEPS;
+    while (w.ok && (steps > 0i64)) decreases steps {
+        steps = steps - 1i64;
+        if (w.at >= w.stop) {
+            if (!f.second) { w.ok = false; }
+            else if (w.calls > 0i64) { drop leave(w); }
+            else { drop finish(w, out); pass true; }
+        } else {
+            int64:b = raw u8_at(t, w.at);
+            w.at = w.at + 1i64;
+            if ((b > 31i64) || (b == 28i64)) {
+                int64:v = 0i64;
+                if (b == 28i64) { v = (raw i16_at(t, w.at)) << 20i64; w.at = w.at + 2i64; }
+                else if (b < 247i64) { v = (b - 139i64) * POINT_ONE; }
+                else if (b < 251i64) { v = ((b - 247i64) * 256i64 + (raw u8_at(t, w.at)) + 108i64) * POINT_ONE; w.at = w.at + 1i64; }
+                else if (b < 255i64) { v = (0i64 - (b - 251i64) * 256i64 - (raw u8_at(t, w.at)) - 108i64) * POINT_ONE; w.at = w.at + 1i64; }
+                else { v = (raw i32_at(t, w.at)) << 4i64; w.at = w.at + 4i64; }
+                if (w.at > w.stop) { w.ok = false; }
+                drop push(w, v);
+            } else {
+                if (b == 12i64) { b = 32i64 + (raw u8_at(t, w.at)); w.at = w.at + 1i64; if (w.at > w.stop) { w.ok = false; } }
+                if (((b >= 5i64) && (b <= 8i64)) || ((b >= 24i64) && (b <= 27i64)) || (b == 30i64) || (b == 31i64)) { drop draw_all(w, out, b); }
+                else if (b == 10i64) { drop enter(w, t, local); }
+                else if (b == 29i64) { drop enter(w, t, f.global); }
+                else if (b == 11i64) { drop leave(w); }
+                else if (b == 16i64) { if (f.second) { drop blend(w, t, f, coords); } else { w.count = 0i64; } }
+                else if ((b == 4i64) || (b == 21i64) || (b == 22i64)) {     // vmoveto, rmoveto, hmoveto
+                    int64:y = is (b == 22i64) : 0i64 : (raw pop(w));
+                    int64:x = is (b == 4i64) : 0i64 : (raw pop(w));
+                    drop move_by(w, out, x, y);
+                    w.count = 0i64;
+                }
+                else if ((b == 1i64) || (b == 3i64) || (b == 18i64) || (b == 23i64)) { stems = stems + (w.count >> 1i64); w.count = 0i64; }
+                else if ((b == 19i64) || (b == 20i64)) {                    // hintmask, cntrmask: a bit for each stem follows
+                    if (!masked) { stems = stems + (w.count >> 1i64); masked = true; }
+                    w.at = w.at + ((stems + 7i64) >> 3i64);
+                    if (w.at > w.stop) { w.ok = false; }
+                    w.count = 0i64;
+                }
+                else if (b == 14i64) {                                      // endchar
+                    if (!w.ok) { pass false; }
+                    drop finish(w, out);
+                    if (!f.second && (w.count >= 4i64)) {
+                        w.base = raw standard_glyph(t, f, (raw arg(w, w.count - 2i64)) >> 20i64);
+                        w.accent = raw standard_glyph(t, f, (raw arg(w, w.count - 1i64)) >> 20i64);
+                        w.accent_x = raw arg(w, w.count - 4i64);
+                        w.accent_y = raw arg(w, w.count - 3i64);
+                        if ((w.base == 0i64) || (w.accent == 0i64)) { pass false; }
+                    }
+                    pass true;
+                }
+                else if ((b >= 66i64) && (b <= 69i64)) { drop draw_flex(w, out, b - 32i64); }
+                else if ((b == 15i64) && f.second) {                        // vsindex
+                    if (w.mixing) { w.ok = false; }
+                    w.variation = raw clamped((raw pop(w)) >> 20i64, 0i64, 65535i64);
+                    w.count = 0i64;
+                }
+                else if (b != 32i64) { w.count = 0i64; }                    // 32 is dotsection, which says nothing
+            }
+        }
+    }
+    pass false;
+};
+
+// The outline of a glyph of `CFF ` or `CFF2`: writes its commands as far as there is room, and says how many there are. A glyph that is damaged has none.
+pub func:cff_outline = int64(CffWork->:w, fixed uint8[]:t, CffFont:f, fixed int32[]:coords, int64:glyph, OutlineCmd[]:out) never fails {
+    w.ok = true;
+    w.commands = 0i64;
+    w.drawing = false;
+    w.dx = 0i64;
+    w.dy = 0i64;
+    w.base = 0i64;
+    w.accent = 0i64;
+    if (!(raw run_glyph(w, t, f, coords, glyph, out))) { pass 0i64; }
+    if (w.base > 0i64) {
+        int64:accent = w.accent;
+        int64:x = w.accent_x;
+        int64:y = w.accent_y;
+        if (!(raw run_glyph(w, t, f, coords, w.base, out))) { pass 0i64; }
+        w.dx = x;
+        w.dy = y;
+        if (!(raw run_glyph(w, t, f, coords, accent, out))) { pass 0i64; }
+    }
+    pass w.commands;
+};
+
+// --- For consumers ---------------------------------------------------------
+
+func:draw_glyf = int64(ShapeSession->:s, GlyfWork->:w, int64:font, FaceSlot->:f, int64:glyph, OutlineCmd[]:out) never fails {
+    fixed uint8[]:file = raw face_file(s, s.fonts[font].face);
+    fixed uint8[]:hmtx = raw table_in(file, f.t.hmtx);
+    HmtxShape:m = raw hmtx_shape(raw table_in(file, f.t.hhea), hmtx, f.glyphs, f.units_per_em);
+    bool:long = ((raw u16_at(raw table_in(file, f.t.head), 50i64)) != 0i64);
+    if (!(raw load_glyph(w, raw table_in(file, f.t.glyf), raw table_in(file, f.t.loca), long, raw table_in(file, f.t.gvar), hmtx, m, f.glyphs, f.units_per_em,
+                         s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph))) { pass 0i64; }
+    pass (raw write_outline(w, out));
+};
+
+func:draw_cff = int64(ShapeSession->:s, CffWork->:w, int64:font, FaceSlot->:f, int64:glyph, OutlineCmd[]:out) never fails {
+    bool:second = (f.t.cff2.len > 0i64);
+    fixed uint8[]:t = raw table_in(raw face_file(s, s.fonts[font].face), is (second) : f.t.cff2 : f.t.cff);
+    CffFont:c = raw cff_font(t, second);
+    pass (raw cff_outline(w, t, c, s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph, out));
+};
+
+// The outline of a glyph, in 1/64 of a font unit. Says how many commands it has, and writes as many as there is room for. 0 is a glyph without an
+// outline: a space, or one that is damaged.
+pub func:glyph_outline = int64(ShapeSession->:s, FontId:font, uint32:glyph, OutlineCmd[]:out) {
+    int64:k = raw font_place(s, font);
+    if (k == 0i64) { fail ShapeStaleHandle; }
+    FaceSlot:f = s.faces[s.fonts[k].face];
+    if ((glyph => int64) >= f.glyphs) { pass 0i64; }
+    if (f.t.glyf.len > 0i64) {
+        GlyfWork:w = raw lend_glyf_work(s);
+        int64:n = raw draw_glyf(s, @w, k, @f, glyph => int64, out);
+        drop return_glyf_work(s, move(w));
+        pass n;
+    }
+    CffWork:w = raw lend_cff_work(s);
+    int64:n = raw draw_cff(s, @w, k, @f, glyph => int64, out);
+    drop return_cff_work(s, move(w));
+    pass n;
+};

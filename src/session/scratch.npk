@@ -3,6 +3,7 @@ mod:scratch;
 // Memory that a session keeps between calls, so that not every glyph asks for new one. It is taken out of the session while the bytes of a font are
 // looked at.
 use "../contracts/arrays.npk".{filled};
+use "../contracts/ot_types.npk".{TableRange, NO_TABLE};
 
 // A point of an outline. What the flags mean is said in outlines_glyf.npk.
 #[derive(Copy)]
@@ -35,4 +36,31 @@ pub func:glyf_work = GlyfWork() never fails {
     pass GlyfWork{ ok: true, left: MOST_WORK, count: 0i64, part_count: 0i64, points: raw filled(256i64, NO_POINT), parts: raw filled(64i64, NO_POINT),
                    moves: raw filled(256i64, NO_POINT), before: raw filled(256i64, NO_POINT), shared: raw filled(256i64, 0i64), own: raw filled(256i64, 0i64),
                    open: raw filled(MOST_DEEP + 1i64, NOT_OPEN) };
+};
+
+// The state of a program that draws a glyph of `CFF `.
+pub struct:CffWork = {
+    bool:ok;
+    List<int64>:numbers;        // always 513 numbers, `count` of which are used
+    int64:count;
+    List<TableRange>:back;      // always 10: where the programs that called others go on
+    int64:calls;
+    int64:at;                   // in the program that runs
+    int64:stop;
+    int64:x; int64:y;           // the pen
+    int64:dx; int64:dy;         // added to all that is drawn
+    int64:from_x; int64:from_y; // where the contour began
+    bool:drawing;
+    int64:commands;
+    int64:variation;            // which regions the numbers are for
+    bool:mixing;
+    int64:regions;
+    List<int64>:scalars;        // always 513
+    int64:base; int64:accent; int64:accent_x; int64:accent_y;
+};
+
+pub func:cff_work = CffWork() never fails {
+    pass CffWork{ ok: true, numbers: raw filled(513i64, 0i64), count: 0i64, back: raw filled(10i64, NO_TABLE), calls: 0i64, at: 0i64, stop: 0i64, x: 0i64, y: 0i64,
+                  dx: 0i64, dy: 0i64, from_x: 0i64, from_y: 0i64, drawing: false, commands: 0i64, variation: 0i64, mixing: false, regions: 0i64,
+                  scalars: raw filled(513i64, 0i64), base: 0i64, accent: 0i64, accent_x: 0i64, accent_y: 0i64 };
 };

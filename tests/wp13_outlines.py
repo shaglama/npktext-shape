@@ -43,14 +43,14 @@ def compare(name: str, data: bytes, places: list[list[tuple[int, int]]], first: 
 
 
 def damaged(name: str, data: bytes, count: int) -> int:
-    """Errors in `glyf`, `loca` and `gvar`, at one place of the font or at its default. Nothing may trap."""
+    """Errors in the tables of outlines, at one place of the font or at its default. Nothing may trap."""
     chance = random.Random(name)
-    where = [tables(data)[t] for t in (b"glyf", b"loca", b"gvar", b"head", b"maxp") if t in tables(data)]
+    where = [tables(data)[t] for t in (b"glyf", b"loca", b"gvar", b"CFF ", b"CFF2", b"head", b"maxp") if t in tables(data)]
     cases = []
     for _ in range(count):
         file = bytearray(data)
         for _ in range(chance.choice((1, 1, 3, 10))):
-            at, size = chance.choice(where[:3] if chance.random() < 0.95 else where)
+            at, size = chance.choice(where[:-2] if chance.random() < 0.95 else where)
             if size:
                 file[at + (chance.randrange(min(size, 100)) if chance.random() < 0.4 else chance.randrange(size))] = chance.choice((0, 1, 127, 128, 255, chance.randrange(256)))
         place = chance.choice(positions(data, 3, 1)) if b"fvar" in data[:600] else []

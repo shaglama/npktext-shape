@@ -73,7 +73,7 @@ class Reference:
         room = 400 * count
         while True:
             out, kinds = np.zeros(room, np.float32), np.zeros(room, np.uint8)
-            n = library.hbx_outlines(self.font, first, count, pointer(out), pointer(kinds), room)
+            n = library.hbx_outlines(self.font, first, count, b"glyf" not in self.data[:600], pointer(out), pointer(kinds), room)
             if n <= room:
                 return out[:n], kinds[:n]
             room = n

@@ -167,7 +167,7 @@ hbx_kerning (hb_font_t *font, const uint32_t *pairs, unsigned count, int32_t *ou
 }
 
 // The outline of a glyph: for each command its number (move, line, quadratic, cubic, close), and six coordinates, both controls and the end, in font units.
-struct recorder_t { float *out; unsigned used, most; };
+struct recorder_t { float *out; unsigned used, most; bool tidy; };
 static void
 record (void *data, float op, float a, float b, float c, float d, float x, float y)
 {
@@ -183,12 +183,21 @@ static void move_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float x, flo
 static void line_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float x, float y, void *) { record (d, 1, 0, 0, 0, 0, x, y); }
 static void quad_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float a, float b, float x, float y, void *) { record (d, 2, a, b, 0, 0, x, y); }
 static void cubic_to (hb_draw_funcs_t *, void *d, hb_draw_state_t *, float a, float b, float c, float e, float x, float y, void *) { record (d, 3, a, b, c, e, x, y); }
-static void close_path (hb_draw_funcs_t *, void *d, hb_draw_state_t *s, void *) { record (d, 4, 0, 0, 0, 0, s->path_start_x, s->path_start_y); }
+static bool same_place (float a, float b) { return floorf (a * 64 + .5f) == floorf (b * 64 + .5f); }
+static void close_path (hb_draw_funcs_t *, void *d, hb_draw_state_t *s, void *)
+{
+  recorder_t *r = (recorder_t *) d;
+  // HarfBuzz ends a contour of a PostScript glyph with a line when it isn't back at its beginning, however little is missing.
+  const float *last = r->out + r->used - 7;
+  if (r->tidy && r->used >= 16 && r->used <= r->most && last[0] == 1 && same_place (last[-2], last[5]) && same_place (last[-1], last[6])) r->used -= 7;
+  record (d, 4, 0, 0, 0, 0, s->path_start_x, s->path_start_y);
+}
 
 // Of `count` glyphs from `first` on: how many commands each has, 0 for one that isn't drawn, a 0, and seven numbers for each command. `kinds` says of every
-// number what it is: 0 a count, 1 the 0, 2 the number of a command, 3 a coordinate. Gives how many numbers there are, which may be more than `most`.
+// number what it is: 0 a count, 1 the 0, 2 the number of a command, 3 a coordinate. With `tidy` a contour isn't
+// closed by a line that is shorter than 1/64. Gives how many numbers there are, which may be more than `most`.
 DOOR unsigned
-hbx_outlines (hb_font_t *font, unsigned first, unsigned count, float *out, uint8_t *kinds, unsigned most)
+hbx_outlines (hb_font_t *font, unsigned first, unsigned count, bool tidy, float *out, uint8_t *kinds, unsigned most)
 {
   static hb_draw_funcs_t *funcs;
   if (!funcs)
@@ -200,7 +209,7 @@ hbx_outlines (hb_font_t *font, unsigned first, unsigned count, float *out, uint8
     hb_draw_funcs_set_cubic_to_func (funcs, cubic_to, nullptr, nullptr);
     hb_draw_funcs_set_close_path_func (funcs, close_path, nullptr, nullptr);
   }
-  recorder_t r = {out, 0, most};
+  recorder_t r = {out, 0, most, tidy};
   for (unsigned g = first; g < first + count; g++)
   {
     unsigned head = r.used;

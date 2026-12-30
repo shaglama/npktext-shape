@@ -566,7 +566,7 @@ pub func:load_glyph = bool(GlyfWork->:w, fixed uint8[]:glyf, fixed uint8[]:loca,
 
 // --- Commands --------------------------------------------------------------
 
-func:sixty_fourth = int32(int64:v) pure never fails { pass (raw saturated((v + 8192i64) >> 14i64)); };
+pub func:sixty_fourth = int32(int64:v) pure never fails { pass (raw saturated((v + 8192i64) >> 14i64)); };
 
 func:command = OutlineCmd(OutlineOp:op, Point:c, Point:p) pure never fails {
     pass OutlineCmd{ op: op, x1: raw sixty_fourth(c.x), y1: raw sixty_fourth(c.y), x2: 0i32, y2: 0i32, x: raw sixty_fourth(p.x), y: raw sixty_fourth(p.y) };
