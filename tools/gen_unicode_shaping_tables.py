@@ -241,6 +241,12 @@ def vowels(scripts: dict[int, str]) -> list[tuple[str, tuple[int, ...]]]:
     return [(scripts[f[0]], f) for f in sorted(found) if not any(f[:n] in found for n in range(1, len(f)))]
 
 
+def windows_31(name: str) -> list[tuple[int, int]]:
+    """Characters, and where Arabic fonts for Windows 3.1 have them: in the private use area"""
+    lines = (HARFBUZZ / f"ArabicPUA{name}.txt").read_text().splitlines()
+    return sorted({int(b, 16): int(a, 16) for a, b, *_ in (line.split("\t") for line in lines if line[:1] != "#")}.items())
+
+
 # --- Writing ---------------------------------------------------------------
 
 def width(values) -> int:
@@ -362,6 +368,7 @@ def script_tables() -> str:
     indic_values = {c: kinds.setdefault(v, len(kinds)) for c, v in sorted(indic.items())}
     pairs, blocked = languages()
     circles = vowels(scripts)
+    private = [windows_31("Simplified"), windows_31("Traditional")]
     return "\n".join(["mod:script_join_tables_u18;", "", *HEAD,
         *(f"pub fixed uint32:SCRIPT_{long.upper()} = {tag(short)}u32;" for long, short in sorted(names.items(), key=lambda n: n[1]) if short in tags), "",
         array("SCRIPT_TAGS", map(tag, tags), "ISO 15924", 32),
@@ -381,7 +388,10 @@ def script_tables() -> str:
         array("LANGUAGE_BLOCKED", blocked, "Codes whose capitals are the tag of another language", 32),
         f"pub fixed int64:CIRCLES = {len(circles)}i64;",
         array("CIRCLE_SCRIPT", (tag(names[s]) for s, _ in circles), "Vowels that look like another one: script and two or three characters", 32),
-        array("CIRCLE_CHARS", (c for _, f in circles for c in (*f, 0)[:3]), "", 32)])
+        array("CIRCLE_CHARS", (c for _, f in circles for c in (*f, 0)[:3]), "", 32),
+        *(f"pub fixed int64:{name} = {n}i64;" for name, n in (("SIMPLE_ARABIC", len(private[0])), ("OLD_ARABIC", sum(map(len, private))))),
+        array("OLD_ARABIC_CHARS", (c for table in private for c, _ in table), "Characters in Arabic fonts for Windows 3.1: first those for Simplified Arabic, then those for Traditional Arabic", 16),
+        array("OLD_ARABIC_CODES", (v for table in private for _, v in table), "Where these fonts have them", 16)])
 
 
 def main() -> None:

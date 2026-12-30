@@ -1,0 +1,448 @@
+mod:metrics_cmap;
+
+// Numbers of a whole font, names, advances and kerning, and which glyph a character has.
+//
+// Everything that reads a table gets its bytes alone. What a table lacks is 0, or what HarfBuzz takes for it.
+pub use "../session/shape_session.npk".*;
+use "../session/sfnt_cursor.npk".*;
+use "../ucd/script_join_tables_u18.npk".{SIMPLE_ARABIC, OLD_ARABIC, OLD_ARABIC_CHARS, OLD_ARABIC_CODES};
+
+// --- Metrics ---------------------------------------------------------------
+
+// How many glyphs of `hmtx` have an advance of their own, how many have a left side bearing, and the advance of a font without the table.
+#[derive(Copy)]
+pub struct:HmtxShape = { int64:wide; int64:bearings; int64:missing; };
+
+pub func:hmtx_shape = HmtxShape(fixed uint8[]:hhea, fixed uint8[]:hmtx, int64:glyphs, int64:units_per_em) never fails {
+    int64:left = hmtx.len & -2i64;
+    int64:wide = is ((hhea.len >= 36i64) && ((raw u16_at(hhea, 0i64)) == 1i64)) : (raw u16_at(hhea, 34i64)) : 0i64;
+    if (wide > (left >> 2i64)) { wide = left >> 2i64; }
+    left = left - wide * 4i64;
+    int64:bearings = is (glyphs < wide) : wide : glyphs;
+    if (bearings - wide > (left >> 1i64)) { bearings = wide + (left >> 1i64); }
+    left = left - (bearings - wide) * 2i64;
+    if (wide == 0i64) { bearings = 0i64; }
+    pass HmtxShape{ wide: wide, bearings: bearings, missing: (is (bearings + (left >> 1i64) == 0i64) : (units_per_em >> 1i64) : 0i64) };
+};
+
+pub func:h_advance = int64(fixed uint8[]:hmtx, HmtxShape:m, int64:glyph) never fails {
+    if (glyph >= m.bearings) { pass m.missing; }
+    pass (raw u16_at(hmtx, (is (glyph < m.wide) : glyph : (m.wide - 1i64)) * 4i64));
+};
+
+pub func:left_bearing = int64(fixed uint8[]:hmtx, HmtxShape:m, int64:glyph) never fails {
+    if (glyph < m.wide) { pass (raw i16_at(hmtx, glyph * 4i64 + 2i64)); }
+    if (glyph >= m.bearings) { pass 0i64; }
+    pass (raw i16_at(hmtx, m.wide * 4i64 + (glyph - m.wide) * 2i64));
+};
+
+func:size_of = int64(int64:v) pure never fails { pass (is (v < 0i64) : (0i64 - v) : v); };
+
+// The metrics of a font at its default. Ascender, descender and line gap are the typographic ones of `OS/2` where it says so, else those of `hhea`; a font
+// with nothing there has the typographic ones all the same, or those for Windows.
+pub func:static_metrics = FontMetrics(fixed uint8[]:os2, fixed uint8[]:hhea, fixed uint8[]:post, fixed uint8[]:head, int64:units_per_em) never fails {
+    int64:em = units_per_em;
+    bool:has_os2 = (os2.len >= 78i64);
+    int64:selection = raw u16_at(os2, 62i64);
+    int64:up = raw i16_at(hhea, 4i64);
+    int64:down = raw i16_at(hhea, 6i64);
+    int64:gap = raw i16_at(hhea, 8i64);
+    if (has_os2 && (((selection & 128i64) != 0i64) || ((up == 0i64) && (down == 0i64)))) {
+        up = raw i16_at(os2, 68i64);
+        down = raw i16_at(os2, 70i64);
+        gap = raw i16_at(os2, 72i64);
+        if ((up == 0i64) && (down == 0i64)) { up = raw u16_at(os2, 74i64); down = raw u16_at(os2, 76i64); }
+    }
+    up = raw size_of(up);
+    int64:x_height = 0i64;
+    int64:cap_height = 0i64;
+    if ((os2.len >= 96i64) && ((raw u16_at(os2, 0i64)) >= 2i64)) { x_height = raw i16_at(os2, 86i64); cap_height = raw i16_at(os2, 88i64); }
+    int64:strike_size = raw i16_at(os2, 26i64);
+    int64:strike_at = raw i16_at(os2, 28i64);
+    if (!has_os2 || (strike_size == 0i64)) { strike_size = em / 18i64; strike_at = is (has_os2 && (strike_at != 0i64)) : strike_at : (up / 2i64); }
+    int64:line_size = raw i16_at(post, 10i64);
+    int64:line_at = raw i16_at(post, 8i64);
+    if ((post.len < 32i64) || (line_size == 0i64)) { line_size = em / 18i64; if (line_at == 0i64) { line_at = 0i64 - em / 18i64; } }
+    int64:weight = raw u16_at(os2, 4i64);
+    int64:width = raw u16_at(os2, 6i64);
+    int64:slanted = is (has_os2) : (selection & 513i64) : ((raw u16_at(head, 44i64)) & 2i64);
+    pass FontMetrics{ units_per_em: raw saturated(em), ascender: raw saturated(up), descender: raw saturated(0i64 - (raw size_of(down))), line_gap: raw saturated(gap),
+                      x_height: raw saturated(is (x_height != 0i64) : x_height : (em / 2i64)), cap_height: raw saturated(is (cap_height != 0i64) : cap_height : (em * 2i64 / 3i64)),
+                      underline_offset: raw saturated(line_at), underline_size: raw saturated(line_size),
+                      strikeout_offset: raw saturated(strike_at), strikeout_size: raw saturated(strike_size),
+                      weight_class: (is (weight == 0i64) : 400i64 : weight) =>! uint16, width_class: (is ((width < 1i64) || (width > 9i64)) : 5i64 : width) =>! uint16,
+                      italic: slanted != 0i64, monospace: (raw u32_at(post, 12i64)) != 0i64 };
+};
+
+// --- Names -----------------------------------------------------------------
+
+// Characters 128 to 255 of the oldest Macintosh fonts
+fixed uint16[128]:MAC_ROMAN = [
+    196u16, 197u16, 199u16, 201u16, 209u16, 214u16, 220u16, 225u16, 224u16, 226u16, 228u16, 227u16, 229u16, 231u16, 233u16, 232u16, 234u16, 235u16,
+    237u16, 236u16, 238u16, 239u16, 241u16, 243u16, 242u16, 244u16, 246u16, 245u16, 250u16, 249u16, 251u16, 252u16, 8224u16, 176u16, 162u16, 163u16,
+    167u16, 8226u16, 182u16, 223u16, 174u16, 169u16, 8482u16, 180u16, 168u16, 8800u16, 198u16, 216u16, 8734u16, 177u16, 8804u16, 8805u16, 165u16, 181u16,
+    8706u16, 8721u16, 8719u16, 960u16, 8747u16, 170u16, 186u16, 937u16, 230u16, 248u16, 191u16, 161u16, 172u16, 8730u16, 402u16, 8776u16, 8710u16, 171u16,
+    187u16, 8230u16, 160u16, 192u16, 195u16, 213u16, 338u16, 339u16, 8211u16, 8212u16, 8220u16, 8221u16, 8216u16, 8217u16, 247u16, 9674u16, 255u16,
+    376u16, 8260u16, 8364u16, 8249u16, 8250u16, 64257u16, 64258u16, 8225u16, 183u16, 8218u16, 8222u16, 8240u16, 194u16, 202u16, 193u16, 203u16, 200u16,
+    205u16, 206u16, 207u16, 204u16, 211u16, 212u16, 63743u16, 210u16, 218u16, 219u16, 217u16, 305u16, 710u16, 732u16, 175u16, 728u16, 729u16, 730u16,
+    184u16, 733u16, 731u16, 711u16
+];
+
+// Where the best form of a name is, and whether it is written in UTF-16 (2 bytes) or for the Macintosh (1).
+#[derive(Copy)]
+struct:NamePlace = { int64:at; int64:len; int64:step; };
+
+func:find_name = NamePlace(fixed uint8[]:name, int64:id) never fails {
+    NamePlace:best = NamePlace{ at: 0i64, len: 0i64, step: 0i64 };
+    int64:rank = 0i64;
+    int64:text = raw u16_at(name, 4i64);
+    int64:n = raw records_there(name, 6i64, raw u16_at(name, 2i64), 12i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:r = 6i64 + i * 12i64;
+        if ((raw u16_at(name, r + 6i64)) == id) {
+            int64:platform = raw u16_at(name, r);
+            int64:encoding = raw u16_at(name, r + 2i64);
+            int64:language = raw u16_at(name, r + 4i64);
+            int64:this = 0i64;
+            if (platform == 0i64) { this = 2i64; }
+            else if ((platform == 3i64) && ((encoding == 1i64) || (encoding == 10i64) || (encoding == 0i64))) { this = is (language == 1033i64) : 3i64 : 2i64; }
+            else if ((platform == 1i64) && (encoding == 0i64)) { this = 1i64; }
+            if (this > rank) {
+                rank = this;
+                best = NamePlace{ at: text + (raw u16_at(name, r + 10i64)), len: raw u16_at(name, r + 8i64), step: (is (this == 1i64) : 1i64 : 2i64) };
+            }
+        }
+        i = i + 1i64;
+    }
+    if (best.at >= name.len) { pass NamePlace{ at: 0i64, len: 0i64, step: 0i64 }; }
+    if (best.len > name.len - best.at) { best.len = name.len - best.at; }
+    pass best;
+};
+
+func:utf8_size = int64(int64:c) pure never fails { pass (is (c < 128i64) : 1i64 : (is (c < 2048i64) : 2i64 : (is (c < 65536i64) : 3i64 : 4i64))); };
+
+func:put_byte = NIL(uint8[]:out, int64:at, int64:v) never fails { if ((at >= 0i64) && (at < out.len)) { out[at] = v =>! uint8; } pass NIL; };
+
+func:put_utf8 = NIL(uint8[]:out, int64:at, int64:c) never fails {
+    int64:n = raw utf8_size(c);
+    if (n == 1i64) { drop put_byte(out, at, c); pass NIL; }
+    drop put_byte(out, at, (is (n == 2i64) : 192i64 : (is (n == 3i64) : 224i64 : 240i64)) | (c >> (6i64 * (n - 1i64))));
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) { drop put_byte(out, at + i, 128i64 | ((c >> (6i64 * (n - 1i64 - i))) & 63i64)); i = i + 1i64; }
+    pass NIL;
+};
+
+// Writes a name in UTF-8 when there is room for all of it, and says how long it is. 0 when the font has none. Half a pair of UTF-16 becomes U+FFFD.
+pub func:name_text = int64(fixed uint8[]:name, int64:id, uint8[]:out) never fails {
+    NamePlace:p = raw find_name(name, id);
+    if (p.step == 0i64) { pass 0i64; }
+    int64:n = 0i64;
+    int64:turn = 0i64;
+    while (turn < 2i64) decreases (2i64 - turn) {       // measure, then write
+        int64:at = 0i64;
+        int64:i = 0i64;
+        while (i <= p.len - p.step) decreases (p.len - i) {
+            int64:c = 0i64;
+            if (p.step == 1i64) {
+                c = raw u8_at(name, p.at + i);
+                if (c > 127i64) { c = MAC_ROMAN[c & 127i64] => int64; }
+            } else {
+                c = raw u16_at(name, p.at + i);
+                if ((c & 63488i64) == 55296i64) {
+                    int64:low = is (i + 4i64 <= p.len) : (raw u16_at(name, p.at + i + 2i64)) : 0i64;
+                    if ((c < 56320i64) && ((low & 64512i64) == 56320i64)) { c = 65536i64 + ((c & 1023i64) << 10i64) + (low & 1023i64); i = i + 2i64; } else { c = 65533i64; }
+                }
+            }
+            if (turn == 1i64) { drop put_utf8(out, at, c); }
+            at = at + (raw utf8_size(c));
+            i = i + p.step;
+        }
+        n = at;
+        if (n > out.len) { pass n; }
+        turn = turn + 1i64;
+    }
+    pass n;
+};
+
+// --- Kerning ---------------------------------------------------------------
+
+// A subtable of `kern`. `format` is -1 behind the last one.
+#[derive(Copy)]
+pub struct:KernPart = { int64:number; int64:at; int64:body; int64:format; bool:horizontal; bool:crosswise; bool:varying; };
+
+// How many subtables there are, and how the headers look: Microsoft's have 6 bytes, Apple's 8.
+func:kern_count = int64(fixed uint8[]:kern) never fails {
+    if (kern.len < 4i64) { pass 0i64; }
+    if ((raw u16_at(kern, 0i64)) == 0i64) { pass (raw u16_at(kern, 2i64)); }
+    pass (is ((raw u32_at(kern, 0i64)) == 65536i64) : (raw u32_at(kern, 4i64)) : 0i64);
+};
+
+func:kern_part_at = KernPart(fixed uint8[]:kern, int64:number, int64:at) never fails {
+    KernPart:p = KernPart{ number: number, at: at, body: at, format: -1i64, horizontal: false, crosswise: false, varying: false };
+    bool:apple = ((raw u16_at(kern, 0i64)) != 0i64);
+    if ((number >= (raw kern_count(kern))) || (at > kern.len - (is (apple) : 8i64 : 6i64))) { pass p; }
+    if (apple) {
+        int64:how = raw u8_at(kern, at + 4i64);
+        p.format = raw u8_at(kern, at + 5i64);
+        p.body = at + 8i64;
+        p.horizontal = ((how & 128i64) == 0i64);
+        p.crosswise = ((how & 64i64) != 0i64);
+        p.varying = ((how & 32i64) != 0i64);
+    } else {
+        int64:how = raw u8_at(kern, at + 5i64);
+        p.format = raw u8_at(kern, at + 4i64);
+        p.body = at + 6i64;
+        p.horizontal = ((how & 1i64) != 0i64);
+        p.crosswise = ((how & 4i64) != 0i64);
+    }
+    pass p;
+};
+
+pub func:first_kern = KernPart(fixed uint8[]:kern) never fails { pass (raw kern_part_at(kern, 0i64, is ((raw u16_at(kern, 0i64)) == 0i64) : 4i64 : 8i64)); };
+
+pub func:next_kern = KernPart(fixed uint8[]:kern, KernPart:p) never fails {
+    int64:len = is ((raw u16_at(kern, 0i64)) == 0i64) : (raw u16_at(kern, p.at + 2i64)) : (raw u32_at(kern, p.at));
+    int64:head = p.body - p.at;
+    pass (raw kern_part_at(kern, p.number + 1i64, p.at + (is (len < head) : head : len)));
+};
+
+func:kern_class = int64(fixed uint8[]:kern, int64:at, int64:glyph) never fails {
+    int64:i = glyph - (raw u16_at(kern, at));
+    if ((i < 0i64) || (i >= (raw u16_at(kern, at + 2i64)))) { pass 0i64; }
+    pass (raw u16_at(kern, at + 4i64 + i * 2i64));
+};
+
+// What a subtable adds between two glyphs. Formats 0 (pairs) and 2 (classes); the others are state machines of Apple's.
+pub func:kern_value = int64(fixed uint8[]:kern, KernPart:p, int64:left, int64:right) never fails {
+    if (p.format == 0i64) {
+        int64:at = p.body + 8i64;
+        int64:lo = 0i64;
+        int64:hi = raw records_there(kern, at, raw u16_at(kern, p.body), 6i64);
+        int64:key = (left << 16i64) | right;
+        while (lo < hi) decreases (hi - lo) {
+            int64:mid = (lo + hi - 1i64) >> 1i64;
+            int64:v = raw u32_at(kern, at + mid * 6i64);
+            if (v == key) { pass (raw i16_at(kern, at + mid * 6i64 + 4i64)); }
+            if (v < key) { lo = mid + 1i64; } else { hi = mid; }
+        }
+        pass 0i64;
+    }
+    if (p.format != 2i64) { pass 0i64; }
+    int64:values = raw u16_at(kern, p.body + 6i64);
+    int64:l = raw kern_class(kern, p.at + (raw u16_at(kern, p.body + 2i64)), left);
+    int64:r = raw kern_class(kern, p.at + (raw u16_at(kern, p.body + 4i64)), right);
+    if (l + r < values) { pass 0i64; }
+    pass (raw i16_at(kern, p.at + values + ((l + r - values) & -2i64)));
+};
+
+// --- Characters ------------------------------------------------------------
+
+// Whether all of a subtable is there, and has a format that this library reads.
+func:subtable_whole = bool(fixed uint8[]:cmap, int64:at) never fails {
+    int64:left = cmap.len - at;
+    if ((at <= 0i64) || (left < 14i64)) { pass false; }
+    pick (raw u16_at(cmap, at)) {
+        (0i64)  { pass (left >= 262i64); },
+        (4i64)  { pass (left >= 16i64 + (raw u16_at(cmap, at + 6i64)) * 4i64); },
+        (6i64)  { pass (left >= 10i64 + (raw u16_at(cmap, at + 8i64)) * 2i64); },
+        (10i64) { pass (left >= 20i64 + (raw u32_at(cmap, at + 16i64)) * 2i64); },
+        (12i64) { pass (left >= 16i64 + (raw u32_at(cmap, at + 12i64)) * 12i64); },
+        (13i64) { pass (left >= 16i64 + (raw u32_at(cmap, at + 12i64)) * 12i64); },
+        (*)     { pass false; }
+    }
+};
+
+// Where such a subtable begins, or 0. An encoding of -1 is any.
+func:cmap_record = int64(fixed uint8[]:cmap, int64:platform, int64:encoding) never fails {
+    int64:n = raw records_there(cmap, 4i64, raw u16_at(cmap, 2i64), 8i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:r = 4i64 + i * 8i64;
+        if (((raw u16_at(cmap, r)) == platform) && ((encoding < 0i64) || ((raw u16_at(cmap, r + 2i64)) == encoding))) {
+            int64:at = raw u32_at(cmap, r + 4i64);
+            if (raw subtable_whole(cmap, at)) { pass at; }
+        }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// Chooses the subtable that HarfBuzz would: for symbols, for all of Unicode, for its first 65,536 characters, and for the Macintosh.
+pub func:choose_cmap = CmapChoice(fixed uint8[]:cmap, fixed uint8[]:os2) never fails {
+    CmapChoice:c = CmapChoice{ at: 0i64, kind: CmapKind.Unicode, selectors: 0i64 };
+    if ((cmap.len < 4i64) || ((raw u16_at(cmap, 0i64)) != 0i64)) { pass c; }
+    int64:n = raw records_there(cmap, 4i64, raw u16_at(cmap, 2i64), 8i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:r = 4i64 + i * 8i64;
+        if ((raw u32_at(cmap, r)) == 5i64) {
+            int64:at = raw u32_at(cmap, r + 4i64);
+            if ((raw u16_at(cmap, at)) == 14i64) { c.selectors = at; }
+        }
+        i = i + 1i64;
+    }
+    c.at = raw cmap_record(cmap, 3i64, 0i64);
+    if (c.at > 0i64) {
+        int64:page = is ((raw u16_at(os2, 0i64)) == 0i64) : ((raw u16_at(os2, 62i64)) >> 8i64) : 0i64;     // of code, in the oldest fonts
+        if (page == 0i64) { c.kind = CmapKind.Symbol; }
+        if (page == 178i64) { c.kind = CmapKind.SimpleArabic; }
+        if (page == 179i64) { c.kind = CmapKind.TraditionalArabic; }
+        pass c;
+    }
+    int64[8]:platforms = [3i64, 0i64, 0i64, 3i64, 0i64, 0i64, 0i64, 0i64];
+    int64[8]:encodings = [10i64, 6i64, 4i64, 1i64, 3i64, 2i64, 1i64, 0i64];
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        c.at = raw cmap_record(cmap, platforms[i], encodings[i]);
+        if (c.at > 0i64) { pass c; }
+        i = i + 1i64;
+    }
+    c.at = raw cmap_record(cmap, 1i64, 0i64);
+    if (c.at > 0i64) { c.kind = CmapKind.MacRoman; pass c; }
+    c.at = raw cmap_record(cmap, 1i64, -1i64);
+    c.kind = CmapKind.Ascii;
+    pass c;
+};
+
+func:segment_glyph = int64(fixed uint8[]:cmap, int64:at, int64:c) never fails {
+    int64:segments = (raw u16_at(cmap, at + 6i64)) >> 1i64;
+    int64:ends = at + 14i64;
+    int64:starts = ends + segments * 2i64 + 2i64;
+    int64:deltas = starts + segments * 2i64;
+    int64:offsets = deltas + segments * 2i64;
+    int64:lo = 0i64;
+    int64:hi = segments;
+    while (lo < hi) decreases (hi - lo) {
+        int64:i = (lo + hi - 1i64) >> 1i64;
+        int64:first = raw u16_at(cmap, starts + i * 2i64);
+        if (c > (raw u16_at(cmap, ends + i * 2i64))) { lo = i + 1i64; }
+        else if (c < first) { hi = i; }
+        else {
+            int64:delta = raw u16_at(cmap, deltas + i * 2i64);
+            int64:offset = raw u16_at(cmap, offsets + i * 2i64);
+            if (offset == 0i64) { pass ((c + delta) & 65535i64); }
+            // The offset counts from its own place, and may point into the offsets or behind the table.
+            int64:k = (offset >> 1i64) + (c - first) + i - segments;
+            if (k < 0i64) { pass 0i64; }
+            int64:glyph = raw u16_at(cmap, offsets + (segments + k) * 2i64);
+            pass (is (glyph == 0i64) : 0i64 : ((glyph + delta) & 65535i64));
+        }
+    }
+    pass 0i64;
+};
+
+func:subtable_glyph = int64(fixed uint8[]:cmap, int64:at, int64:c) never fails {
+    int64:format = raw u16_at(cmap, at);
+    if (format == 4i64) { pass (raw segment_glyph(cmap, at, c)); }
+    if (format == 0i64) { pass (is (c < 256i64) : (raw u8_at(cmap, at + 6i64 + c)) : 0i64); }
+    if (format == 6i64) {
+        int64:i = c - (raw u16_at(cmap, at + 6i64));
+        pass (is ((i >= 0i64) && (i < (raw u16_at(cmap, at + 8i64)))) : (raw u16_at(cmap, at + 10i64 + i * 2i64)) : 0i64);
+    }
+    if (format == 10i64) {
+        int64:i = c - (raw u32_at(cmap, at + 12i64));
+        pass (is ((i >= 0i64) && (i < (raw u32_at(cmap, at + 16i64)))) : (raw u16_at(cmap, at + 20i64 + i * 2i64)) : 0i64);
+    }
+    if ((format != 12i64) && (format != 13i64)) { pass 0i64; }
+    int64:g = raw find_range32(cmap, at + 16i64, raw u32_at(cmap, at + 12i64), 12i64, c);
+    if (g < 0i64) { pass 0i64; }
+    int64:first = raw u32_at(cmap, at + 16i64 + g * 12i64);
+    int64:glyph = raw u32_at(cmap, at + 24i64 + g * 12i64);
+    pass (is (format == 13i64) : glyph : ((glyph + (c - first)) & 4294967295i64));
+};
+
+func:old_arabic_code = int64(int64:from, int64:to, int64:c) never fails {
+    int64:lo = from;
+    int64:hi = to;
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = (lo + hi - 1i64) >> 1i64;
+        int64:v = OLD_ARABIC_CHARS[mid] => int64;
+        if (v == c) { pass (OLD_ARABIC_CODES[mid] => int64); }
+        if (v < c) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    pass 0i64;
+};
+
+// The glyph of a character, 0 for none. A glyph that the font hasn't is none.
+pub func:cmap_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:glyphs, int64:c) never fails {
+    if ((choice.at <= 0i64) || (c < 0i64)) { pass 0i64; }
+    int64:g = 0i64;
+    if (((choice.kind != CmapKind.MacRoman) && (choice.kind != CmapKind.Ascii)) || (c < 128i64)) { g = raw subtable_glyph(cmap, choice.at, c); }
+    if ((g == 0i64) && (choice.kind != CmapKind.Unicode)) {
+        int64:other = 0i64;
+        if ((choice.kind == CmapKind.Symbol) && (c < 256i64)) { other = 61440i64 + c; }
+        if (choice.kind == CmapKind.SimpleArabic) { other = raw old_arabic_code(0i64, SIMPLE_ARABIC, c); }
+        if (choice.kind == CmapKind.TraditionalArabic) { other = raw old_arabic_code(SIMPLE_ARABIC, OLD_ARABIC, c); }
+        if (other > 0i64) { g = raw subtable_glyph(cmap, choice.at, other); }
+    }
+    if ((g == 0i64) && (choice.kind == CmapKind.MacRoman) && (c > 127i64)) {
+        int64:i = 0i64;
+        while (i < 128i64) decreases (128i64 - i) {
+            if ((MAC_ROMAN[i] => int64) == c) { g = raw subtable_glyph(cmap, choice.at, 128i64 + i); break; }
+            i = i + 1i64;
+        }
+    }
+    pass (is (g < glyphs) : g : 0i64);
+};
+
+// The glyph of a character with a variation selector behind it, 0 when the font doesn't have the two together, and -1 when it is the character's own glyph.
+pub func:selected_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:glyphs, int64:c, int64:selector) never fails {
+    int64:t = choice.selectors;
+    if (t <= 0i64) { pass 0i64; }
+    int64:i = raw find_u24(cmap, t + 10i64, raw u32_at(cmap, t + 6i64), 11i64, selector);
+    if (i < 0i64) { pass 0i64; }
+    int64:r = t + 10i64 + i * 11i64;
+    int64:plain = raw u32_at(cmap, r + 3i64);
+    if (plain > 0i64) {
+        int64:lo = 0i64;
+        int64:hi = raw records_there(cmap, t + plain + 4i64, raw u32_at(cmap, t + plain), 4i64);
+        while (lo < hi) decreases (hi - lo) {
+            int64:mid = (lo + hi - 1i64) >> 1i64;
+            int64:first = raw u24_at(cmap, t + plain + 4i64 + mid * 4i64);
+            if (c < first) { hi = mid; }
+            else if (c > first + (raw u8_at(cmap, t + plain + 7i64 + mid * 4i64))) { lo = mid + 1i64; }
+            else { pass -1i64; }
+        }
+    }
+    int64:own = raw u32_at(cmap, r + 7i64);
+    if (own == 0i64) { pass 0i64; }
+    int64:k = raw find_u24(cmap, t + own + 4i64, raw u32_at(cmap, t + own), 5i64, c);
+    if (k < 0i64) { pass 0i64; }
+    int64:g = raw u16_at(cmap, t + own + 7i64 + k * 5i64);
+    pass (is (g < glyphs) : g : 0i64);
+};
+
+// --- For consumers ---------------------------------------------------------
+
+// The glyph that a font has for a character, 0 when it has none.
+pub func:nominal_glyph = uint32(ShapeSession->:s, FaceId:face, uint32:cp) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    TableRange:cmap = s.faces[i].t.cmap;
+    CmapChoice:choice = s.faces[i].cmap;
+    int64:glyphs = s.faces[i].glyphs;
+    pass ((raw cmap_glyph(raw table_in(raw face_file(s, i), cmap), choice, glyphs, cp => int64)) =>! uint32);
+};
+
+// The glyph for a character that a variation selector follows, 0 when the font has nothing for the two together.
+pub func:variation_glyph = uint32(ShapeSession->:s, FaceId:face, uint32:cp, uint32:selector) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    TableRange:cmap = s.faces[i].t.cmap;
+    CmapChoice:choice = s.faces[i].cmap;
+    int64:glyphs = s.faces[i].glyphs;
+    fixed uint8[]:t = raw table_in(raw face_file(s, i), cmap);
+    int64:g = raw selected_glyph(t, choice, glyphs, cp => int64, selector => int64);
+    if (g < 0i64) { g = raw cmap_glyph(t, choice, glyphs, cp => int64); }
+    pass (g =>! uint32);
+};
+
+// A name of the font in UTF-8: 1 is the family, 2 the style, 4 the whole name, 256 and more are those of axes and the like. English for Windows is taken
+// first. Writes it when there is room for all of it, and says how many bytes it has.
+pub func:face_name = int64(ShapeSession->:s, FaceId:face, uint16:name_id, uint8[]:out_utf8) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    TableRange:name = s.faces[i].t.name;
+    pass (raw name_text(raw table_in(raw face_file(s, i), name), name_id => int64, out_utf8));
+};

@@ -201,7 +201,8 @@ def usable(file: bytes, directory: int, ranges: bytes) -> bool:
     for i, (at, size) in enumerate(struct.iter_unpack("<2q", ranges)):
         have.setdefault(file[directory + 12 + 16 * i:][:4], (at, size))
     at, size = have.get(b"maxp", (0, 0))
-    return have.get(b"head", (0, 0))[1] >= 54 and size >= 6 and file[at + 4:at + 6] != b"\0\0"
+    known = file[at:at + 4] == b"\0\0\x50\0" or (file[at:at + 2] == b"\0\1" and size >= 32)
+    return have.get(b"head", (0, 0))[1] >= 54 and size >= 6 and known and file[at + 4:at + 6] != b"\0\0"
 
 
 def damaged_directories(files: list[bytes], collection: bytes) -> int:
@@ -313,7 +314,8 @@ def small_fonts() -> list[bytes]:
 if __name__ == "__main__":
     program.no_floats()
     program.prove("reads_harness", "plain_harness", "woff_harness", "web_harness", domains="interval",
-                  models=("directory_woff.room_for=wp05_directory.room_model", "ext_ports.unpack=wp05_directory.unpack_model"))
+                  models=("directory_woff.room_for=wp05_directory.room_model", "ext_ports.unpack=wp05_directory.unpack_model",
+                          "metrics_cmap.choose_cmap=wp05_directory.choice_model"))
     program.prove("room_harness", domains="interval")
     small = small_fonts()
     collection = b"ttcf" + struct.pack(">3I", 0x10000, 2, 20) + struct.pack(">I", 20 + len(small[0]))

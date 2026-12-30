@@ -21,6 +21,13 @@ pub struct:FaceTables = {
     TableRange:gdef; TableRange:gsub; TableRange:gpos;
 };
 
+// Which subtable of `cmap` is read, and how. Symbol fonts have their characters at U+F000 too, Arabic fonts
+// for Windows 3.1 have them at places of their own there, and old Macintosh fonts have another encoding.
+#[derive(Copy)]
+pub enum:CmapKind = { Unicode; Symbol; SimpleArabic; TraditionalArabic; MacRoman; Ascii; };
+#[derive(Copy)]
+pub struct:CmapChoice = { int64:at; CmapKind:kind; int64:selectors; };     // places in `cmap`, 0 for none
+
 #[derive(Copy)]
 pub struct:FaceSlot = {
     sealed FaceId:id;           // after a face is closed, the number that its place had last
@@ -30,6 +37,7 @@ pub struct:FaceSlot = {
     int64:directory;            // where the face's table directory is
     int64:glyphs;
     int64:units_per_em;
+    CmapChoice:cmap;
     FaceTables:t;
 };
 
@@ -61,7 +69,8 @@ func:no_tables = FaceTables() pure never fails {
 };
 
 pub func:no_face_slot = FaceSlot() never fails {
-    pass FaceSlot{ id: NO_FACE, live: false, next_free: 0i64, file: 0i64, directory: 0i64, glyphs: 0i64, units_per_em: 1000i64, t: raw no_tables() };
+    pass FaceSlot{ id: NO_FACE, live: false, next_free: 0i64, file: 0i64, directory: 0i64, glyphs: 0i64, units_per_em: 1000i64,
+                   cmap: CmapChoice{ at: 0i64, kind: CmapKind.Unicode, selectors: 0i64 }, t: raw no_tables() };
 };
 
 func:no_font_slot = FontSlot(FontId:id) never fails {

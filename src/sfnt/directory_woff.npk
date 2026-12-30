@@ -3,6 +3,7 @@ mod:directory_woff;
 // Font files: SFNT, collections, and the two packed forms for the web, which become SFNT when they are opened. So all other parsers know one form.
 pub use "../session/shape_session.npk".*;
 use "../session/sfnt_cursor.npk".*;
+use "./metrics_cmap.npk".{choose_cmap};
 use "../contracts/arrays.npk".{filled};
 use "../contracts/ext_ports.npk".{Packing, unpack};
 
@@ -108,10 +109,14 @@ pub func:read_face = FaceSlot(fixed uint8[]:file, int64:directory) never fails {
         }
     }
     f.t = t;
+    int64:version = raw u32_at(file, t.maxp.at);
     if ((t.head.len < 54i64) || (t.maxp.len < 6i64)) { pass f; }
+    if ((version != 20480i64) && ((version >> 16i64 != 1i64) || (t.maxp.len < 32i64))) { pass f; }
     int64:em = raw u16_at(file, t.head.at + 18i64);
-    f.units_per_em = is ((em < 16i64) || (em > 16384i64)) : 1000i64 : em;
+    bool:whole = ((raw u16_at(file, t.head.at)) == 1i64) && ((raw u32_at(file, t.head.at + 12i64)) == 1594834165i64);      // the version, and a number to know it by
+    f.units_per_em = is ((em < 16i64) || (em > 16384i64) || !whole) : 1000i64 : em;
     f.glyphs = raw u16_at(file, t.maxp.at + 4i64);
+    f.cmap = raw choose_cmap(raw table_in(file, t.cmap), raw table_in(file, t.os2));
     pass f;
 };
 

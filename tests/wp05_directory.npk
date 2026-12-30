@@ -77,6 +77,11 @@ pub func:unpack_model = bool(Packing:how, fixed uint8[]:src, int64:from, int64:p
     pass (i > 5i64);
 };
 
+// Proven by wp09_metrics.npk
+pub func:choice_model = CmapChoice(fixed uint8[]:cmap, fixed uint8[]:os2) never fails {
+    pass CmapChoice{ at: raw veil_int(0i64, 0i64, SOME), kind: CmapKind.Unicode, selectors: 0i64 };
+};
+
 func:reads_harness = int32() never fails {
     buffer:b = raw any_file();
     int64:at = raw veil_int(0i64, -10i64, 5000000000i64);

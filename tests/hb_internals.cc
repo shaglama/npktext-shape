@@ -3,6 +3,11 @@
 #include "hb-buffer.hh"
 #include "hb-unicode.hh"
 #include "hb-ot-layout.hh"
+#include "hb-font.hh"
+#include "hb-ot-face.hh"
+#include "hb-ot-cmap-table.hh"
+#include "hb-ot-hmtx-table.hh"
+#include "hb-ot-kern-table.hh"
 #include "hb-ot-shaper-arabic-table.hh"
 #include "hb-ot-shaper-indic.hh"
 #include "hb-ot-shaper-indic-machine.hh"
@@ -128,4 +133,34 @@ hbx_syllables (int machine, const uint8_t *categories, const uint32_t *lengths, 
     categories += lengths[i];
   }
   hb_buffer_destroy (b);
+}
+
+// The glyph of every character, 0 for none.
+DOOR void
+hbx_nominal_glyphs (hb_font_t *font, uint32_t *out)
+{
+  for (hb_codepoint_t c = 0; c < 0x110000; c++)
+    if (!hb_font_get_nominal_glyph (font, c, &out[c])) out[c] = 0;
+}
+
+// Advance and left side bearing of the first `count` glyphs, as the tables have them.
+DOOR void
+hbx_metrics (hb_font_t *font, unsigned count, int32_t *out)
+{
+  const auto &hmtx = *font->face->table.hmtx;
+  for (unsigned g = 0; g < count; g++)
+  {
+    int lsb;
+    hmtx.get_leading_bearing_without_var_unscaled (g, &lsb);
+    *out++ = hmtx.get_advance_without_var_unscaled (g);
+    *out++ = lsb;
+  }
+}
+
+// What horizontal kerning without GPOS says about pairs of glyphs.
+DOOR void
+hbx_kerning (hb_font_t *font, const uint32_t *pairs, unsigned count, int32_t *out)
+{
+  for (unsigned i = 0; i < count; i++)
+    out[i] = font->face->table.kern->table->get_h_kerning (pairs[2 * i], pairs[2 * i + 1]);
 }

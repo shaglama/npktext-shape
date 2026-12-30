@@ -1,0 +1,202 @@
+mod:wp09_metrics;
+
+// Each case is a font file, with what to say about it and the index of the face.
+//   0: the glyph of every character in 32 bits.
+//   1: the numbers of static_metrics, and the advance and the left side bearing of every glyph, all in 32 bits.
+//   2: all names up to number 500: for each the length in 32 bits and the text.
+//   3: for the pairs of 32-bit numbers behind the font file, whose length is the third number of the case, what variation_glyph says.
+//   4: the same for what `kern` adds between two glyphs, with only the horizontal subtables that aren't crosswise and have
+//   the format that the fourth number of the case names.
+// The first number of the answer is the count of glyphs, or -1 for a font that doesn't open.
+use "../src/sfnt/directory_woff.npk".*;
+use "../src/sfnt/metrics_cmap.npk".*;
+use "../src/session/sfnt_cursor.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+
+func:put = NIL(uint8[]:out, int64:at, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { out[at + i] = (v >> (8i64 * i)) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+
+func:word = int64(fixed uint8[]:b, int64:at) never fails {
+    pass ((b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64));
+};
+
+func:characters = NIL(ShapeSession->:s, FaceId:id, int64:glyphs) never fails {
+    buffer:out = buffer_new(4456448i64);
+    int64:p = raw face_place(s, id);
+    FaceSlot:f = s.faces[p];
+    fixed uint8[]:cmap = raw table_in(raw face_file(s, p), f.t.cmap);
+    int64:c = 0i64;
+    while (c < 1114112i64) decreases (1114112i64 - c) { drop put(out[0i64...4456448i64], c * 4i64, raw cmap_glyph(cmap, f.cmap, f.glyphs, c)); c = c + 1i64; }
+    drop answer(glyphs, 0i64, 0i64, 0i64, out[0i64...4456448i64]);
+    pass NIL;
+};
+
+func:metrics = NIL(ShapeSession->:s, FaceId:id) never fails {
+    int64:p = raw face_place(s, id);
+    FaceSlot:f = s.faces[p];
+    fixed uint8[]:file = raw face_file(s, p);
+    fixed uint8[]:hmtx = raw table_in(file, f.t.hmtx);
+    fixed uint8[]:hhea = raw table_in(file, f.t.hhea);
+    FontMetrics:m = raw static_metrics(raw table_in(file, f.t.os2), hhea, raw table_in(file, f.t.post), raw table_in(file, f.t.head), f.units_per_em);
+    HmtxShape:h = raw hmtx_shape(hhea, hmtx, f.glyphs, f.units_per_em);
+    int64:n = 56i64 + f.glyphs * 8i64;
+    buffer:out = buffer_new(n);
+    int64[14]:all = [m.units_per_em => int64, m.ascender => int64, m.descender => int64, m.line_gap => int64, m.x_height => int64, m.cap_height => int64,
+                     m.underline_offset => int64, m.underline_size => int64, m.strikeout_offset => int64, m.strikeout_size => int64, m.weight_class => int64,
+                     m.width_class => int64, is (m.italic) : 1i64 : 0i64, is (m.monospace) : 1i64 : 0i64];
+    int64:i = 0i64;
+    while (i < 14i64) decreases (14i64 - i) { drop put(out[0i64...n], i * 4i64, all[i]); i = i + 1i64; }
+    int64:g = 0i64;
+    while (g < f.glyphs) decreases (f.glyphs - g) {
+        drop put(out[0i64...n], 56i64 + g * 8i64, raw h_advance(hmtx, h, g));
+        drop put(out[0i64...n], 60i64 + g * 8i64, raw left_bearing(hmtx, h, g));
+        g = g + 1i64;
+    }
+    drop answer(f.glyphs, 0i64, 0i64, 0i64, out[0i64...n]);
+    pass NIL;
+};
+
+func:names = NIL(ShapeSession->:s, FaceId:id, int64:glyphs) never fails {
+    buffer:out = buffer_new(1000000i64);
+    buffer:text = buffer_new(200000i64);
+    int64:n = 0i64;
+    uint16:k = 0u16;
+    while (k < 500u16) decreases ((500u16 - k) => int64) {
+        int64:len = (face_name(s, id, k, text[0i64...200000i64])) ?| 0i64;
+        int64:less = (face_name(s, id, k, text[0i64...(is (len > 0i64) : (len - 1i64) : 0i64)])) ?| 0i64;
+        if ((len > 200000i64) || (len != less) || (n + len + 4i64 > 1000000i64)) { break; }
+        drop put(out[0i64...1000000i64], n, len);
+        n = n + 4i64;
+        int64:i = 0i64;
+        while (i < len) decreases (len - i) { out[n + i] = text[i]; i = i + 1i64; }
+        n = n + len;
+        k = k + 1u16;
+    }
+    drop answer(glyphs, 0i64, 0i64, 0i64, out[0i64...n]);
+    pass NIL;
+};
+
+func:selected = NIL(ShapeSession->:s, FaceId:id, int64:glyphs, fixed uint8[]:pairs) never fails {
+    int64:n = pairs.len / 8i64;
+    buffer:out = buffer_new(n * 4i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:g = (variation_glyph(s, id, (raw word(pairs, i * 8i64)) =>! uint32, (raw word(pairs, i * 8i64 + 4i64)) =>! uint32)) ?| 0u32;
+        drop put(out[0i64...n * 4i64], i * 4i64, g => int64);
+        i = i + 1i64;
+    }
+    drop answer(glyphs, 0i64, 0i64, 0i64, out[0i64...n * 4i64]);
+    pass NIL;
+};
+
+func:kerned = NIL(ShapeSession->:s, FaceId:id, int64:glyphs, int64:format, fixed uint8[]:pairs) never fails {
+    int64:p = raw face_place(s, id);
+    TableRange:r = s.faces[p].t.kern;
+    fixed uint8[]:kern = raw table_in(raw face_file(s, p), r);
+    int64:n = pairs.len / 8i64;
+    buffer:out = buffer_new(n * 4i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:v = 0i64;
+        KernPart:part = raw first_kern(kern);
+        while (part.format >= 0i64) decreases (kern.len + 1i64 - part.at) {
+            if ((part.format == format) && part.horizontal && !part.crosswise && !part.varying) { v = v + (raw kern_value(kern, part, raw word(pairs, i * 8i64), raw word(pairs, i * 8i64 + 4i64))); }
+            part = raw next_kern(kern, part);
+        }
+        drop put(out[0i64...n * 4i64], i * 4i64, v);
+        i = i + 1i64;
+    }
+    drop answer(glyphs, 0i64, 0i64, 0i64, out[0i64...n * 4i64]);
+    pass NIL;
+};
+
+func:one = NIL(fixed uint8[]:file, Case:c) never fails {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    int64:n = is (c.n[2i64] > 0i64) : c.n[2i64] : (c.to - c.from);
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = file[c.from + i]; i = i + 1i64; }
+    FaceId:id = (face_open(@s, move(own), c.n[1i64] =>! int32)) ?| NO_FACE;
+    if (id.i == 0i64) { drop answer(-1i64, 0i64, 0i64, 0i64, file[0i64...0i64]); pass NIL; }
+    int64:glyphs = s.faces[raw face_place(@s, id)].glyphs;
+    if (c.n[0i64] == 0i64) { drop characters(@s, id, glyphs); }
+    if (c.n[0i64] == 1i64) { drop metrics(@s, id); }
+    if (c.n[0i64] == 2i64) { drop names(@s, id, glyphs); }
+    if (c.n[0i64] == 3i64) { drop selected(@s, id, glyphs, file[(c.from + n)...c.to]); }
+    if (c.n[0i64] == 4i64) { drop kerned(@s, id, glyphs, c.n[3i64], file[(c.from + n)...c.to]); }
+    pass NIL;
+};
+
+// --- For NIKOS: any table, any choice, any glyph ----------------------------
+
+fixed int64:SOME = 1000i64;
+
+func:some_int = int64(int64:n) never fails { pass (raw veil_int(n, -10i64, 5000000000i64)); };
+
+func:metrics_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    HmtxShape:h = raw hmtx_shape(t[0i64...SOME], t[0i64...SOME], raw veil_int(9i64, 1i64, 65535i64), 1000i64);
+    int64:v = (raw h_advance(t[0i64...SOME], h, raw some_int(3i64))) + (raw left_bearing(t[0i64...SOME], h, raw some_int(3i64)));
+    FontMetrics:m = raw static_metrics(t[0i64...SOME], t[0i64...SOME], t[0i64...SOME], t[0i64...SOME], 1000i64);
+    KernPart:k = raw first_kern(t[0i64...SOME]);
+    k = raw next_kern(t[0i64...SOME], k);
+    v = v + (raw kern_value(t[0i64...SOME], k, raw some_int(3i64), raw some_int(5i64))) + (m.ascender => int64);
+    if (v == 77i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:names_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    buffer:out = buffer_new(300i64);
+    if ((raw name_text(t[0i64...SOME], raw some_int(3i64), out[0i64...300i64])) == 77i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:cmap_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    CmapChoice:c = raw choose_cmap(t[0i64...SOME], t[0i64...SOME]);
+    int64:g = (raw cmap_glyph(t[0i64...SOME], c, 500i64, raw some_int(65i64))) + (raw selected_glyph(t[0i64...SOME], c, 500i64, raw some_int(65i64), raw some_int(66i64)));
+    if (g == 77i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        drop one(file.bytes[0i64...file.bytes.len], c);
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
