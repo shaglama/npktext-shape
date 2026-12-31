@@ -511,21 +511,15 @@ pub func:find_picture = EmbeddedBitmap(fixed uint8[]:cblc, fixed uint8[]:cbdt, f
 
 // --- For consumers ---------------------------------------------------------
 
-func:paint_with = int64(ShapeSession->:s, PaintWork->:w, int64:font, int64:glyph, int64:palette, ColorPaintCmd[]:out) never fails {
-    int64:i = s.fonts[font].face;
-    FaceTables:t = s.faces[i].t;
-    fixed uint8[]:file = raw face_file(s, i);
-    pass (raw paint_commands(w, raw table_in(file, t.colr), raw table_in(file, t.cpal), palette, s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph, out));
-};
-
 // How a glyph with colours is painted. Says how many commands that takes, and writes as many as there is room for. 0 is a glyph without paint.
 pub func:glyph_paint = int64(ShapeSession->:s, FontId:font, uint32:glyph, uint16:palette, ColorPaintCmd[]:out) {
     int64:k = raw font_place(s, font);
     if (k == 0i64) { fail ShapeStaleHandle; }
-    PaintWork:w = raw lend_paint_work(s);
-    int64:n = raw paint_with(s, @w, k, glyph => int64, palette => int64, out);
-    drop return_paint_work(s, move(w));
-    pass n;
+    int64:i = s.fonts[k].face;
+    FaceTables:t = s.faces[i].t;
+    int64:at = s.faces[i].file;
+    int64:n = s.files[at].len;
+    pass (raw paint_commands(@s.paint_work, raw table_in(s.files[at][0i64...n], t.colr), raw table_in(s.files[at][0i64...n], t.cpal), palette => int64, s.fonts[k].coords[0i64...s.fonts[k].coords.count], glyph => int64, out));
 };
 
 // Where the colours of a glyph come from. When a font has several, the first of this order is the one to use.

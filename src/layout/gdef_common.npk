@@ -423,12 +423,11 @@ pub func:carets_in = int64(GlyfWork->:w, fixed uint8[]:t, fixed uint8[]:glyf, fi
     pass n;
 };
 
-func:carets_of = int64(ShapeSession->:s, GlyfWork->:w, int64:font, FaceSlot->:f, int64:glyph, int32[]:out) never fails {
-    fixed uint8[]:file = raw face_file(s, s.fonts[font].face);
+func:carets_of = int64(GlyfWork->:w, fixed uint8[]:file, fixed int32[]:coords, FaceSlot->:f, int64:glyph, int32[]:out) never fails {
     fixed uint8[]:hmtx = raw table_in(file, f.t.hmtx);
     pass (raw carets_in(w, raw table_in(file, f.t.gdef), raw table_in(file, f.t.glyf), raw table_in(file, f.t.loca), (raw u16_at(raw table_in(file, f.t.head), 50i64)) != 0i64,
                         raw table_in(file, f.t.gvar), hmtx, raw hmtx_shape(raw table_in(file, f.t.hhea), hmtx, f.glyphs, f.units_per_em), f.glyphs, f.units_per_em,
-                        s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph, out));
+                        coords, glyph, out));
 };
 
 // Where a cursor can stand inside of a ligature, in font units from its left side, the same for both directions. Writes all places when there is room, and says
@@ -437,8 +436,7 @@ pub func:lig_carets = int64(ShapeSession->:s, FontId:font, uint32:glyph, Directi
     int64:k = raw font_place(s, font);
     if (k == 0i64) { fail ShapeStaleHandle; }
     FaceSlot:f = s.faces[s.fonts[k].face];
-    GlyfWork:w = raw lend_glyf_work(s);
-    int64:n = raw carets_of(s, @w, k, @f, glyph => int64, out);
-    drop return_glyf_work(s, move(w));
-    pass n;
+    int64:at = f.file;
+    int64:n = s.files[at].len;
+    pass (raw carets_of(@s.glyf_work, s.files[at][0i64...n], s.fonts[k].coords[0i64...s.fonts[k].coords.count], @f, glyph => int64, out));
 };

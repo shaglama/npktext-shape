@@ -668,10 +668,9 @@ pub func:glyph_h_advance = int32(ShapeSession->:s, FontId:font, uint32:glyph) {
     if (k == 0i64) { fail ShapeStaleHandle; }
     int64:i = s.fonts[k].face;
     FaceSlot:f = s.faces[i];
-    GlyfWork:w = raw lend_glyf_work(s);
-    fixed uint8[]:file = raw face_file(s, i);
-    HmtxShape:m = raw hmtx_shape(raw table_in(file, f.t.hhea), raw table_in(file, f.t.hmtx), f.glyphs, f.units_per_em);
-    int64:v = raw varied_advance(@w, file, @f, m, s.fonts[k].coords[0i64...s.fonts[k].coords.count], glyph => int64);
-    drop return_glyf_work(s, move(w));
+    int64:at = f.file;
+    int64:n = s.files[at].len;
+    HmtxShape:m = raw hmtx_shape(raw table_in(s.files[at][0i64...n], f.t.hhea), raw table_in(s.files[at][0i64...n], f.t.hmtx), f.glyphs, f.units_per_em);
+    int64:v = raw varied_advance(@s.glyf_work, s.files[at][0i64...n], @f, m, s.fonts[k].coords[0i64...s.fonts[k].coords.count], glyph => int64);
     pass (raw saturated(v));
 };

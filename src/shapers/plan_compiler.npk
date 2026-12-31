@@ -314,15 +314,18 @@ fixed int64:MOST_LAYOUTS = 64i64;
 // The place of what is known of a face. `i` is the place of the face.
 pub func:layout_of = int64(ShapeSession->:s, int64:i, FaceSlot->:f) never fails {
     int64:oldest = 0i64;
+    int64:free = -1i64;                 // the place of a face that was closed
     int64:k = 0i64;
     while (k < s.layouts.count) decreases (s.layouts.count - k) {
         if (s.layouts[k].face.i == f.id.i) { s.layouts[k].used = s.clock; pass k; }
+        if (s.layouts[k].face.i == 0i64) { free = k; }
         if (s.layouts[k].used < s.layouts[oldest].used) { oldest = k; }
         k = k + 1i64;
     }
-    if (s.layouts.count >= MOST_LAYOUTS) { discard(raw list_swap_remove(@s.layouts, oldest)); }
+    if ((free < 0i64) && (s.layouts.count >= MOST_LAYOUTS)) { free = oldest; }
     FaceLayout:l = raw read_layout(raw face_file(s, i), f);
     l.used = s.clock;
+    if (free >= 0i64) { s.layouts[free] = move(l); pass free; }
     drop list_push(@s.layouts, move(l));
     pass (s.layouts.count - 1i64);
 };
@@ -351,6 +354,7 @@ pub func:plan_of = int64(ShapeSession->:s, int64:font, int64:i, FaceSlot->:f, in
     int64:pos = s.fonts[font].pos_variation;
     FontId:own = is (s.layouts[layout].varying) : s.fonts[font].id : NO_FONT;
     int64:oldest = 0i64;
+    int64:free = -1i64;
     int64:k = 0i64;
     while (k < s.plans.count) decreases (s.plans.count - k) {
         if ((s.plans[k].face.i == f.id.i) && (s.plans[k].dir == props.dir) && (s.plans[k].script == props.script) && (s.plans[k].languages[0i64] == props.languages[0i64]) &&
@@ -358,12 +362,14 @@ pub func:plan_of = int64(ShapeSession->:s, int64:font, int64:i, FaceSlot->:f, in
             (s.plans[k].sub_variation == sub) && (s.plans[k].pos_variation == pos) && (s.plans[k].font.i == own.i)) {
             if (raw same_asked(s, k, asked)) { s.plans[k].used = s.clock; pass k; }
         }
+        if (s.plans[k].face.i == 0i64) { free = k; }
         if (s.plans[k].used < s.plans[oldest].used) { oldest = k; }
         k = k + 1i64;
     }
-    if ((s.plans.count >= s.lim.max_plans) && (s.plans.count > 0i64)) { discard(raw list_swap_remove(@s.plans, oldest)); }
+    if ((free < 0i64) && (s.plans.count >= s.lim.max_plans) && (s.plans.count > 0i64)) { free = oldest; }
     ShapePlan:p = raw new_plan(s, font, i, f, layout, props, asked, sub, pos, own);
     p.used = s.clock;
+    if (free >= 0i64) { s.plans[free] = move(p); pass free; }
     drop list_push(@s.plans, move(p));
     pass (s.plans.count - 1i64);
 };

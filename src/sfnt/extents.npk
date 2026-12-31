@@ -81,10 +81,9 @@ pub func:glyph_box = GlyphBox(GlyfWork->:w, CffWork->:c, fixed uint8[]:file, Fac
 
 // --- For consumers ---------------------------------------------------------
 
-func:box_of = GlyphBox(ShapeSession->:s, GlyfWork->:w, CffWork->:c, int64:font, FaceSlot->:f, int64:glyph) never fails {
-    fixed uint8[]:file = raw face_file(s, s.fonts[font].face);
+func:box_of = GlyphBox(GlyfWork->:w, CffWork->:c, fixed uint8[]:file, fixed int32[]:coords, FaceSlot->:f, int64:glyph) never fails {
     HmtxShape:m = raw hmtx_shape(raw table_in(file, f.t.hhea), raw table_in(file, f.t.hmtx), f.glyphs, f.units_per_em);
-    pass (raw glyph_box(w, c, file, f, m, s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph));
+    pass (raw glyph_box(w, c, file, f, m, coords, glyph));
 };
 
 // The box around a glyph's outline, in font units with y upwards. All 0 for a glyph without an outline.
@@ -92,10 +91,8 @@ pub func:glyph_extents = GlyphExtents(ShapeSession->:s, FontId:font, uint32:glyp
     int64:k = raw font_place(s, font);
     if (k == 0i64) { fail ShapeStaleHandle; }
     FaceSlot:f = s.faces[s.fonts[k].face];
-    GlyfWork:w = raw lend_glyf_work(s);
-    CffWork:c = raw lend_cff_work(s);
-    GlyphBox:b = raw box_of(s, @w, @c, k, @f, glyph => int64);
-    drop return_glyf_work(s, move(w));
-    drop return_cff_work(s, move(c));
+    int64:at = f.file;
+    int64:n = s.files[at].len;
+    GlyphBox:b = raw box_of(@s.glyf_work, @s.cff_work, s.files[at][0i64...n], s.fonts[k].coords[0i64...s.fonts[k].coords.count], @f, glyph => int64);
     pass GlyphExtents{ x_min: raw saturated(b.left), y_min: raw saturated(b.bottom), x_max: raw saturated(b.right), y_max: raw saturated(b.top) };
 };

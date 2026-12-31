@@ -60,9 +60,9 @@ pub struct:ShapeSession = {
     List<FontSlot>:fonts;
     sealed int64:free_face;
     sealed int64:free_font;
-    sealed List<GlyfWork>:glyf_works;   // one, unless it is lent
-    sealed List<CffWork>:cff_works;
-    sealed List<PaintWork>:paint_works;
+    GlyfWork:glyf_work;                 // memory for whoever reads a glyph
+    CffWork:cff_work;
+    PaintWork:paint_work;
     List<TextWork>:texts;       // one, with the glyphs of the last run
     List<ShapePlan>:plans;
     List<FaceLayout>:layouts;
@@ -95,8 +95,7 @@ pub func:session_init = ShapeSession(ShapeLimits:lim) never fails {
     l.max_faces = raw bounded(lim.max_faces, SLOTS - 1i64);
     ShapeSession:s = ShapeSession{ lim: l, held: 0i64, open_faces: 0i64, files: raw list_init::<buffer>(4i64), users: raw list_init::<int64>(4i64),
                                    faces: raw list_init::<FaceSlot>(4i64), fonts: raw list_init::<FontSlot>(4i64), free_face: 0i64, free_font: 0i64,
-                                   glyf_works: raw list_init::<GlyfWork>(1i64), cff_works: raw list_init::<CffWork>(1i64),
-                                   paint_works: raw list_init::<PaintWork>(1i64), texts: raw list_init::<TextWork>(1i64),
+                                   glyf_work: raw glyf_work(), cff_work: raw cff_work(), paint_work: raw paint_work(), texts: raw list_init::<TextWork>(1i64),
                                    plans: raw list_init::<ShapePlan>(4i64), layouts: raw list_init::<FaceLayout>(4i64), clock: 0i64 };
     drop list_push(@s.files, buffer_new(0i64));
     drop list_push(@s.users, 0i64);
@@ -105,42 +104,12 @@ pub func:session_init = ShapeSession(ShapeLimits:lim) never fails {
     pass s;
 };
 
-// --- Memory ----------------------------------------------------------------
-
-// Takes the memory for outlines out of the session. Who has it gives it back.
-pub func:lend_glyf_work = GlyfWork(ShapeSession->:s) never fails {
-    if (s.glyf_works.count == 0i64) { pass (raw glyf_work()); }
-    pass (raw list_swap_remove(@s.glyf_works, 0i64));
-};
-pub func:return_glyf_work = NIL(ShapeSession->:s, move GlyfWork:w) never fails {
-    if (s.glyf_works.count == 0i64) { drop list_push(@s.glyf_works, move(w)); }
-    pass NIL;
-};
-
-pub func:lend_cff_work = CffWork(ShapeSession->:s) never fails {
-    if (s.cff_works.count == 0i64) { pass (raw cff_work()); }
-    pass (raw list_swap_remove(@s.cff_works, 0i64));
-};
-pub func:return_cff_work = NIL(ShapeSession->:s, move CffWork:w) never fails {
-    if (s.cff_works.count == 0i64) { drop list_push(@s.cff_works, move(w)); }
-    pass NIL;
-};
-
-pub func:lend_paint_work = PaintWork(ShapeSession->:s) never fails {
-    if (s.paint_works.count == 0i64) { pass (raw paint_work()); }
-    pass (raw list_swap_remove(@s.paint_works, 0i64));
-};
-pub func:return_paint_work = NIL(ShapeSession->:s, move PaintWork:w) never fails {
-    if (s.paint_works.count == 0i64) { drop list_push(@s.paint_works, move(w)); }
-    pass NIL;
-};
-
-// Forgets what was kept for shaping with a face.
+// Forgets what was kept for shaping with a face: its places are the next ones to be used again.
 func:forget_layout = NIL(ShapeSession->:s, FaceId:id) never fails {
     int64:i = s.plans.count;
-    while (i > 0i64) decreases i { i = i - 1i64; if (s.plans[i].face.i == id.i) { discard(raw list_swap_remove(@s.plans, i)); } }
+    while (i > 0i64) decreases i { i = i - 1i64; if (s.plans[i].face.i == id.i) { s.plans[i].face = NO_FACE; } }
     i = s.layouts.count;
-    while (i > 0i64) decreases i { i = i - 1i64; if (s.layouts[i].face.i == id.i) { discard(raw list_swap_remove(@s.layouts, i)); } }
+    while (i > 0i64) decreases i { i = i - 1i64; if (s.layouts[i].face.i == id.i) { s.layouts[i].face = NO_FACE; } }
     pass NIL;
 };
 

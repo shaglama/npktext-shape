@@ -530,21 +530,20 @@ pub func:cff_outline = int64(CffWork->:w, fixed uint8[]:t, CffFont:f, fixed int3
 
 // --- For consumers ---------------------------------------------------------
 
-func:draw_glyf = int64(ShapeSession->:s, GlyfWork->:w, int64:font, FaceSlot->:f, int64:glyph, OutlineCmd[]:out) never fails {
-    fixed uint8[]:file = raw face_file(s, s.fonts[font].face);
+func:draw_glyf = int64(GlyfWork->:w, fixed uint8[]:file, fixed int32[]:coords, FaceSlot->:f, int64:glyph, OutlineCmd[]:out) never fails {
     fixed uint8[]:hmtx = raw table_in(file, f.t.hmtx);
     HmtxShape:m = raw hmtx_shape(raw table_in(file, f.t.hhea), hmtx, f.glyphs, f.units_per_em);
     bool:long = ((raw u16_at(raw table_in(file, f.t.head), 50i64)) != 0i64);
     if (!(raw load_glyph(w, raw table_in(file, f.t.glyf), raw table_in(file, f.t.loca), long, raw table_in(file, f.t.gvar), hmtx, m, f.glyphs, f.units_per_em,
-                         s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph))) { pass 0i64; }
+                         coords, glyph))) { pass 0i64; }
     pass (raw write_outline(w, out));
 };
 
-func:draw_cff = int64(ShapeSession->:s, CffWork->:w, int64:font, FaceSlot->:f, int64:glyph, OutlineCmd[]:out) never fails {
+func:draw_cff = int64(CffWork->:w, fixed uint8[]:file, fixed int32[]:coords, FaceSlot->:f, int64:glyph, OutlineCmd[]:out) never fails {
     bool:second = (f.t.cff2.len > 0i64);
-    fixed uint8[]:t = raw table_in(raw face_file(s, s.fonts[font].face), is (second) : f.t.cff2 : f.t.cff);
+    fixed uint8[]:t = raw table_in(file, is (second) : f.t.cff2 : f.t.cff);
     CffFont:c = raw cff_font(t, second);
-    pass (raw cff_outline(w, t, c, s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph, out));
+    pass (raw cff_outline(w, t, c, coords, glyph, out));
 };
 
 // The outline of a glyph, in 1/64 of a font unit. Says how many commands it has, and writes as many as there is room for. 0 is a glyph without an
@@ -554,14 +553,8 @@ pub func:glyph_outline = int64(ShapeSession->:s, FontId:font, uint32:glyph, Outl
     if (k == 0i64) { fail ShapeStaleHandle; }
     FaceSlot:f = s.faces[s.fonts[k].face];
     if ((glyph => int64) >= f.glyphs) { pass 0i64; }
-    if (f.t.glyf.len > 0i64) {
-        GlyfWork:w = raw lend_glyf_work(s);
-        int64:n = raw draw_glyf(s, @w, k, @f, glyph => int64, out);
-        drop return_glyf_work(s, move(w));
-        pass n;
-    }
-    CffWork:w = raw lend_cff_work(s);
-    int64:n = raw draw_cff(s, @w, k, @f, glyph => int64, out);
-    drop return_cff_work(s, move(w));
-    pass n;
+    int64:at = f.file;
+    int64:n = s.files[at].len;
+    if (f.t.glyf.len > 0i64) { pass (raw draw_glyf(@s.glyf_work, s.files[at][0i64...n], s.fonts[k].coords[0i64...s.fonts[k].coords.count], @f, glyph => int64, out)); }
+    pass (raw draw_cff(@s.cff_work, s.files[at][0i64...n], s.fonts[k].coords[0i64...s.fonts[k].coords.count], @f, glyph => int64, out));
 };
