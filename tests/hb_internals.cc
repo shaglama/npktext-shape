@@ -12,6 +12,9 @@
 #include "hb-ot-kern-table.hh"
 #include "OT/glyf/glyf.hh"
 #include "hb-ot-map.hh"
+#include "hb-ot-shape.hh"
+#include "hb-ot-shaper.hh"
+#include "hb-ot-shape-normalize.hh"
 #include "hb-ot-layout-gdef-table.hh"
 #include "hb-ot-layout-gsub-table.hh"
 #include "hb-ot-layout-gpos-table.hh"
@@ -502,4 +505,89 @@ hbx_lookups (hb_font_t *font, unsigned table, const uint32_t *in, unsigned words
     in = g + 5 * n;
   }
   return w.used;
+}
+
+// Normalizes texts as a shaper wants it. A text begins with the number of its characters, the shaper as in Shaper of normalize.npk, whether the font places
+// marks, the cluster level and the flags of the buffer; then there are a character and a cluster for each. Writes for a text whether the buffer is good, its length and for
+// each character itself, cluster, mask, glyph and what Unicode says about it.
+DOOR unsigned
+hbx_normalize (hb_font_t *font, const uint32_t *in, unsigned words, uint32_t *out, unsigned most)
+{
+  static const hb_ot_shaper_t *shapers[] = {
+    &_hb_ot_shaper_default, &_hb_ot_shaper_hangul, &_hb_ot_shaper_hebrew, &_hb_ot_shaper_arabic, &_hb_ot_shaper_indic, &_hb_ot_shaper_khmer,
+    &_hb_ot_shaper_myanmar, &_hb_ot_shaper_myanmar_zawgyi, &_hb_ot_shaper_thai, &_hb_ot_shaper_use};
+  words_t w = {out, 0, most};
+  const uint32_t *stop = in + words;
+  while (in < stop)
+  {
+    unsigned n = in[0];
+    hb_ot_shape_plan_t plan;
+    plan.map.init ();
+    plan.shaper = shapers[in[1]];
+    plan.has_gpos_mark = in[2];
+    plan.data = nullptr;
+    hb_buffer_t *b = hb_buffer_create ();
+    b->cluster_level = (hb_buffer_cluster_level_t) in[3];
+    b->flags = (hb_buffer_flags_t) (in[4] & 4 ? HB_BUFFER_FLAG_PRODUCE_UNSAFE_TO_CONCAT : 0);
+    in += 5;
+    for (unsigned i = 0; i < n; i++, in += 2) b->add (in[0], in[1]);
+    b->enter ();
+    _hb_buffer_allocate_unicode_vars (b);
+    HB_BUFFER_XALLOCATE_VAR (b, allocate_var, var1.u32);
+    for (unsigned i = 0; i < n; i++) _hb_glyph_info_set_unicode_props (&b->info[i], b);
+    _hb_ot_shape_normalize (&plan, b, font);
+    w.put (b->successful);
+    w.put (b->len);
+    for (unsigned i = 0; i < b->len; i++)
+    {
+      const hb_glyph_info_t &o = b->info[i];
+      for (uint32_t v : {o.codepoint, o.cluster, o.mask, o.var1.u32, o.var2.u32 & 0xFFFFu}) w.put (v);
+    }
+    hb_buffer_destroy (b);
+    plan.shaper = shapers[0];           // the others would throw data away that isn't there
+  }
+  return w.used;
+}
+
+// Shapes texts. A text begins with ten numbers: its bytes, the run in it from one byte to another, whether it runs from right to left, the script, the tag of a language
+// system or 0, the cluster level, the flags as in buffer_types.npk, the features that are asked for, and 0. For each feature there are its tag, its value and from where to
+// where it holds; then come the bytes, up to a multiple of four. Writes for a text whether the buffer is good, its length and for each glyph its number, cluster, flags,
+// advance and both offsets.
+DOOR unsigned
+hbx_shape (hb_font_t *font, const uint32_t *in, unsigned words, uint32_t *out, unsigned most)
+{
+  words_t w = {out, 0, most};
+  const uint32_t *stop = in + words;
+  while (in < stop)
+  {
+    hb_buffer_t *b = hb_buffer_create ();
+    hb_segment_properties_t props = HB_SEGMENT_PROPERTIES_DEFAULT;
+    props.direction = in[3] ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+    props.script = (hb_script_t) in[4];
+    props.language = in[5] ? hb_ot_tag_to_language (in[5]) : HB_LANGUAGE_INVALID;
+    hb_buffer_set_segment_properties (b, &props);
+    hb_buffer_set_cluster_level (b, (hb_buffer_cluster_level_t) in[6]);
+    hb_buffer_set_flags (b, (hb_buffer_flags_t) ((in[7] & 1 ? HB_BUFFER_FLAG_PRESERVE_DEFAULT_IGNORABLES : 0) | (in[7] & 2 ? HB_BUFFER_FLAG_REMOVE_DEFAULT_IGNORABLES : 0)
+                                               | (in[7] & 4 ? HB_BUFFER_FLAG_PRODUCE_UNSAFE_TO_CONCAT : 0)));
+    unsigned count = in[8];
+    const hb_feature_t *features = (const hb_feature_t *) (in + 10);
+    const char *text = (const char *) (in + 10 + 4 * count);
+    hb_buffer_add_utf8 (b, text, in[0], in[1], in[2] - in[1]);
+    const char *shapers[] = {"ot", nullptr};
+    w.put (hb_shape_full (font, b, features, count, shapers) && b->successful);
+    w.put (b->len);
+    for (unsigned i = 0; i < b->len; i++)
+      for (uint32_t v : {b->info[i].codepoint, b->info[i].cluster, b->info[i].mask, (uint32_t) b->pos[i].x_advance, (uint32_t) b->pos[i].x_offset, (uint32_t) b->pos[i].y_offset})
+        w.put (v);
+    in += 10 + 4 * count + (in[0] + 3) / 4;
+    hb_buffer_destroy (b);
+  }
+  return w.used;
+}
+
+// The same many times, to see how long it takes.
+DOOR void
+hbx_shape_often (hb_font_t *font, const uint32_t *in, unsigned words, uint32_t *out, unsigned most, unsigned times)
+{
+  while (times--) hbx_shape (font, in, words, out, most);
 }

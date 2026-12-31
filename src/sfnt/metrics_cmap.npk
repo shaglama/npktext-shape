@@ -213,7 +213,7 @@ func:kern_class = int64(fixed uint8[]:kern, int64:at, int64:glyph) never fails {
     pass (raw u16_at(kern, at + 4i64 + i * 2i64));
 };
 
-// What a subtable adds between two glyphs. Formats 0 (pairs) and 2 (classes); the others are state machines of Apple's.
+// What a subtable adds between two glyphs. Formats 0 (pairs), 2 and 3 (classes); format 1 is a state machine of Apple's.
 pub func:kern_value = int64(fixed uint8[]:kern, KernPart:p, int64:left, int64:right) never fails {
     if (p.format == 0i64) {
         int64:at = p.body + 8i64;
@@ -227,6 +227,18 @@ pub func:kern_value = int64(fixed uint8[]:kern, KernPart:p, int64:left, int64:ri
             if (v < key) { lo = mid + 1i64; } else { hi = mid; }
         }
         pass 0i64;
+    }
+    if (p.format == 3i64) {             // classes too, and few values
+        int64:glyphs = raw u16_at(kern, p.body);
+        int64:count = raw u8_at(kern, p.body + 2i64);
+        int64:lefts = raw u8_at(kern, p.body + 3i64);
+        int64:rights = raw u8_at(kern, p.body + 4i64);
+        int64:classes = p.body + 6i64 + count * 2i64;
+        int64:a = is (left < glyphs) : (raw u8_at(kern, classes + left)) : 0i64;
+        int64:c = is (right < glyphs) : (raw u8_at(kern, classes + glyphs + right)) : 0i64;
+        if ((a >= lefts) || (c >= rights)) { pass 0i64; }
+        int64:i = raw u8_at(kern, classes + 2i64 * glyphs + a * rights + c);
+        pass (is (i < count) : (raw i16_at(kern, p.body + 6i64 + i * 2i64)) : 0i64);
     }
     if (p.format != 2i64) { pass 0i64; }
     int64:values = raw u16_at(kern, p.body + 6i64);
@@ -365,7 +377,7 @@ func:old_arabic_code = int64(int64:from, int64:to, int64:c) never fails {
 };
 
 // The glyph of a character, 0 for none. A glyph that the font hasn't is none.
-pub func:cmap_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:glyphs, int64:c) never fails {
+pub func:cmap_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:c) never fails {
     if ((choice.at <= 0i64) || (c < 0i64)) { pass 0i64; }
     int64:g = 0i64;
     if (((choice.kind != CmapKind.MacRoman) && (choice.kind != CmapKind.Ascii)) || (c < 128i64)) { g = raw subtable_glyph(cmap, choice.at, c); }
@@ -383,11 +395,11 @@ pub func:cmap_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:glyphs,
             i = i + 1i64;
         }
     }
-    pass (is (g < glyphs) : g : 0i64);
+    pass (is (g < 65536i64) : g : 0i64);
 };
 
 // The glyph of a character with a variation selector behind it, 0 when the font doesn't have the two together, and -1 when it is the character's own glyph.
-pub func:selected_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:glyphs, int64:c, int64:selector) never fails {
+pub func:selected_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:c, int64:selector) never fails {
     int64:t = choice.selectors;
     if (t <= 0i64) { pass 0i64; }
     int64:i = raw find_u24(cmap, t + 10i64, raw u32_at(cmap, t + 6i64), 11i64, selector);
@@ -410,7 +422,7 @@ pub func:selected_glyph = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:gly
     int64:k = raw find_u24(cmap, t + own + 4i64, raw u32_at(cmap, t + own), 5i64, c);
     if (k < 0i64) { pass 0i64; }
     int64:g = raw u16_at(cmap, t + own + 7i64 + k * 5i64);
-    pass (is (g < glyphs) : g : 0i64);
+    pass (is (g < 65536i64) : g : 0i64);
 };
 
 // --- For consumers ---------------------------------------------------------
@@ -421,8 +433,7 @@ pub func:nominal_glyph = uint32(ShapeSession->:s, FaceId:face, uint32:cp) {
     if (i == 0i64) { fail ShapeStaleHandle; }
     TableRange:cmap = s.faces[i].t.cmap;
     CmapChoice:choice = s.faces[i].cmap;
-    int64:glyphs = s.faces[i].glyphs;
-    pass ((raw cmap_glyph(raw table_in(raw face_file(s, i), cmap), choice, glyphs, cp => int64)) =>! uint32);
+    pass ((raw cmap_glyph(raw table_in(raw face_file(s, i), cmap), choice, cp => int64)) =>! uint32);
 };
 
 // The glyph for a character that a variation selector follows, 0 when the font has nothing for the two together.
@@ -431,10 +442,9 @@ pub func:variation_glyph = uint32(ShapeSession->:s, FaceId:face, uint32:cp, uint
     if (i == 0i64) { fail ShapeStaleHandle; }
     TableRange:cmap = s.faces[i].t.cmap;
     CmapChoice:choice = s.faces[i].cmap;
-    int64:glyphs = s.faces[i].glyphs;
     fixed uint8[]:t = raw table_in(raw face_file(s, i), cmap);
-    int64:g = raw selected_glyph(t, choice, glyphs, cp => int64, selector => int64);
-    if (g < 0i64) { g = raw cmap_glyph(t, choice, glyphs, cp => int64); }
+    int64:g = raw selected_glyph(t, choice, cp => int64, selector => int64);
+    if (g < 0i64) { g = raw cmap_glyph(t, choice, cp => int64); }
     pass (g =>! uint32);
 };
 

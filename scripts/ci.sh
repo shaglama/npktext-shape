@@ -62,5 +62,9 @@ step "WP-14 PostScript outlines (AT-SHP-10)" python3 -B tests/wp14_cff.py
 step "WP-15, WP-16 glyphs with colours (AT-SHP-11)" python3 -B tests/wp16_color.py
 step "WP-17, WP-18 what the tables for layout say, next to HarfBuzz (AT-SHP-12)" python3 -B tests/wp18_tables.py
 step "WP-19 to WP-24 the lookups of GSUB and GPOS, next to HarfBuzz's (AT-SHP-13 to 16)" python3 -B tests/wp24_lookups.py
+step "WP-25 composing, decomposing and ordering of marks, next to HarfBuzz's (AT-SHP-17)" python3 -B tests/wp25_normalize.py
+step "WP-26 whole runs of text, next to HarfBuzz's (AT-SHP-18)" python3 -B tests/wp26_shape.py
+step "WP-26 the fast path for plain text, and how long shaping takes (AT-SHP-25)" python3 -B tests/wp26_fast.py
+step "WP-26 the lines of HarfBuzz's own tests, as far as there are shapers for them (AT-SHP-23)" python3 -B tests/harfbuzz_diff_oracle.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

@@ -69,7 +69,9 @@ pub func:find_u16 = int64(fixed uint8[]:t, int64:at, int64:count, int64:size, in
     int64:hi = raw records_there(t, at, count, size);
     while (lo < hi) decreases (hi - lo) {
         int64:mid = (lo + hi - 1i64) >> 1i64;
-        int64:v = raw u16_at(t, at + mid * size);
+        int64:p = at + mid * size;
+        if ((p < 0i64) || (p >= t.len - 1i64)) { pass -1i64; }          // never: these are here, and not in functions of their own, because of the time they take
+        int64:v = ((t[p] => int64) << 8i64) | (t[p + 1i64] => int64);
         if (v == key) { pass mid; }
         if (v < key) { lo = mid + 1i64; } else { hi = mid; }
     }
@@ -82,8 +84,10 @@ pub func:find_range16 = int64(fixed uint8[]:t, int64:at, int64:count, int64:size
     int64:hi = raw records_there(t, at, count, size);
     while (lo < hi) decreases (hi - lo) {
         int64:mid = (lo + hi - 1i64) >> 1i64;
-        if (key < (raw u16_at(t, at + mid * size))) { hi = mid; }
-        else if (key > (raw u16_at(t, at + mid * size + 2i64))) { lo = mid + 1i64; }
+        int64:p = at + mid * size;
+        if ((p < 0i64) || (p >= t.len - 3i64)) { pass -1i64; }
+        if (key < (((t[p] => int64) << 8i64) | (t[p + 1i64] => int64))) { hi = mid; }
+        else if (key > (((t[p + 2i64] => int64) << 8i64) | (t[p + 3i64] => int64))) { lo = mid + 1i64; }
         else { pass mid; }
     }
     pass -1i64;

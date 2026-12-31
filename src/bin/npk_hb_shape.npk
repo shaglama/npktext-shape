@@ -1,0 +1,525 @@
+mod:npk_hb_shape;
+
+// Shapes a text with a font and prints the glyphs, with the options and in the form of HarfBuzz's hb-shape: [glyph=cluster@dx,dy+advance|...]. Glyphs are always
+// numbers. Exit codes: 0 done, 1 something is wrong with the font or the text, 2 usage.
+use "../contracts/arrays.npk".{filled};
+use "../contracts/buffer_types.npk".*;
+use "../session/shape_session.npk".*;
+use "../sfnt/directory_woff.npk".*;
+use "../sfnt/variations.npk".*;
+use "../sfnt/extents.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+use "../shapers/plan_compiler.npk".{native_leftward};
+use "../shapers/shape_run.npk".*;
+use "./files.npk".*;
+
+func:usage = NIL() never fails {
+    drop say(STDERR, "usage: npk_hb_shape [options] FONT TEXT | npk_hb_shape --batch FILE");
+    drop say(STDERR, "  --unicodes=U+0041,U+0301   the characters, instead of TEXT");
+    drop say(STDERR, "  --text-before=T --text-after=T --unicodes-before=U --unicodes-after=U");
+    drop say(STDERR, "  --direction=ltr|rtl  --script=Latn  --language=de");
+    drop say(STDERR, "  --features=smcp,-liga,aalt=2,kern[3:5]=0  --variations=wght=700,wdth=87.5");
+    drop say(STDERR, "  --face-index=N  --font-size=N  --cluster-level=0|1|2|3  --utf8-clusters");
+    drop say(STDERR, "  --preserve-default-ignorables  --remove-default-ignorables  --unsafe-to-concat");
+    drop say(STDERR, "  --no-positions  --no-advances  --no-clusters  --ned  --show-flags  --show-extents");
+    drop say(STDERR, "--batch: each line of the file is FONT;OPTIONS;UNICODES, and has one line in the answer");
+    pass NIL;
+};
+
+struct:Options = {
+    bool:good;                  // else `wrong` is what isn't understood
+    string:wrong;
+    Direction:dir;
+    bool:dir_given;
+    uint32:script;
+    uint32:language;
+    List<Feature>:features;     // from one character of the text to another
+    List<VariationAxisCoord>:coords;
+    int64:face;
+    int64:size;                 // 0: font units
+    ClusterLevel:level;
+    uint32:flags;
+    bool:bytes;                 // clusters are places of bytes, not numbers of characters
+    bool:positions; bool:advances; bool:clusters; bool:show_flags; bool:extents;
+    List<uint8>:before;
+    List<uint8>:text;
+    List<uint8>:after;
+    bool:text_given;
+};
+
+func:no_options = Options() never fails {
+    pass Options{ good: true, wrong: "", dir: Direction.Ltr, dir_given: false, script: 0u32, language: 0u32, features: raw list_init::<Feature>(4i64),
+                  coords: raw list_init::<VariationAxisCoord>(4i64), face: 0i64, size: 0i64, level: ClusterLevel.MonotoneGraphemes, flags: 0u32, bytes: false, positions: true,
+                  advances: true, clusters: true, show_flags: false, extents: false, before: raw list_init::<uint8>(16i64), text: raw list_init::<uint8>(64i64),
+                  after: raw list_init::<uint8>(16i64), text_given: false };
+};
+
+// --- Reading ---------------------------------------------------------------
+
+func:byte_at = uint8(fixed uint8[]:t, int64:i) never fails { pass (is ((i >= 0i64) && (i < t.len)) : t[i] : 0u8); };
+
+// Whether t begins with `name`
+func:begins = bool(fixed uint8[]:t, string:name) never fails {
+    fixed uint8[]:n = string_bytes(name);
+    if (t.len < n.len) { pass false; }
+    int64:i = 0i64;
+    while (i < n.len) decreases (n.len - i) { if (t[i] != n[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+func:is_same = bool(fixed uint8[]:t, string:name) never fails { pass ((t.len == string_bytes(name).len) && (raw begins(t, name))); };
+
+func:text_of = string(fixed uint8[]:t) never fails { pass (string_concat(string_from_bytes(t.ptr, t.len), "")); };
+
+func:find_byte = int64(fixed uint8[]:t, int64:from, uint8:b) never fails {
+    int64:i = from;
+    while (i < t.len) decreases (t.len - i) { if (t[i] == b) { pass i; } i = i + 1i64; }
+    pass t.len;
+};
+
+func:digit = int64(uint8:b, int64:base) never fails {
+    int64:v = -1i64;
+    if ((b >= 48u8) && (b <= 57u8)) { v = (b => int64) - 48i64; }
+    if ((b >= 97u8) && (b <= 102u8)) { v = (b => int64) - 87i64; }
+    if ((b >= 65u8) && (b <= 70u8)) { v = (b => int64) - 55i64; }
+    pass (is (v < base) : v : -1i64);
+};
+
+// A number of up to nine digits, or -1
+func:read_number = int64(fixed uint8[]:t, int64:base) never fails {
+    if ((t.len == 0i64) || (t.len > 9i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        int64:d = raw digit(t[i], base);
+        if (d < 0i64) { pass -1i64; }
+        v = v * base + d;
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+// A tag of up to four characters, with spaces behind it. 0 when it is none.
+func:read_tag = uint32(fixed uint8[]:t) never fails {
+    if ((t.len == 0i64) || (t.len > 4i64)) { pass 0u32; }
+    uint32:v = 0u32;
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { v = (v << 8u32) | ((is (i < t.len) : t[i] : 32u8) => uint32); i = i + 1i64; }
+    pass v;
+};
+
+func:put_utf8 = NIL(List<uint8>->:o, int64:c) never fails {
+    if (c < 128i64) { drop list_push(o, c =>! uint8); pass NIL; }
+    int64:n = is (c < 2048i64) : 1i64 : (is (c < 65536i64) : 2i64 : 3i64);
+    int64:head = is (n == 1i64) : 192i64 : (is (n == 2i64) : 224i64 : 240i64);
+    drop list_push(o, (head | (c >> (6i64 * n))) =>! uint8);
+    while (n > 0i64) decreases n { n = n - 1i64; drop list_push(o, (128i64 | ((c >> (6i64 * n)) & 63i64)) =>! uint8); }
+    pass NIL;
+};
+
+// Characters as U+0041,U+0301, or without the "U+". Anything between them that isn't a digit parts them.
+func:read_unicodes = bool(fixed uint8[]:t, List<uint8>->:o) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        if (((t[i] | 32u8) == 117u8) && ((raw byte_at(t, i + 1i64)) == 43u8)) { i = i + 2i64; }
+        int64:stop = i;
+        while (stop < t.len) decreases (t.len - stop) { if ((raw digit(t[stop], 16i64)) < 0i64) { break; } stop = stop + 1i64; }
+        if (stop > i) {
+            int64:c = raw read_number(t[i...stop], 16i64);
+            if ((c < 0i64) || (c > 1114111i64)) { pass false; }
+            drop put_utf8(o, c);
+            i = stop;
+        } else { i = i + 1i64; }
+    }
+    pass true;
+};
+
+func:copy_text = NIL(fixed uint8[]:t, List<uint8>->:o) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) { drop list_push(o, t[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+// A decimal number in 16.16
+func:read_fixed = int64(fixed uint8[]:t) never fails {
+    int64:i = 0i64;
+    bool:minus = (raw byte_at(t, 0i64)) == 45u8;
+    if (minus || ((raw byte_at(t, 0i64)) == 43u8)) { i = 1i64; }
+    int64:whole = 0i64;
+    int64:part = 0i64;
+    int64:scale = 1i64;
+    bool:behind = false;
+    while (i < t.len) decreases (t.len - i) {
+        int64:d = raw digit(t[i], 10i64);
+        if (d >= 0i64) {
+            if (!behind) { if (whole < 100000i64) { whole = whole * 10i64 + d; } }
+            else if (scale < 1000000000i64) { part = part * 10i64 + d; scale = scale * 10i64; }
+        }
+        else if ((t[i] == 46u8) && !behind) { behind = true; }
+        else { break; }
+        i = i + 1i64;
+    }
+    int64:v = whole * 65536i64 + (part * 65536i64 + (scale >> 1i64)) / scale;
+    pass (is (minus) : (0i64 - v) : v);
+};
+
+// One feature: "liga", "+liga", "-liga", "aalt=2", "kern[3:5]=0"
+func:read_feature = bool(fixed uint8[]:t, List<Feature>->:o) never fails {
+    int64:i = 0i64;
+    uint32:value = 1u32;
+    if ((raw byte_at(t, 0i64)) == 45u8) { value = 0u32; i = 1i64; }
+    else if ((raw byte_at(t, 0i64)) == 43u8) { i = 1i64; }
+    int64:stop = i;
+    while (stop < t.len) decreases (t.len - stop) { if ((t[stop] == 91u8) || (t[stop] == 61u8)) { break; } stop = stop + 1i64; }
+    Feature:f = Feature{ tag: raw read_tag(t[i...stop]), value: value, byte_lo: 0u32, byte_hi: WHOLE_RUN };
+    if (f.tag == 0u32) { pass false; }
+    i = stop;
+    if ((raw byte_at(t, i)) == 91u8) {
+        int64:close = raw find_byte(t, i, 93u8);
+        int64:colon = raw find_byte(t[0i64...close], i, 58u8);
+        int64:lo = raw read_number(t[(i + 1i64)...colon], 10i64);
+        if (lo >= 0i64) { f.byte_lo = lo =>! uint32; }
+        if (colon < close) {
+            int64:hi = raw read_number(t[(colon + 1i64)...close], 10i64);
+            if (hi >= 0i64) { f.byte_hi = hi =>! uint32; }
+        } else if (lo >= 0i64) { f.byte_hi = (lo + 1i64) =>! uint32; }
+        i = is (close < t.len) : (close + 1i64) : t.len;
+    }
+    if ((raw byte_at(t, i)) == 61u8) {
+        fixed uint8[]:v = t[(i + 1i64)...t.len];
+        int64:n = raw read_number(v, 10i64);
+        if ((raw is_same(v, "on")) || (raw is_same(v, "true"))) { n = 1i64; }
+        if ((raw is_same(v, "off")) || (raw is_same(v, "false"))) { n = 0i64; }
+        if (n < 0i64) { pass false; }
+        f.value = n =>! uint32;
+    }
+    drop list_push(o, f);
+    pass true;
+};
+
+func:read_list = bool(Options->:o, fixed uint8[]:t, bool:features) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        int64:stop = raw find_byte(t, i, 44u8);
+        if (stop > i) {
+            fixed uint8[]:one = t[i...stop];
+            if (features) { if (!(raw read_feature(one, @o.features))) { pass false; } }
+            else {
+                int64:eq = raw find_byte(one, 0i64, 61u8);
+                uint32:tag = raw read_tag(one[0i64...eq]);
+                if ((tag == 0u32) || (eq == one.len)) { pass false; }
+                drop list_push(@o.coords, VariationAxisCoord{ axis_tag: tag, value_q16: (raw read_fixed(one[(eq + 1i64)...one.len])) =>! int32 });
+            }
+        }
+        i = stop + 1i64;
+    }
+    pass true;
+};
+
+// "latn" and "LATN" are Latn.
+func:read_script = uint32(fixed uint8[]:t) never fails {
+    uint32:v = raw read_tag(t);
+    pass (is (v == 0u32) : 0u32 : ((v & 3755991039u32) | 2105376u32));
+};
+
+func:read_language = uint32(fixed uint8[]:t) never fails {
+    if (raw begins(t, "x-hbot")) {              // the tag itself, as it is or in hexadecimal digits
+        fixed uint8[]:own = t[6i64...t.len];
+        if ((raw byte_at(own, 0i64)) != 45u8) { pass (raw read_tag(own)); }
+        uint32:v = 0u32;
+        int64:i = 1i64;
+        while (i < own.len) decreases (own.len - i) { v = (v << 4u32) | ((raw digit(own[i], 16i64)) =>! uint32); i = i + 1i64; }
+        pass v;
+    }
+    uint32[4]:tags = [0u32, 0u32, 0u32, 0u32];
+    discard(raw language_tags(t, tags[0i64...4i64]));
+    pass tags[0i64];
+};
+
+func:wrong_option = NIL(Options->:o, fixed uint8[]:t) never fails { if (o.good) { o.good = false; o.wrong = raw text_of(t); } pass NIL; };
+
+// An option that begins with "--"
+func:take_option = NIL(Options->:o, fixed uint8[]:t) never fails {
+    int64:eq = raw find_byte(t, 0i64, 61u8);
+    fixed uint8[]:name = t[0i64...eq];
+    fixed uint8[]:v = t[(is (eq < t.len) : (eq + 1i64) : t.len)...t.len];
+    bool:fine = true;
+    if (raw is_same(name, "--unicodes")) { fine = raw read_unicodes(v, @o.text); o.text_given = true; }
+    else if (raw is_same(name, "--text")) { drop copy_text(v, @o.text); o.text_given = true; }
+    else if (raw is_same(name, "--text-before")) { drop copy_text(v, @o.before); }
+    else if (raw is_same(name, "--text-after")) { drop copy_text(v, @o.after); }
+    else if (raw is_same(name, "--unicodes-before")) { fine = raw read_unicodes(v, @o.before); }
+    else if (raw is_same(name, "--unicodes-after")) { fine = raw read_unicodes(v, @o.after); }
+    else if (raw is_same(name, "--direction")) {
+        o.dir_given = true;
+        if ((raw byte_at(v, 0i64)) == 114u8) { o.dir = Direction.Rtl; } else { fine = (raw byte_at(v, 0i64)) == 108u8; }
+    }
+    else if (raw is_same(name, "--script")) { o.script = raw read_script(v); fine = o.script != 0u32; }
+    else if (raw is_same(name, "--language")) { o.language = raw read_language(v); }
+    else if (raw is_same(name, "--features")) { fine = raw read_list(o, v, true); }
+    else if (raw is_same(name, "--variations")) { fine = raw read_list(o, v, false); }
+    else if (raw is_same(name, "--face-index")) { o.face = raw read_number(v, 10i64); fine = o.face >= 0i64; }
+    else if (raw is_same(name, "--font-size")) { o.size = is (raw is_same(v, "upem")) : 0i64 : (raw read_number(v, 10i64)); fine = o.size >= 0i64; }
+    else if (raw is_same(name, "--cluster-level")) {
+        ClusterLevel[4]:levels = [ClusterLevel.MonotoneGraphemes, ClusterLevel.MonotoneCharacters, ClusterLevel.Characters, ClusterLevel.Graphemes];
+        int64:n = raw read_number(v, 10i64);
+        fine = (n >= 0i64) && (n < 4i64);
+        if (fine) { o.level = levels[n]; }
+    }
+    else if (raw is_same(name, "--utf8-clusters")) { o.bytes = true; }
+    else if (raw is_same(name, "--preserve-default-ignorables")) { o.flags = o.flags | SHAPE_PRESERVE_DEFAULT_IGNORABLES; }
+    else if (raw is_same(name, "--remove-default-ignorables")) { o.flags = o.flags | SHAPE_REMOVE_DEFAULT_IGNORABLES; }
+    else if (raw is_same(name, "--unsafe-to-concat")) { o.flags = o.flags | SHAPE_PRODUCE_UNSAFE_TO_CONCAT; }
+    else if (raw is_same(name, "--no-positions")) { o.positions = false; }
+    else if (raw is_same(name, "--no-advances")) { o.advances = false; }
+    else if (raw is_same(name, "--no-clusters")) { o.clusters = false; }
+    else if (raw is_same(name, "--ned")) { o.clusters = false; o.advances = false; }
+    else if (raw is_same(name, "--show-flags")) { o.show_flags = true; o.flags = o.flags | SHAPE_PRODUCE_UNSAFE_TO_CONCAT; }
+    else if (raw is_same(name, "--show-extents")) { o.extents = true; }
+    // These change nothing here: glyphs never have names, there is one shaper with one source for what a font has, and a text is one paragraph.
+    else if ((raw is_same(name, "--no-glyph-names")) || (raw is_same(name, "--single-par")) || (raw is_same(name, "--verify"))) { }
+    else if ((raw is_same(name, "--shaper")) || (raw is_same(name, "--shapers")) || (raw is_same(name, "--font-funcs"))) { fine = raw is_same(v, "ot"); }
+    else { fine = false; }
+    if (!fine) { drop wrong_option(o, t); }
+    pass NIL;
+};
+
+// --- Writing ---------------------------------------------------------------
+
+struct:Line = { List<uint8>:bytes; };
+
+func:put_text = NIL(Line->:l, string:t) never fails {
+    fixed uint8[]:b = string_bytes(t);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(@l.bytes, b[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+func:put_number = NIL(Line->:l, int64:v) never fails {
+    uint8[20]:digits = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    int64:n = 0i64;
+    int64:rest = is (v < 0i64) : (0i64 - v) : v;
+    if (v < 0i64) { drop list_push(@l.bytes, 45u8); }
+    while ((n < 20i64) && ((rest > 0i64) || (n == 0i64))) decreases (20i64 - n) { digits[n] = (48i64 + rest % 10i64) =>! uint8; rest = rest / 10i64; n = n + 1i64; }
+    while (n > 0i64) decreases n { n = n - 1i64; drop list_push(@l.bytes, digits[n]); }
+    pass NIL;
+};
+
+func:end_line = NIL(Line->:l, int64:file) never fails {
+    drop list_push(@l.bytes, 10u8);
+    discard(raw write_full(file, l.bytes[0i64...l.bytes.count]));
+    l.bytes = raw list_init::<uint8>(256i64);
+    pass NIL;
+};
+
+// n / d to the nearest, for a size in other units
+func:scaled_by = int64(int64:v, int64:size, int64:em) never fails { pass (is (size == 0i64) : v : (raw divided(v * size, em))); };
+
+// How many characters begin before a byte
+func:characters_before = int64(fixed uint8[]:t, int64:lo, int64:at) never fails {
+    int64:n = 0i64;
+    int64:i = lo;
+    while ((i < at) && (i < t.len)) decreases (at - i) { if ((t[i] & 192u8) != 128u8) { n = n + 1i64; } i = i + 1i64; }
+    pass n;
+};
+// And where character n begins
+func:byte_of = int64(fixed uint8[]:t, int64:lo, int64:n) never fails {
+    int64:i = lo;
+    int64:left = n;
+    while (i < t.len) decreases (t.len - i) {
+        if ((t[i] & 192u8) != 128u8) { if (left == 0i64) { break; } left = left - 1i64; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+func:show = NIL(ShapeSession->:s, FontId:font, Options->:o, fixed uint8[]:t, int64:lo, int64:count, Line->:l) {
+    List<GlyphInfo>:infos = raw filled(count + 1i64, NO_GLYPH);
+    List<GlyphPos>:places = raw filled(count + 1i64, NO_POSITION);
+    discard(raw shape_output(s, 0i64, infos[0i64...count], places[0i64...count]));
+    int64:em = (relay font_metrics(s, font)).units_per_em => int64;
+    int64:x = 0i64;
+    drop list_push(@l.bytes, 91u8);
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        GlyphInfo:g = infos[i];
+        GlyphPos:p = places[i];
+        if (i > 0i64) { drop list_push(@l.bytes, 124u8); }
+        drop put_number(l, g.glyph_id => int64);
+        if (o.clusters) {
+            drop list_push(@l.bytes, 61u8);
+            int64:at = g.cluster_byte_off => int64;
+            drop put_number(l, is (o.bytes) : (at - lo) : (raw characters_before(t, lo, at)));
+        }
+        if (o.positions) {
+            int64:dx = x + (raw scaled_by(p.x_offset => int64, o.size, em));
+            int64:dy = raw scaled_by(p.y_offset => int64, o.size, em);
+            if ((dx != 0i64) || (dy != 0i64)) { drop list_push(@l.bytes, 64u8); drop put_number(l, dx); drop list_push(@l.bytes, 44u8); drop put_number(l, dy); }
+            int64:advance = raw scaled_by(p.x_advance => int64, o.size, em);
+            if (o.advances) { drop list_push(@l.bytes, 43u8); drop put_number(l, advance); } else { x = x + advance; }
+        }
+        if (o.show_flags && ((g.mask_flags & 7u32) != 0u32)) { drop list_push(@l.bytes, 35u8); drop put_number(l, (g.mask_flags & 7u32) => int64); }
+        if (o.extents) {
+            GlyphExtents:e = relay glyph_extents(s, font, g.glyph_id);
+            drop list_push(@l.bytes, 60u8);
+            drop put_number(l, e.x_min => int64); drop list_push(@l.bytes, 44u8); drop put_number(l, e.y_max => int64); drop list_push(@l.bytes, 44u8);
+            drop put_number(l, (e.x_max => int64) - (e.x_min => int64)); drop list_push(@l.bytes, 44u8); drop put_number(l, (e.y_min => int64) - (e.y_max => int64));
+            drop list_push(@l.bytes, 62u8);
+        }
+        i = i + 1i64;
+    }
+    drop list_push(@l.bytes, 93u8);
+    pass NIL;
+};
+
+func:shape_text = NIL(ShapeSession->:s, FaceId:face, Options->:o, Line->:l) {
+    List<uint8>:t = raw list_init::<uint8>(o.before.count + o.text.count + o.after.count + 1i64);
+    drop copy_text(o.before[0i64...o.before.count], @t);
+    drop copy_text(o.text[0i64...o.text.count], @t);
+    drop copy_text(o.after[0i64...o.after.count], @t);
+    int64:lo = o.before.count;
+    int64:hi = lo + o.text.count;
+    FontId:font = relay font_create(s, face, o.coords[0i64...o.coords.count]);
+    if (o.script == 0u32) { o.script = raw guess_script(o.text[0i64...o.text.count]); }
+    if (!o.dir_given) { o.dir = is ((raw native_leftward(o.script)) > 0i64) : Direction.Rtl : Direction.Ltr; }
+    int64:i = 0i64;
+    while (i < o.features.count) decreases (o.features.count - i) {
+        Feature:f = o.features[i];
+        if (!o.bytes && ((f.byte_lo != 0u32) || (f.byte_hi != WHOLE_RUN))) {
+            f.byte_lo = (raw byte_of(t[0i64...t.count], lo, f.byte_lo => int64)) =>! uint32;
+            if (f.byte_hi != WHOLE_RUN) { f.byte_hi = (raw byte_of(t[0i64...t.count], lo, f.byte_hi => int64)) =>! uint32; }
+            o.features[i] = f;
+        }
+        i = i + 1i64;
+    }
+    ShapeProps:p = ShapeProps{ dir: o.dir, script: o.script, language: o.language, cluster_level: o.level, flags: o.flags };
+    ShapeOutcome:r = relay shape(s, font, t[0i64...t.count], lo, hi, p, o.features[0i64...o.features.count]);
+    relay show(s, font, o, t[0i64...t.count], lo, r.glyph_count, l);
+    drop font_close(s, font);
+    pass NIL;
+};
+
+// --- Many lines ------------------------------------------------------------
+
+// The words of a line, parted by spaces. Quotation marks keep a word together and are left out.
+func:take_words = NIL(Options->:o, fixed uint8[]:t) never fails {
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        List<uint8>:word = raw list_init::<uint8>(32i64);
+        uint8:quote = 0u8;
+        while (i < t.len) decreases (t.len - i) {
+            uint8:b = t[i];
+            if ((quote == 0u8) && (b == 32u8)) { break; }
+            if ((quote == 0u8) && ((b == 34u8) || (b == 39u8))) { quote = b; }
+            else if (b == quote) { quote = 0u8; }
+            else { drop list_push(@word, b); }
+            i = i + 1i64;
+        }
+        if (word.count > 0i64) { drop take_option(o, word[0i64...word.count]); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+struct:OpenFont = { string:path; int64:index; FaceId:face; };
+
+func:open_font = FaceId(ShapeSession->:s, OpenFont->:last, string:path, int64:index) {
+    if ((raw is_same(string_bytes(last.path), path)) && (last.index == index)) { pass last.face; }
+    drop face_close(s, last.face);
+    last.face = NO_FACE;
+    FileBytes:file = raw load_file(path);
+    if (!file.ok) { fail ShapeBadFont; }
+    last.path = string_concat(path, "");
+    last.index = index;
+    last.face = relay face_open(s, move(file.bytes), index =>! int32);
+    pass last.face;
+};
+
+func:run_options = NIL(ShapeSession->:s, OpenFont->:last, string:path, Options->:o, Line->:l) {
+    FaceId:face = relay open_font(s, last, path, o.face);
+    relay shape_text(s, face, o, l);
+    pass NIL;
+};
+
+func:one_line = NIL(ShapeSession->:s, OpenFont->:last, fixed uint8[]:t) never fails {
+    Line:l = Line{ bytes: raw list_init::<uint8>(256i64) };
+    int64:a = raw find_byte(t, 0i64, 59u8);
+    int64:b = raw find_byte(t, a + 1i64, 59u8);
+    if (b >= t.len) { drop put_text(@l, "bad line"); drop end_line(@l, STDOUT); pass NIL; }
+    int64:c = raw find_byte(t, b + 1i64, 59u8);
+    Options:o = raw no_options();
+    drop take_words(@o, t[(a + 1i64)...b]);
+    if (!(raw read_unicodes(t[(b + 1i64)...c], @o.text))) { drop wrong_option(@o, t[(b + 1i64)...c]); }
+    if (o.good) {
+        Result<NIL>:r = run_options(s, last, raw text_of(t[0i64...a]), @o, @l);
+        if (r.is_error) { l.bytes = raw list_init::<uint8>(256i64); drop put_text(@l, "bad font"); }
+    }
+    else { drop put_text(@l, "unknown: "); drop put_text(@l, o.wrong); }
+    drop end_line(@l, STDOUT);
+    pass NIL;
+};
+
+func:batch = int32(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    if (!file.ok) { drop say(STDERR, "npk_hb_shape: this file can't be read"); pass 1i32; }
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    OpenFont:last = OpenFont{ path: "", index: -1i64, face: NO_FACE };
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        int64:stop = raw find_byte(file.bytes[0i64...file.bytes.len], at, 10u8);
+        if (stop > at) { drop one_line(@s, @last, file.bytes[at...stop]); }
+        at = stop + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { drop usage(); exit 2i32; }
+    string:first = raw arg(argv, 1i64);
+    if (raw is_same(string_bytes(first), "--batch")) {
+        if (argv.len != 3i64) { drop usage(); exit 2i32; }
+        exit (raw batch(raw arg(argv, 2i64)));
+    }
+    Options:o = raw no_options();
+    string:path = "";
+    int64:names = 0i64;
+    int64:i = 1i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        string:a = raw arg(argv, i);
+        if (raw begins(string_bytes(a), "--")) { drop take_option(@o, string_bytes(a)); }
+        else {
+            if (names == 0i64) { path = string_concat(a, ""); } else { drop copy_text(string_bytes(a), @o.text); o.text_given = true; }
+            names = names + 1i64;
+        }
+        i = i + 1i64;
+    }
+    if (!o.good || (names < 1i64) || (names > 2i64) || !o.text_given) { if (!o.good) { drop say(STDERR, string_concat("npk_hb_shape: unknown ", o.wrong)); } drop usage(); exit 2i32; }
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    OpenFont:last = OpenFont{ path: "", index: -1i64, face: NO_FACE };
+    Line:l = Line{ bytes: raw list_init::<uint8>(256i64) };
+    Result<NIL>:r = run_options(@s, @last, path, @o, @l);
+    if (r.is_error) { drop say(STDERR, "npk_hb_shape: this font can't be used"); exit 1i32; }
+    drop end_line(@l, STDOUT);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

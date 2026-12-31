@@ -45,9 +45,7 @@ def against_harfbuzz(names: list[str], files: list[bytes]) -> tuple[int, int, in
             if not reference.glyphs or (have.any() and not want.any()):     # HarfBuzz gives a whole table up where this library leaves a part of it out
                 given_up += 1
                 continue
-            want[want >= n] = 0
-            if "CMAPMac" in name:       # HarfBuzz looks characters above U+FFFF up in Mac Roman without their upper bits
-                want[0x10000:] = 0
+            want[want >= 65536] = 0
             wrong = np.flatnonzero(want != have)
             assert not len(wrong), (name, hex(wrong[0]), int(have[wrong[0]]), int(want[wrong[0]]))
             have = np.frombuffer(metrics, np.int32)[14:]
@@ -181,7 +179,7 @@ def made_maps() -> int:
         cases.append(with_table(small, b"cmap", struct.pack(">HHHHI", 0, 1, 3, 10, 12) + table))
     for case, (n, *_, glyphs) in zip(cases, program.batch("cases", [(GLYPHS, 0, 0, f) for f in cases], True)):
         want = Reference(case).characters()
-        want[want >= n] = 0
+        want[want >= 65536] = 0
         assert np.array_equal(np.frombuffer(glyphs, np.uint32), want)
     return 1 + len(cases)
 

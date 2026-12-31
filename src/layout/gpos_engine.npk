@@ -13,8 +13,6 @@ use "../sfnt/variations.npk".{delta_at, FINE_ONE};
 use "./gdef_common.npk".*;
 use "./matching.npk".*;
 
-pub fixed uint32:HAS_ATTACHMENT = 1u32;         // in the buffer's `scratch`: there is something for `finish_offsets`
-
 fixed int64:BY_MARK = 1i64;
 fixed int64:BY_CURSIVE = 2i64;
 
@@ -99,8 +97,8 @@ func:place_pair = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gde
         int64:k = is (base > 0i64) : (raw find_u16(t, base + 2i64, raw u16_at(t, base), size + 2i64, glyph)) : -1i64;
         if (k >= 0i64) { value = base + 4i64 + k * (size + 2i64); }
     } else {
-        int64:c = raw class_of(t, raw part16(t, at, at + 8i64), (raw cur(b)).glyph_id => int64);
-        int64:d = raw class_of(t, raw part16(t, at, at + 10i64), glyph);
+        int64:c = raw class_in(a, t, raw part16(t, at, at + 8i64), (raw cur(b)).glyph_id => int64);
+        int64:d = raw class_in(a, t, raw part16(t, at, at + 10i64), glyph);
         int64:classes = raw u16_at(t, at + 14i64);
         if ((c < (raw u16_at(t, at + 12i64))) && (d < classes)) { value = at + 16i64 + (c * classes + d) * size; }
     }
@@ -169,7 +167,7 @@ func:join = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fix
     if (entry_at == 0i64) { pass false; }
     int64:i = raw find_prev(a, b, t, gdef, b.idx, false, 0u32, WANT_ANY, 0i64);
     if (i < 0i64) { drop unsafe_to_concat_from_out(b, a.stop, b.idx + 1i64); pass false; }
-    int64:before = raw coverage(t, raw part16(t, at, at + 2i64), (raw info_at(b, i)).glyph_id => int64);
+    int64:before = raw number_in(a, t, raw part16(t, at, at + 2i64), (raw info_at(b, i)).glyph_id => int64);
     int64:exit_at = is ((before >= 0i64) && (before < n)) : (raw part16(t, at, at + 8i64 + before * 4i64)) : 0i64;
     if (exit_at == 0i64) { drop unsafe_to_concat_from_out(b, i, b.idx + 1i64); pass false; }
     int64:j = b.idx;
@@ -279,7 +277,7 @@ func:find_base = int64(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gde
     while (j > a.last_base_until) decreases (j - a.last_base_until) {
         GlyphInfo:g = raw info_at(b, j - 1i64);
         Verdict:v = raw judge(a, t, gdef, g, false, 0u32, WANT_ANY, 0i64);
-        if ((v == Verdict.Match) && !(raw carries(b, j - 1i64, ligature)) && ((raw coverage(t, bases, g.glyph_id => int64)) < 0i64)) { v = Verdict.Skip; }
+        if ((v == Verdict.Match) && !(raw carries(b, j - 1i64, ligature)) && ((raw number_in(a, t, bases, g.glyph_id => int64)) < 0i64)) { v = Verdict.Skip; }
         if (v != Verdict.Skip) { a.last_base = is (v == Verdict.Match) : (j - 1i64) : -1i64; break; }
         j = j - 1i64;
     }
@@ -296,7 +294,7 @@ func:put_on_base = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gd
     int64:under = raw find_base(a, b, t, gdef, bases, ligature);
     if (under < 0i64) { pass false; }
     GlyphInfo:g = raw info_at(b, under);
-    int64:row = raw coverage(t, bases, g.glyph_id => int64);
+    int64:row = raw number_in(a, t, bases, g.glyph_id => int64);
     int64:table = raw part16(t, at, at + 10i64);
     if (ligature && (row >= 0i64)) {
         // The part that the mark was on before the ligature was made, else the last.
@@ -326,14 +324,14 @@ func:put_on_mark = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gd
     int64:part2 = raw lig_part(g);
     // Both have to be on the same base, or the same part of a ligature. If they aren't, one of them can be a ligature of marks.
     bool:fine = is (id1 == id2) : ((id1 == 0i64) || (part1 == part2)) : (((id1 > 0i64) && (part1 == 0i64)) || ((id2 > 0i64) && (part2 == 0i64)));
-    int64:row = is (fine && (raw is_mark(g))) : (raw coverage(t, raw part16(t, at, at + 4i64), g.glyph_id => int64)) : -1i64;
+    int64:row = is (fine && (raw is_mark(g))) : (raw number_in(a, t, raw part16(t, at, at + 4i64), g.glyph_id => int64)) : -1i64;
     if (row < 0i64) { drop unsafe_to_concat_from_out(b, under, b.idx + 1i64); pass false; }
     pass (raw put_on(a, b, t, gdef, coords, raw part16(t, at, at + 8i64), mark, raw part16(t, at, at + 10i64), row, raw u16_at(t, at + 6i64), under));
 };
 
 // Tries a subtable of kind 1 to 6 on the current glyph. True when it was for this glyph: then the current glyph is behind it.
 pub func:position = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:kind, int64:at) never fails {
-    int64:i = raw coverage(t, raw part16(t, at, at + 2i64), (raw cur(b)).glyph_id => int64);
+    int64:i = raw number_in(a, t, raw part16(t, at, at + 2i64), (raw cur(b)).glyph_id => int64);
     if (i < 0i64) { pass false; }
     if (kind == 1i64) { pass (raw place_one(a, b, t, gdef, coords, at, i)); }
     if (kind == 2i64) { pass (raw place_pair(a, b, t, gdef, coords, at, i)); }

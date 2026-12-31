@@ -1,0 +1,531 @@
+mod:shape_run;
+
+// The way of a run through the shaper, from characters to glyphs in their places: hb-ot-shape.cc, step by step.
+use "../contracts/arrays.npk".{filled};
+use "../contracts/buffer_types.npk".*;
+use "../contracts/ext_ports.npk".{lookup_mirror_cp};
+use "../session/shape_session.npk".*;
+use "../session/shaping_state.npk".*;
+use "../session/scratch.npk".{GlyfWork, CffWork};
+use "../session/sfnt_cursor.npk".*;
+use "../sfnt/metrics_cmap.npk".*;
+use "../sfnt/outlines_glyf.npk".{varied_advance};
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "../buffer/normalize.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+use "../layout/gdef_common.npk".*;
+use "../layout/lookups.npk".*;
+use "../layout/matching.npk".{begin_memo};
+use "../layout/gpos_engine.npk".{finish_offsets};
+use "./feature_map.npk".*;
+use "./fallback.npk".*;
+use "./fallback_marks.npk".*;
+use "./default_hangul_hebrew.npk".*;
+use "./plan_compiler.npk".*;
+
+// --- Characters ------------------------------------------------------------
+
+// The character that begins at `at`, and where it ends. Each byte that belongs to none is a U+FFFD of its own.
+#[derive(Copy)]
+struct:Read = { uint32:c; int64:stop; };
+
+func:tail_at = int64(fixed uint8[]:t, int64:i) never fails {
+    if ((i < 0i64) || (i >= t.len)) { pass -1i64; }
+    int64:v = (t[i] => int64) - 128i64;
+    pass (is ((v >= 0i64) && (v < 64i64)) : v : -1i64);
+};
+
+func:read_character = Read(fixed uint8[]:t, int64:at) never fails {
+    if ((at < 0i64) || (at >= t.len)) { pass Read{ c: 65533u32, stop: at + 1i64 }; }
+    int64:v = t[at] => int64;
+    if (v < 128i64) { pass Read{ c: v =>! uint32, stop: at + 1i64 }; }
+    int64:x = raw tail_at(t, at + 1i64);
+    if ((v >= 194i64) && (v <= 223i64) && (x >= 0i64)) { pass Read{ c: (((v & 31i64) << 6i64) | x) =>! uint32, stop: at + 2i64 }; }
+    int64:y = raw tail_at(t, at + 2i64);
+    if ((v >= 224i64) && (v <= 239i64) && (x >= 0i64) && (y >= 0i64)) {
+        int64:c = ((v & 15i64) << 12i64) | (x << 6i64) | y;
+        if ((c >= 2048i64) && ((c < 55296i64) || (c > 57343i64))) { pass Read{ c: c =>! uint32, stop: at + 3i64 }; }
+    }
+    int64:z = raw tail_at(t, at + 3i64);
+    if ((v >= 240i64) && (v <= 244i64) && (x >= 0i64) && (y >= 0i64) && (z >= 0i64)) {
+        int64:c = ((v & 7i64) << 18i64) | (x << 12i64) | (y << 6i64) | z;
+        if ((c >= 65536i64) && (c <= 1114111i64)) { pass Read{ c: c =>! uint32, stop: at + 4i64 }; }
+    }
+    pass Read{ c: 65533u32, stop: at + 1i64 };
+};
+
+// Where the character begins that ends at `stop`
+func:begin_of = int64(fixed uint8[]:t, int64:stop) never fails {
+    int64:at = stop - 1i64;
+    while ((at > 0i64) && (stop - at < 4i64)) decreases at {
+        if ((raw tail_at(t, at)) < 0i64) { break; }
+        at = at - 1i64;
+    }
+    pass (is ((raw read_character(t, at)).stop == stop) : at : (stop - 1i64));
+};
+
+// Whether a run can begin or end at a place: not in the middle of a character.
+pub func:is_boundary = bool(fixed uint8[]:t, int64:at) never fails {
+    if ((raw tail_at(t, at)) < 0i64) { pass true; }
+    int64:i = 1i64;
+    while (i < 4i64) decreases (4i64 - i) { if ((raw read_character(t, at - i)).stop > at) { pass false; } i = i + 1i64; }
+    pass true;
+};
+
+// The characters of a run, each with the place of its first byte as its cluster.
+pub func:read_run = NIL(Buffer->:b, fixed uint8[]:t, int64:lo, int64:hi) never fails {
+    int64:at = lo;
+    while ((at < hi) && b.ok) decreases (hi - at) {
+        Read:r = raw read_character(t[0i64...hi], at);
+        drop add_char(b, r.c, at =>! uint32);
+        at = r.stop;
+    }
+    pass NIL;
+};
+
+pub func:read_around = Around(fixed uint8[]:t, int64:lo, int64:hi) never fails {
+    Around:a = NOTHING_AROUND;
+    int64:at = lo;
+    while ((at > 0i64) && (a.before_count < 5i64)) decreases at {
+        at = raw begin_of(t[0i64...at], at);
+        a.before[a.before_count] = (raw read_character(t, at)).c;
+        a.before_count = a.before_count + 1i64;
+    }
+    at = hi;
+    while ((at < t.len) && (a.after_count < 5i64)) decreases (t.len - at) {
+        Read:r = raw read_character(t, at);
+        a.after[a.after_count] = r.c;
+        a.after_count = a.after_count + 1i64;
+        at = r.stop;
+    }
+    pass a;
+};
+
+// --- Before the glyphs -----------------------------------------------------
+
+func:is_flag_letter = bool(uint32:c) pure never fails { pass ((c >= 127462u32) && (c <= 127487u32)); };      // two of these are a flag
+
+// What each character is, and whether it goes on with the grapheme before it: enough of Unicode's rules for that so that nothing falls apart when the order is reversed.
+func:mark_characters = NIL(Buffer->:b, uint32:mask) never fails {
+    bool:joined = false;                // the character follows a joiner, and is a picture
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        uint32:c = g.glyph_id;
+        g.mask_flags = mask;
+        g.var1 = 0u32;
+        g.var2 = raw character_props(b, c);
+        int64:kind = raw unicode_category(g);
+        bool:goes_on = joined;
+        if (!joined && (c >= 128u32) && (kind != GC_LL) && (kind != GC_LU) && (kind != GC_LT) && (kind != GC_LO) && (kind != GC_ZS)) {
+            if ((kind == GC_SK) && (c >= 127995u32) && (c <= 127999u32)) { goes_on = true; }          // colours of skin
+            else if ((i > 0i64) && (raw is_flag_letter(c))) {
+                GlyphInfo:h = raw info_at(b, i - 1i64);
+                goes_on = (raw is_flag_letter(h.glyph_id)) && !(raw continues(h));
+            }
+            else if (raw zwj(g)) { goes_on = true; }
+            else if ((c == 65438u32) || (c == 65439u32) || ((c >= 917536u32) && (c <= 917631u32))) { goes_on = true; }      // voicing marks, and tags of flags
+            else if (c == 8260u32) { b.scratch = b.scratch | HAS_FRACTION_SLASH; }
+        }
+        joined = !joined && (raw zwj(g)) && (i + 1i64 < b.len) && (raw props_picture(raw char_props((raw info_at(b, i + 1i64)).glyph_id)));
+        if (goes_on) { g.var2 = g.var2 | IS_CONTINUATION; b.scratch = b.scratch | HAS_CONTINUATIONS; }
+        drop put_info(b, i, g);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:grapheme_end = int64(Buffer->:b, int64:start) never fails {
+    int64:i = start + 1i64;
+    while (i < b.len) decreases (b.len - i) { if (!(raw continues(raw info_at(b, i)))) { break; } i = i + 1i64; }
+    pass i;
+};
+
+func:form_clusters = NIL(Buffer->:b) never fails {
+    if ((b.scratch & HAS_CONTINUATIONS) == 0u32) { pass NIL; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:stop = raw grapheme_end(b, i);
+        drop merge_grapheme_clusters(b, i, stop);
+        i = stop;
+    }
+    pass NIL;
+};
+
+func:reverse_graphemes = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:stop = raw grapheme_end(b, i);
+        if (b.level == ClusterLevel.MonotoneCharacters) { drop merge_clusters(b, i, stop); }
+        drop reverse_range(b, i, stop);
+        i = stop;
+    }
+    drop reverse(b);
+    pass NIL;
+};
+
+// Whether the run is shaped from right to left: in the direction of its script, whatever was asked. Numbers in Arabic or Hebrew run to the right, and so do flags.
+func:goes_left = bool(Buffer->:b, uint32:script, bool:asked) never fails {
+    int64:native = raw native_leftward(script);
+    if (native == 0i64) { pass asked; }
+    if ((native > 0i64) && !asked) {
+        bool:number = false;
+        int64:i = 0i64;
+        while (i < b.len) decreases (b.len - i) {
+            GlyphInfo:g = raw info_at(b, i);
+            int64:kind = raw unicode_category(g);
+            if ((kind == GC_LL) || (kind == GC_LM) || (kind == GC_LO) || (kind == GC_LT) || (kind == GC_LU)) { pass true; }
+            if ((kind == GC_ND) || (raw is_flag_letter(g.glyph_id))) { number = true; }
+            i = i + 1i64;
+        }
+        pass !number;
+    }
+    pass (native > 0i64);
+};
+
+// Brackets and the like in text to the left are drawn the other way round, with another character or by a feature.
+func:mirror = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, uint32:mask) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        uint32:c = raw lookup_mirror_cp(g.glyph_id);
+        if ((c != 0u32) && (c != g.glyph_id) && ((raw glyph_of(cmap, m, c)) != 0i64)) { g.glyph_id = c; } else { g.mask_flags = g.mask_flags | mask; }
+        drop put_info(b, i, g);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Masks -----------------------------------------------------------------
+
+func:is_digit = bool(Buffer->:b, int64:i) never fails { pass ((i >= 0i64) && (i < b.len) && ((raw unicode_category(raw info_at(b, i))) == GC_ND)); };
+
+func:add_masks = NIL(Buffer->:b, int64:start, int64:stop, uint32:mask) never fails {
+    int64:i = start;
+    while (i < stop) decreases (stop - i) { GlyphInfo:g = raw info_at(b, i); g.mask_flags = g.mask_flags | mask; drop put_info(b, i, g); i = i + 1i64; }
+    pass NIL;
+};
+
+// Digits around a fraction slash become a fraction.
+func:mark_fractions = NIL(Buffer->:b, FeatureMap->:m, bool:leftwards) never fails {
+    uint32:whole = raw one_mask(m, TAG_frac);
+    uint32:upper = raw one_mask(m, TAG_numr);
+    uint32:lower = raw one_mask(m, TAG_dnom);
+    if ((whole == 0u32) && ((upper == 0u32) || (lower == 0u32))) { pass NIL; }
+    uint32:first = whole | (is (leftwards) : lower : upper);
+    uint32:second = whole | (is (leftwards) : upper : lower);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:next = i + 1i64;
+        if ((raw info_at(b, i)).glyph_id == 8260u32) {
+            int64:start = i;
+            while (start > 0i64) decreases start { if (!(raw is_digit(b, start - 1i64))) { break; } start = start - 1i64; }
+            int64:stop = i + 1i64;
+            while (stop < b.len) decreases (b.len - stop) { if (!(raw is_digit(b, stop))) { break; } stop = stop + 1i64; }
+            if ((start == i) || (stop == i + 1i64)) { drop unsafe_to_concat(b, i, i + 1i64); }
+            else {
+                drop unsafe_to_break(b, start, stop);
+                drop add_masks(b, start, i, first);
+                drop add_masks(b, i, i + 1i64, whole);
+                drop add_masks(b, i + 1i64, stop, second);
+                next = stop;
+            }
+        }
+        i = next;
+    }
+    pass NIL;
+};
+
+func:mark_ranges = NIL(Buffer->:b, FeatureMap->:m, fixed Feature[]:asked) never fails {
+    int64:i = 0i64;
+    while (i < asked.len) decreases (asked.len - i) {
+        Feature:x = asked[i];
+        if (!(raw is_whole(x))) {
+            FeatureUse:u = raw use_of(m, x.tag);
+            if ((u.flags & ON_EVERYWHERE) == 0u32) {        // else a later wish was for all of the text
+                drop set_masks(b, (((x.value => int64) << u.shift) & 4294967295i64) =>! uint32, u.mask, x.byte_lo, x.byte_hi);
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Glyphs ----------------------------------------------------------------
+
+func:take_glyphs = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { GlyphInfo:g = raw info_at(b, i); g.glyph_id = g.var1; g.var1 = 0u32; drop put_info(b, i, g); i = i + 1i64; }
+    pass NIL;
+};
+
+// Without a table that says which glyphs are marks, the characters say it. What isn't drawn is none, so that lookups that skip marks see it.
+func:guess_kinds = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        drop put_info(b, i, raw with_props(g, is (((raw unicode_category(g)) == GC_MN) && !(raw ignorable(g))) : MARK_GLYPH : BASE_GLYPH));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:forget_substitutions = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { GlyphInfo:g = raw info_at(b, i); g.var1 = g.var1 & ~SUBSTITUTED; drop put_info(b, i, g); i = i + 1i64; }
+    pass NIL;
+};
+
+func:between_stages = NIL(Buffer->:b, Pause:p) never fails {
+    if (p == Pause.ForgetSubstitutions) { drop forget_substitutions(b); }
+    pass NIL;
+};
+
+func:use_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, LookupUse:u) never fails {
+    a.mask = u.mask;
+    a.auto_zwnj = (u.flags & SEES_ZWNJ) == 0u32;
+    a.auto_zwj = (u.flags & SEES_ZWJ) == 0u32;
+    a.random = (u.flags & PICKS_AT_RANDOM) != 0u32;
+    a.per_syllable = (u.flags & PER_SYLLABLE) != 0u32;
+    drop apply_lookup(a, b, t, gdef, coords, l, u.lookup);
+    pass NIL;
+};
+
+func:replace_glyphs_by_plan = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, FeatureMap->:m) never fails {
+    a.positioning = false;
+    int64:i = 0i64;
+    int64:k = 0i64;
+    while (k < m.stages.count) decreases (m.stages.count - k) {
+        while ((i < m.stages[k].last) && (i < m.subs.count) && b.ok) decreases (m.subs.count - i) {
+            drop use_lookup(a, b, gsub, gdef, coords, @l.subs, m.subs[i]);
+            i = i + 1i64;
+        }
+        drop between_stages(b, m.stages[k].pause);
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Places ----------------------------------------------------------------
+
+func:give_advances = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphPos:p = NO_POSITION;
+        p.x_advance = raw saturated(raw varied_advance(w, file, f, m, coords, (raw info_at(b, i)).glyph_id => int64));
+        drop put_pos(b, i, p);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:flatten_ignorables = NIL(Buffer->:b) never fails {
+    if (((b.scratch & HAS_IGNORABLES) == 0u32) || ((b.flags & (SHAPE_PRESERVE_DEFAULT_IGNORABLES | SHAPE_REMOVE_DEFAULT_IGNORABLES)) != 0u32)) { pass NIL; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (raw ignorable(raw info_at(b, i))) { GlyphPos:p = raw pos_at(b, i); p.x_advance = 0i32; p.x_offset = 0i32; drop put_pos(b, i, p); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+fixed uint32:TO_DELETE = 2147483648u32;             // in `var2`, when nothing else needs that any more
+
+// What isn't drawn becomes a space without a width, or goes away when that is asked or the font has no space.
+func:hide_ignorables = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m) never fails {
+    if (((b.scratch & HAS_IGNORABLES) == 0u32) || ((b.flags & SHAPE_PRESERVE_DEFAULT_IGNORABLES) != 0u32)) { pass NIL; }
+    int64:space = is ((b.flags & SHAPE_REMOVE_DEFAULT_IGNORABLES) != 0u32) : 0i64 : (raw glyph_of(cmap, m, 32u32));
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        g.var2 = g.var2 & ~TO_DELETE;
+        if (raw ignorable(g)) { if (space != 0i64) { g.glyph_id = space =>! uint32; } else { g.var2 = g.var2 | TO_DELETE; } }
+        drop put_info(b, i, g);
+        i = i + 1i64;
+    }
+    if (space == 0i64) { drop delete_marked(b, 0u32, TO_DELETE); }
+    pass NIL;
+};
+
+// All glyphs of a cluster say the same about breaks, and nothing is left of the masks.
+func:finish_flags = NIL(Buffer->:b) never fails {
+    uint32:kept = is ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) != 0u32) : GLYPH_FLAGS : GLYPH_FLAG_UNSAFE_TO_BREAK;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint32:cluster = (raw info_at(b, i)).cluster_byte_off;
+        uint32:all = 0u32;
+        int64:stop = i;
+        while (stop < b.len) decreases (b.len - stop) {
+            GlyphInfo:g = raw info_at(b, stop);
+            if (g.cluster_byte_off != cluster) { break; }
+            all = all | g.mask_flags;
+            stop = stop + 1i64;
+        }
+        while (i < stop) decreases (stop - i) { GlyphInfo:g = raw info_at(b, i); g.mask_flags = all & kept; drop put_info(b, i, g); i = i + 1i64; }
+    }
+    pass NIL;
+};
+
+// --- All of it -------------------------------------------------------------
+
+// The buffer has characters, and gets glyphs. False when the font wanted more work or glyphs than allowed: then what comes after `GSUB` had no lookups.
+pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p, ShapeProps:props,
+                             fixed Feature[]:asked) never fails {
+    fixed uint8[]:cmap = raw table_in(file, f.t.cmap);
+    fixed uint8[]:gdef = raw table_in(file, f.t.gdef);
+    HmtxShape:h = raw hmtx_shape(raw table_in(file, f.t.hhea), raw table_in(file, f.t.hmtx), f.glyphs, f.units_per_em);
+    bool:asked_left = props.dir == Direction.Rtl;
+    a.gdef = l.gdef;
+    a.sets = l.sets;
+    a.chance = 1i64;
+    drop begin_memo(a, l.face);
+    drop mark_characters(b, p.map.everywhere);
+    drop form_clusters(b);
+    a.leftwards = raw goes_left(b, props.script, asked_left);
+    if (a.leftwards != asked_left) { drop reverse_graphemes(b); }
+    if (p.how == Shaper.Hangul) { drop prepare_hangul(b, w, file, f, @l.chars, coords); }
+    if (asked_left) { drop mirror(b, cmap, @l.chars, raw one_mask(@p.map, TAG_rtlm)); }
+    drop normalize(b, cmap, @l.chars, p.how, p.marks_placed);
+    if ((b.scratch & HAS_FRACTION_SLASH) != 0u32) { drop mark_fractions(b, @p.map, a.leftwards); }
+    if (p.how == Shaper.Hangul) { drop hangul_masks(b, @p.map); }
+    drop mark_ranges(b, @p.map, asked);
+    if (p.guess_places) { drop find_places(b); }
+    drop take_glyphs(b);
+    drop begin_kinds(a, b, gdef);
+    drop note_glyphs(a, b);
+    if (p.guess_kinds) { drop guess_kinds(b); }
+    drop replace_glyphs_by_plan(a, b, raw table_in(file, f.t.gsub), gdef, coords, l, @p.map);
+    bool:fine = b.ok;
+    b.ok = true;
+    b.have_output = false;
+    drop clear_positions(b);
+    drop give_advances(b, w, file, f, h, coords);
+    if ((b.scratch & HAS_SPACE_FALLBACK) != 0u32) { drop widen_spaces(b, w, file, f, h, coords); }
+    bool:back = p.back && !a.leftwards;
+    if (p.flat_marks && ((raw flattening(p.how)) == 1i64)) { drop flatten_marks(b, back); }
+    a.positioning = true;
+    if (p.moves && fine) {
+        int64:i = 0i64;
+        while ((i < p.map.moves.count) && b.ok) decreases (p.map.moves.count - i) {
+            drop use_lookup(a, b, raw table_in(file, f.t.gpos), gdef, coords, @l.moves, p.map.moves[i]);
+            i = i + 1i64;
+        }
+    }
+    if (p.kerns && fine && b.ok) { drop kern_run(a, b, raw table_in(file, f.t.kern), p.kern_mask, !p.moves); }
+    if (p.flat_marks && ((raw flattening(p.how)) == 2i64)) { drop flatten_marks(b, back); }
+    drop flatten_ignorables(b);
+    drop finish_offsets(a, b);
+    if (p.guess_places) { drop place_marks(b, w, c, file, f, h, coords, a.leftwards, asked_left, back); }
+    if (a.leftwards) { drop reverse(b); }
+    drop hide_ignorables(b, cmap, @l.chars);
+    drop finish_flags(b);
+    pass (fine && b.ok);
+};
+
+// --- The fast path ---------------------------------------------------------
+
+// Whether all characters of a text are plain ASCII whose glyphs no lookup can begin with. Then nothing happens to them: there are no marks among them, nothing that isn't
+// drawn, and nothing to normalize.
+pub func:is_inert = bool(fixed uint8[]:text, List<int32>->:inert) never fails {
+    int64:i = 0i64;
+    while (i < text.len) decreases (text.len - i) {
+        int64:k = (text[i] => int64) - ASCII_FIRST;
+        if ((k < 0i64) || (k >= inert.count)) { pass false; }
+        if ((<-inert)[k] < 0i32) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// Glyph for character. False when there is no room.
+pub func:put_inert = bool(Buffer->:b, fixed uint8[]:text, int64:first, List<int32>->:inert, List<int32>->:advances) never fails {
+    if (!(raw ensure(b, text.len))) { pass false; }
+    int64:i = 0i64;
+    while (i < text.len) decreases (text.len - i) {
+        int64:k = (text[i] => int64) - ASCII_FIRST;
+        if ((k >= 0i64) && (k < inert.count) && (k < advances.count)) {
+            drop put_info(b, i, GlyphInfo{ glyph_id: (<-inert)[k] =>! uint32, cluster_byte_off: (first + i) =>! uint32, mask_flags: 0u32, var1: 0u32, var2: 0u32 });
+            drop put_pos(b, i, GlyphPos{ x_advance: (<-advances)[k], y_advance: 0i32, x_offset: 0i32, y_offset: 0i32, scratch: 0u32 });
+        }
+        i = i + 1i64;
+    }
+    b.len = text.len;
+    pass true;
+};
+
+// How wide the characters are that can take the fast path, in this instance of the font
+pub func:ascii_advances = List<int32>(GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, fixed int32[]:coords) never fails {
+    List<int32>:out = raw filled(ASCII_COUNT, 0i32);
+    HmtxShape:m = raw hmtx_shape(raw table_in(file, f.t.hhea), raw table_in(file, f.t.hmtx), f.glyphs, f.units_per_em);
+    int64:i = 0i64;
+    while (i < out.count) decreases (out.count - i) {
+        out[i] = raw saturated(raw varied_advance(w, file, f, m, coords, raw cmap_glyph(raw table_in(file, f.t.cmap), f.cmap, ASCII_FIRST + i)));
+        i = i + 1i64;
+    }
+    pass out;
+};
+
+// --- For consumers ---------------------------------------------------------
+
+// Shapes a part of a paragraph, which has one font, script, language and direction. The glyphs stay in the session until the next call, in the order in which they are drawn from
+// left to right; `shape_output` copies them out. Any font gives glyphs, whatever is wrong with it.
+pub func:shape = ShapeOutcome(ShapeSession->:s, FontId:font, fixed uint8[]:paragraph_utf8, int64:run_byte_lo, int64:run_byte_hi, ShapeProps:props, fixed Feature[]:features) {
+    int64:k = raw font_place(s, font);
+    if (k == 0i64) { fail ShapeStaleHandle; }
+    if ((run_byte_lo < 0i64) || (run_byte_lo > run_byte_hi) || (run_byte_hi > paragraph_utf8.len)) { fail ShapeBadRange; }
+    if (!(raw is_boundary(paragraph_utf8, run_byte_lo)) || !(raw is_boundary(paragraph_utf8, run_byte_hi))) { fail ShapeBadRange; }
+    if ((run_byte_hi - run_byte_lo > s.lim.max_run_bytes) || (features.len > MOST_USER_FEATURES) || (paragraph_utf8.len > 4294967295i64)) { fail ShapeTooLarge; }
+    s.clock = s.clock + 1i64;
+    if (s.texts.count == 0i64) { drop list_push(@s.texts, raw text_work()); }
+    int64:face = s.fonts[k].face;
+    FaceSlot:f = s.faces[face];
+    int64:l = raw layout_of(s, face, @f);
+    int64:p = raw plan_of(s, k, face, @f, l, props, features);
+    drop buffer_begin(@s.texts[0i64].b, run_byte_hi - run_byte_lo, s.lim, props.cluster_level, props.flags);
+    int64:n = f.file;
+    if (s.plans[p].simple && ((props.flags & SHAPE_NO_FAST_PATH) == 0u32) && (raw is_inert(paragraph_utf8[run_byte_lo...run_byte_hi], @s.plans[p].inert))) {
+        if (s.fonts[k].advances.count == 0i64) {
+            List<int32>:own = raw ascii_advances(@s.texts[0i64].w, s.files[n][0i64...s.files[n].len], @f, s.fonts[k].coords[0i64...s.fonts[k].coords.count]);
+            s.fonts[k].advances = move(own);
+        }
+        if (raw put_inert(@s.texts[0i64].b, paragraph_utf8[run_byte_lo...run_byte_hi], run_byte_lo, @s.plans[p].inert, @s.fonts[k].advances)) {
+            pass ShapeOutcome{ glyph_count: run_byte_hi - run_byte_lo, flags: SHAPE_FAST_PATH | (is (s.plans[p].known) : 0u32 : SHAPE_NO_SHAPER_FOR_SCRIPT) };
+        }
+    }
+    drop read_run(@s.texts[0i64].b, paragraph_utf8, run_byte_lo, run_byte_hi);
+    // The parts of the session that this needs have nothing in common.
+    bool:fine = raw shape_buffer(@s.texts[0i64].a, @s.texts[0i64].b, @s.texts[0i64].w, @s.texts[0i64].c, s.files[n][0i64...s.files[n].len], @f,
+                                 s.fonts[k].coords[0i64...s.fonts[k].coords.count], @s.layouts[l], @s.plans[p], props, features);
+    pass ShapeOutcome{ glyph_count: s.texts[0i64].b.len, flags: (is (fine) : 0u32 : SHAPE_BUDGET_EXHAUSTED) | (is (s.plans[p].known) : 0u32 : SHAPE_NO_SHAPER_FOR_SCRIPT) };
+};
+
+func:copy_output = int64(Buffer->:b, int64:first, GlyphInfo[]:out_info, GlyphPos[]:out_pos) never fails {
+    int64:n = is (out_info.len < out_pos.len) : out_info.len : out_pos.len;
+    if (n > b.len - first) { n = b.len - first; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        out_info[i] = raw info_at(b, first + i);
+        out_pos[i] = raw pos_at(b, first + i);
+        i = i + 1i64;
+    }
+    pass (is (n < 0i64) : 0i64 : n);
+};
+
+// Glyphs of the last run and their places, from number `first` on, as many as there is room for. Says how many these are.
+pub func:shape_output = int64(ShapeSession->:s, int64:first, GlyphInfo[]:out_info, GlyphPos[]:out_pos) never fails {
+    if ((first < 0i64) || (s.texts.count == 0i64)) { pass 0i64; }
+    pass (raw copy_output(@s.texts[0i64].b, first, out_info, out_pos));
+};
+
+// The script of the first character that has one, or 0
+pub func:guess_script = uint32(fixed uint8[]:utf8) never fails {
+    int64:at = 0i64;
+    while (at < utf8.len) decreases (utf8.len - at) {
+        Read:r = raw read_character(utf8, at);
+        uint32:script = raw lookup_script(r.c);
+        if ((script != SCRIPT_COMMON) && (script != SCRIPT_INHERITED) && (script != SCRIPT_UNKNOWN)) { pass script; }
+        at = r.stop;
+    }
+    pass 0u32;
+};

@@ -30,7 +30,7 @@ func:characters = NIL(ShapeSession->:s, FaceId:id, int64:glyphs) never fails {
     FaceSlot:f = s.faces[p];
     fixed uint8[]:cmap = raw table_in(raw face_file(s, p), f.t.cmap);
     int64:c = 0i64;
-    while (c < 1114112i64) decreases (1114112i64 - c) { drop put(out[0i64...4456448i64], c * 4i64, raw cmap_glyph(cmap, f.cmap, f.glyphs, c)); c = c + 1i64; }
+    while (c < 1114112i64) decreases (1114112i64 - c) { drop put(out[0i64...4456448i64], c * 4i64, raw cmap_glyph(cmap, f.cmap, c)); c = c + 1i64; }
     drop answer(glyphs, 0i64, 0i64, 0i64, out[0i64...4456448i64]);
     pass NIL;
 };
@@ -162,7 +162,7 @@ func:cmap_harness = int32() never fails {
     buffer:t = buffer_new(SOME);
     drop veil_bytes(t[0i64...SOME]);
     CmapChoice:c = raw choose_cmap(t[0i64...SOME], t[0i64...SOME]);
-    int64:g = (raw cmap_glyph(t[0i64...SOME], c, 500i64, raw some_int(65i64))) + (raw selected_glyph(t[0i64...SOME], c, 500i64, raw some_int(65i64), raw some_int(66i64)));
+    int64:g = (raw cmap_glyph(t[0i64...SOME], c, raw some_int(65i64))) + (raw selected_glyph(t[0i64...SOME], c, raw some_int(65i64), raw some_int(66i64)));
     if (g == 77i64) { pass 1i32; }
     pass 0i32;
 };

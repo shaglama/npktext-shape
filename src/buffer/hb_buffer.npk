@@ -25,7 +25,7 @@ pub struct:Buffer = {
     int64:ops;                      // that are left
     ClusterLevel:level;
     uint32:flags;                   // SHAPE_...
-    uint32:scratch;                 // what the shapers have found: HAS_...
+    uint32:scratch;                 // what the text has: HAS_... in glyph_props.npk
     int64:serial;                   // of ligatures
 };
 
@@ -62,6 +62,12 @@ pub func:info_at = GlyphInfo(Buffer->:b, int64:i) never fails {
     int64:at = b.base + i;
     if ((i < 0i64) || (i >= b.room) || (at < 0i64) || (at >= b.cells.count)) { pass NO_GLYPH; }
     pass b.cells[at];
+};
+
+// All glyphs of the input at once
+pub func:infos_of = fixed GlyphInfo[](Buffer->:b) never fails {
+    if ((b.base < 0i64) || (b.len < 0i64) || (b.len > b.cells.count - b.base)) { pass b.cells[0i64...0i64]; }
+    pass b.cells[b.base...(b.base + b.len)];
 };
 
 pub func:put_info = NIL(Buffer->:b, int64:i, GlyphInfo:g) never fails {
@@ -329,6 +335,19 @@ pub func:unsafe_to_concat = NIL(Buffer->:b, int64:start, int64:stop) never fails
 };
 pub func:unsafe_to_concat_from_out = NIL(Buffer->:b, int64:start, int64:stop) never fails {
     if ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) != 0u32) { drop flag_span(b, GLYPH_FLAG_UNSAFE_TO_CONCAT, start, stop, false, true); }
+    pass NIL;
+};
+
+// The same for all glyphs, however many there are.
+pub func:all_unsafe_to_concat = NIL(Buffer->:b) never fails {
+    if ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) == 0u32) { pass NIL; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop add_mask(b, false, i, GLYPH_FLAG_UNSAFE_TO_CONCAT); i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:all_unsafe_to_break = NIL(Buffer->:b) never fails {
+    drop flag_others(b, false, 0i64, b.len, raw least_cluster(b, false, 0i64, b.len, NO_CLUSTER), UNSAFE_BOTH);
     pass NIL;
 };
 

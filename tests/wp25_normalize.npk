@@ -1,0 +1,125 @@
+mod:wp25_normalize;
+
+// Each case is a font file, whose length is the first number, and behind it texts as hbx_normalize in tests/hb_internals.cc takes them. So is the answer.
+use "../src/sfnt/directory_woff.npk".*;
+use "../src/session/sfnt_cursor.npk".{table_in};
+use "../src/session/shape_session.npk".*;
+use "../src/buffer/hb_buffer.npk".*;
+use "../src/buffer/glyph_props.npk".*;
+use "../src/buffer/normalize.npk".*;
+use "../src/contracts/arrays.npk".{filled};
+use "./batch.npk".*;
+use "./words.npk".*;
+use "./veil.npk".*;
+
+func:shaper_of = Shaper(int64:i) never fails {
+    Shaper[10]:all = [Shaper.Default, Shaper.Hangul, Shaper.Hebrew, Shaper.Arabic, Shaper.Indic, Shaper.Khmer, Shaper.Myanmar, Shaper.Zawgyi, Shaper.Thai, Shaper.Universal];
+    pass (is ((i >= 0i64) && (i < 10i64)) : all[i] : Shaper.Default);
+};
+
+func:texts = NIL(fixed uint8[]:file, FaceSlot:f, fixed uint8[]:in_, Out->:o) never fails {
+    fixed uint8[]:cmap = raw table_in(file, f.t.cmap);
+    CharMap:m = raw char_map(f.cmap);
+    Buffer:b = raw buffer_make();
+    int64:at = 0i64;
+    while (at < in_.len) decreases (in_.len - at) {
+        int64:n = raw word(in_, at);
+        drop buffer_begin(@b, n, DEFAULT_SHAPE_LIMITS, raw level_of(raw word(in_, at + 12i64)), (raw word(in_, at + 16i64)) =>! uint32);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            uint32:c = (raw word(in_, at + 20i64 + 8i64 * i)) =>! uint32;
+            drop add_char(@b, c, (raw word(in_, at + 24i64 + 8i64 * i)) =>! uint32);
+            drop put_info(@b, i, raw with_character(raw info_at(@b, i), raw character_props(@b, c)));
+            i = i + 1i64;
+        }
+        drop normalize(@b, cmap, @m, raw shaper_of(raw word(in_, at + 4i64)), (raw word(in_, at + 8i64)) != 0i64);
+        drop put(o, is (b.ok) : 1i64 : 0i64);
+        drop put(o, b.len);
+        i = 0i64;
+        while (i < b.len) decreases (b.len - i) {
+            GlyphInfo:g = raw info_at(@b, i);
+            drop put(o, g.glyph_id => int64); drop put(o, g.cluster_byte_off => int64); drop put(o, g.mask_flags => int64);
+            drop put(o, g.var1 => int64); drop put(o, (g.var2 & 65535u32) => int64);
+            i = i + 1i64;
+        }
+        at = at + 20i64 + 8i64 * n;
+    }
+    pass NIL;
+};
+
+func:one = NIL(fixed uint8[]:bytes, Case:c) {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    int64:n = c.n[0i64];
+    Out:o = raw out_make();
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = bytes[c.from + i]; i = i + 1i64; }
+    FaceId:id = relay face_open(@s, move(own), 0i32);
+    int64:k = raw face_place(@s, id);
+    FaceSlot:f = s.faces[k];
+    drop texts(raw face_file(@s, k), f, bytes[(c.from + n)...c.to], @o);
+    drop answer(f.glyphs, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// --- For NIKOS: any `cmap`, and any buffer with room for 40 characters, which doesn't grow ------------------------------
+
+fixed int64:SOME = 1000i64;
+
+pub func:ensure_model = bool(Buffer->:b, int64:n) never fails { pass (n <= b.room); };
+pub func:glyph_model = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:c) never fails { pass (raw veil_int(5i64, 0i64, 65535i64)); };
+pub func:selected_model = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:c, int64:selector) never fails { pass (raw veil_int(5i64, -1i64, 65535i64)); };
+
+func:normalize_harness = int32() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    Buffer:b = raw buffer_make();
+    b.cells = raw filled(80i64, GlyphInfo{ glyph_id: (raw veil_int(3i64, 0i64, 1200000i64)) =>! uint32, cluster_byte_off: (raw veil_int(3i64, 0i64, 99i64)) =>! uint32,
+                                           mask_flags: 0u32, var1: 0u32, var2: (raw veil_int(3i64, 0i64, 65535i64)) =>! uint32 });
+    b.pos = raw filled(40i64, NO_POSITION);
+    b.room = 40i64;
+    b.max_len = 40i64;
+    b.ops = raw veil_int(99i64, 0i64, 999i64);
+    b.len = raw veil_int(9i64, 0i64, 40i64);
+    b.scratch = (raw veil_int(9i64, 0i64, 999i64)) =>! uint32;
+    CharMap:m = raw char_map(CmapChoice{ at: 7i64, kind: CmapKind.Unicode, selectors: 9i64 });
+    drop normalize(@b, t[0i64...SOME], @m, raw shaper_of(raw veil_int(3i64, 0i64, 9i64)), (raw veil_int(1i64, 0i64, 1i64)) == 1i64);
+    if (b.len == 7i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { exit (raw normalize_harness()); }
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        Result<NIL>:r = one(file.bytes[0i64...file.bytes.len], c);
+        if (r.is_error) { drop answer(-1i64, 0i64, 0i64, 0i64, file.bytes[0i64...0i64]); }
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

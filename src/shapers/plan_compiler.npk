@@ -1,0 +1,332 @@
+mod:plan_compiler;
+
+// Shaping: a run of text becomes glyphs with positions. What to do for a font, a script and the features that the user asks for is found out once and kept as a plan.
+//
+// The order of all steps is that of HarfBuzz's hb-ot-shape.cc: what characters are, clusters, the direction of the script, the shaper's own preparation,
+// mirror images, normalization, masks, `GSUB` in stages, advances, `GPOS`, and what isn't drawn.
+use "../contracts/arrays.npk".{filled};
+use "../contracts/buffer_types.npk".*;
+use "../contracts/ext_ports.npk".{lookup_mirror_cp};
+use "../session/shape_session.npk".*;
+use "../session/shaping_state.npk".*;
+use "../session/scratch.npk".{GlyfWork};
+use "../session/sfnt_cursor.npk".*;
+use "../sfnt/metrics_cmap.npk".*;
+use "../sfnt/outlines_glyf.npk".{varied_advance};
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "../buffer/normalize.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+use "../layout/gdef_common.npk".*;
+use "../layout/lookups.npk".*;
+use "../layout/gpos_engine.npk".{finish_offsets};
+use "./feature_map.npk".*;
+use "./fallback.npk".*;
+use "./default_hangul_hebrew.npk".*;
+
+fixed uint32:TAG_rvrn = 1920365166u32;
+fixed uint32:TAG_ltra = 1819570785u32;
+fixed uint32:TAG_ltrm = 1819570797u32;
+fixed uint32:TAG_rtla = 1920232545u32;
+pub fixed uint32:TAG_rtlm = 1920232557u32;
+pub fixed uint32:TAG_frac = 1718772067u32;
+pub fixed uint32:TAG_numr = 1853189490u32;
+pub fixed uint32:TAG_dnom = 1684959085u32;
+fixed uint32:TAG_rand = 1918987876u32;
+fixed uint32:TAG_Harf = 1214345830u32;
+fixed uint32:TAG_HARF_ = 1212240454u32;
+fixed uint32:TAG_Buzz = 1114995322u32;
+fixed uint32:TAG_BUZZ_ = 1112889946u32;
+fixed uint32:TAG_abvm = 1633842797u32;
+fixed uint32:TAG_blwm = 1651275629u32;
+fixed uint32:TAG_ccmp = 1667460464u32;
+fixed uint32:TAG_locl = 1819239276u32;
+fixed uint32:TAG_mark = 1835102827u32;
+fixed uint32:TAG_mkmk = 1835756907u32;
+fixed uint32:TAG_rlig = 1919707495u32;
+fixed uint32:TAG_clig = 1668049255u32;
+fixed uint32:TAG_curs = 1668641395u32;
+fixed uint32:TAG_dist = 1684632436u32;
+fixed uint32:TAG_kern = 1801810542u32;
+fixed uint32:TAG_liga = 1818847073u32;
+fixed uint32:TAG_rclt = 1919118452u32;
+
+// --- Which shaper a script has ---------------------------------------------
+
+fixed uint32[91]:UNIVERSAL_SCRIPTS = [
+    SCRIPT_TIBETAN, SCRIPT_MONGOLIAN, SCRIPT_SINHALA, SCRIPT_BUHID, SCRIPT_HANUNOO, SCRIPT_TAGALOG, SCRIPT_TAGBANWA, SCRIPT_LIMBU, SCRIPT_TAI_LE, SCRIPT_BUGINESE,
+    SCRIPT_KHAROSHTHI, SCRIPT_SYLOTI_NAGRI, SCRIPT_TIFINAGH, SCRIPT_BALINESE, SCRIPT_NKO, SCRIPT_PHAGS_PA, SCRIPT_CHAM, SCRIPT_KAYAH_LI, SCRIPT_LEPCHA,
+    SCRIPT_REJANG, SCRIPT_SAURASHTRA, SCRIPT_SUNDANESE, SCRIPT_EGYPTIAN_HIEROGLYPHS, SCRIPT_JAVANESE, SCRIPT_KAITHI, SCRIPT_MEETEI_MAYEK, SCRIPT_TAI_THAM,
+    SCRIPT_TAI_VIET, SCRIPT_BATAK, SCRIPT_BRAHMI, SCRIPT_MANDAIC, SCRIPT_CHAKMA, SCRIPT_MIAO, SCRIPT_SHARADA, SCRIPT_TAKRI, SCRIPT_DUPLOYAN, SCRIPT_GRANTHA,
+    SCRIPT_KHOJKI, SCRIPT_KHUDAWADI, SCRIPT_MAHAJANI, SCRIPT_MANICHAEAN, SCRIPT_MODI, SCRIPT_PAHAWH_HMONG, SCRIPT_PSALTER_PAHLAVI, SCRIPT_SIDDHAM, SCRIPT_TIRHUTA,
+    SCRIPT_AHOM, SCRIPT_MULTANI, SCRIPT_ADLAM, SCRIPT_BHAIKSUKI, SCRIPT_MARCHEN, SCRIPT_NEWA, SCRIPT_MASARAM_GONDI, SCRIPT_SOYOMBO, SCRIPT_ZANABAZAR_SQUARE,
+    SCRIPT_DOGRA, SCRIPT_GUNJALA_GONDI, SCRIPT_HANIFI_ROHINGYA, SCRIPT_MAKASAR, SCRIPT_MEDEFAIDRIN, SCRIPT_OLD_SOGDIAN, SCRIPT_SOGDIAN, SCRIPT_ELYMAIC,
+    SCRIPT_NANDINAGARI, SCRIPT_NYIAKENG_PUACHUE_HMONG, SCRIPT_WANCHO, SCRIPT_CHORASMIAN, SCRIPT_DIVES_AKURU, SCRIPT_KHITAN_SMALL_SCRIPT, SCRIPT_YEZIDI,
+    SCRIPT_CYPRO_MINOAN, SCRIPT_OLD_UYGHUR, SCRIPT_TANGSA, SCRIPT_TOTO, SCRIPT_VITHKUQI, SCRIPT_KAWI, SCRIPT_NAG_MUNDARI, SCRIPT_GARAY, SCRIPT_GURUNG_KHEMA,
+    SCRIPT_KIRAT_RAI, SCRIPT_OL_ONAL, SCRIPT_SUNUWAR, SCRIPT_TODHRI, SCRIPT_TULU_TIGALARI, SCRIPT_BERIA_ERFE, SCRIPT_SIDETIC, SCRIPT_TAI_YO, SCRIPT_TOLONG_SIKI,
+    SCRIPT_JURCHEN, SCRIPT_PROTO_CUNEIFORM, SCRIPT_SEAL ];
+fixed uint32[36]:LEFTWARD_SCRIPTS = [
+    SCRIPT_ARABIC, SCRIPT_HEBREW, SCRIPT_SYRIAC, SCRIPT_THAANA, SCRIPT_CYPRIOT, SCRIPT_KHAROSHTHI, SCRIPT_PHOENICIAN, SCRIPT_NKO, SCRIPT_LYDIAN, SCRIPT_AVESTAN,
+    SCRIPT_IMPERIAL_ARAMAIC, SCRIPT_INSCRIPTIONAL_PAHLAVI, SCRIPT_INSCRIPTIONAL_PARTHIAN, SCRIPT_OLD_SOUTH_ARABIAN, SCRIPT_OLD_TURKIC, SCRIPT_SAMARITAN,
+    SCRIPT_MANDAIC, SCRIPT_MEROITIC_CURSIVE, SCRIPT_MEROITIC_HIEROGLYPHS, SCRIPT_MANICHAEAN, SCRIPT_MENDE_KIKAKUI, SCRIPT_NABATAEAN, SCRIPT_OLD_NORTH_ARABIAN,
+    SCRIPT_PALMYRENE, SCRIPT_PSALTER_PAHLAVI, SCRIPT_HATRAN, SCRIPT_ADLAM, SCRIPT_HANIFI_ROHINGYA, SCRIPT_OLD_SOGDIAN, SCRIPT_SOGDIAN, SCRIPT_ELYMAIC,
+    SCRIPT_CHORASMIAN, SCRIPT_YEZIDI, SCRIPT_OLD_UYGHUR, SCRIPT_GARAY, SCRIPT_SIDETIC ];
+
+func:in_list = bool(fixed uint32[]:list, uint32:tag) never fails {
+    int64:i = 0i64;
+    while (i < list.len) decreases (list.len - i) { if (list[i] == tag) { pass true; } i = i + 1i64; }
+    pass false;
+};
+
+// 1 for a script that runs from right to left, -1 for one that runs to the right, and 0 for the few that were written both ways
+pub func:native_leftward = int64(uint32:script) never fails {
+    if (raw in_list(LEFTWARD_SCRIPTS[0i64...36i64], script)) { pass 1i64; }
+    if ((script == SCRIPT_OLD_HUNGARIAN) || (script == SCRIPT_OLD_ITALIC) || (script == SCRIPT_RUNIC) || (script == SCRIPT_TIFINAGH)) { pass 0i64; }
+    pass -1i64;
+};
+
+fixed uint32:TAG_mymr = 1836674418u32;
+fixed uint32:TAG_latn = 1818326126u32;
+fixed uint32:TAG_hebr = 1751474802u32;
+fixed uint32:SCRIPT_ZAWGYI = 1365336423u32;
+
+// The shaper for a script, when the font has its rules under the tag `chosen`. Fonts whose rules are for any script get the default one.
+func:shaper_for = Shaper(uint32:script, uint32:chosen) never fails {
+    bool:any_script = (chosen == TAG_DFLT) || (chosen == TAG_latn);
+    if (script == SCRIPT_ARABIC) { pass Shaper.Arabic; }
+    if (script == SCRIPT_SYRIAC) { pass (is (chosen == TAG_DFLT) : Shaper.Default : Shaper.Arabic); }
+    if ((script == SCRIPT_THAI) || (script == SCRIPT_LAO)) { pass Shaper.Thai; }
+    if (script == SCRIPT_HANGUL) { pass Shaper.Hangul; }
+    if (script == SCRIPT_HEBREW) { pass Shaper.Hebrew; }
+    if ((script == SCRIPT_BENGALI) || (script == SCRIPT_DEVANAGARI) || (script == SCRIPT_GUJARATI) || (script == SCRIPT_GURMUKHI) || (script == SCRIPT_KANNADA) ||
+        (script == SCRIPT_MALAYALAM) || (script == SCRIPT_ORIYA) || (script == SCRIPT_TAMIL) || (script == SCRIPT_TELUGU)) {
+        if (any_script) { pass Shaper.Default; }
+        pass (is ((chosen & 255u32) == 51u32) : Shaper.Universal : Shaper.Indic);           // a tag with a 3 at its end
+    }
+    if (script == SCRIPT_KHMER) { pass Shaper.Khmer; }
+    if (script == SCRIPT_MYANMAR) { pass (is (any_script || (chosen == TAG_mymr)) : Shaper.Default : Shaper.Myanmar); }
+    if (script == SCRIPT_ZAWGYI) { pass Shaper.Zawgyi; }
+    if (raw in_list(UNIVERSAL_SCRIPTS[0i64...91i64], script)) { pass (is (any_script) : Shaper.Default : Shaper.Universal); }
+    pass Shaper.Default;
+};
+
+// --- The wishes of a plan --------------------------------------------------
+
+// Whether a shaper wants more features than all text has
+func:has_wishes = bool(Shaper:how) never fails { pass ((how != Shaper.Default) && (how != Shaper.Hebrew) && (how != Shaper.Thai) && (how != Shaper.Zawgyi)); };
+func:shaper_wishes = NIL(Wishes->:w, Shaper:how) never fails {
+    if (how == Shaper.Hangul) { drop hangul_wishes(w); }
+    pass NIL;
+};
+func:shaper_last_wishes = NIL(Wishes->:w, Shaper:how) never fails {
+    if (how == Shaper.Hangul) { drop hangul_last_wishes(w); }
+    pass NIL;
+};
+
+pub func:is_whole = bool(Feature:f) pure never fails { pass ((f.byte_lo == 0u32) && (f.byte_hi == WHOLE_RUN)); };
+
+pub func:collect_wishes = NIL(Wishes->:w, Shaper:how, bool:leftwards, fixed Feature[]:asked) never fails {
+    drop enable(w, TAG_rvrn, 0u32);
+    drop end_stage(w, Pause.Nothing);
+    if (leftwards) { drop enable(w, TAG_rtla, 0u32); drop offer(w, TAG_rtlm, 0u32); }
+    else { drop enable(w, TAG_ltra, 0u32); drop enable(w, TAG_ltrm, 0u32); }
+    drop offer(w, TAG_frac, 0u32);              // around a fraction slash
+    drop offer(w, TAG_numr, 0u32);
+    drop offer(w, TAG_dnom, 0u32);
+    drop wish(w, TAG_rand, ON_EVERYWHERE | PICKS_AT_RANDOM, 255i64);
+    drop enable(w, TAG_Harf, 0u32);
+    drop enable(w, TAG_HARF_, 0u32);
+    drop shaper_wishes(w, how);
+    drop enable(w, TAG_Buzz, 0u32);
+    drop enable(w, TAG_BUZZ_, 0u32);
+    drop enable(w, TAG_abvm, 0u32);
+    drop enable(w, TAG_blwm, 0u32);
+    drop enable(w, TAG_ccmp, 0u32);
+    drop enable(w, TAG_locl, 0u32);
+    drop enable(w, TAG_mark, SEES_JOINERS);
+    drop enable(w, TAG_mkmk, SEES_JOINERS);
+    drop enable(w, TAG_rlig, 0u32);
+    drop enable(w, TAG_calt, 0u32);
+    drop enable(w, TAG_clig, 0u32);
+    drop enable(w, TAG_curs, 0u32);
+    drop enable(w, TAG_dist, 0u32);
+    drop enable(w, TAG_kern, HAS_FALLBACK);
+    drop enable(w, TAG_liga, 0u32);
+    drop enable(w, TAG_rclt, 0u32);
+    int64:i = 0i64;
+    while (i < asked.len) decreases (asked.len - i) {
+        drop wish(w, asked[i].tag, is (raw is_whole(asked[i])) : ON_EVERYWHERE : 0u32, asked[i].value => int64);
+        i = i + 1i64;
+    }
+    drop shaper_last_wishes(w, how);
+    pass NIL;
+};
+
+// --- Plans -----------------------------------------------------------------
+
+// Whether marks lose their width, and when: 0 never, 1 before `GPOS`, 2 after it
+pub func:flattening = int64(Shaper:how) never fails {
+    if ((how == Shaper.Universal) || (how == Shaper.Myanmar)) { pass 1i64; }
+    if ((how == Shaper.Default) || (how == Shaper.Hebrew) || (how == Shaper.Arabic) || (how == Shaper.Thai)) { pass 2i64; }
+    pass 0i64;
+};
+// Whether a font without rules for places gets help
+func:helps_out = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Arabic)); };
+
+// The shapers that there are. For the others the default one steps in.
+func:is_there = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Zawgyi)); };
+
+// Whether a lookup of a list can begin with a glyph. It can't do anything else without looking the glyph up first.
+func:begins_with = bool(fixed uint8[]:t, TableLookups->:l, List<LookupUse>->:used, int64:glyph, bool:positioning) never fails {
+    int64:i = 0i64;
+    while (i < used.count) decreases (used.count - i) {
+        LookupInfo:info = raw lookup_info(l, (<-used)[i].lookup);
+        int64:k = 0i64;
+        while (k < info.count) decreases (info.count - k) {
+            PartInfo:p = is (info.first + k < l.parts.count) : l.parts[info.first + k] : NO_PART;
+            if (raw may_have(p.digest, glyph =>! uint32)) {
+                if ((raw coverage(t, raw first_coverage(t, Subtable{ at: p.at, kind: p.kind }, positioning), glyph)) >= 0i64) { pass true; }
+            }
+            k = k + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+// Fills the list for the fast path. Marks aren't in it, since they lose their width.
+func:find_inert = NIL(ShapePlan->:p, fixed uint8[]:file, FaceSlot->:f, FaceLayout->:l) never fails {
+    fixed uint8[]:cmap = raw table_in(file, f.t.cmap);
+    fixed uint8[]:gdef = raw table_in(file, f.t.gdef);
+    int64:i = 0i64;
+    while ((i < ASCII_COUNT) && (i < p.inert.count)) decreases (ASCII_COUNT - i) {
+        int64:g = raw cmap_glyph(cmap, f.cmap, ASCII_FIRST + i);
+        if ((g > 0i64) && (((raw glyph_kind(gdef, l.gdef, g)) & MARK_GLYPH) == 0i64)) {
+            if (!(raw begins_with(raw table_in(file, f.t.gsub), @l.subs, @p.map.subs, g, false))) {
+                if (!p.moves || !(raw begins_with(raw table_in(file, f.t.gpos), @l.moves, @p.map.moves, g, true))) { p.inert[i] = g =>! int32; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:make_plan = ShapePlan(fixed uint8[]:file, FaceSlot->:f, FaceLayout->:l, ShapeProps:props, fixed Feature[]:asked, int64:sub_variation, int64:pos_variation, FontId:font,
+                          fixed int32[]:coords) never fails {
+    fixed uint8[]:gsub = raw table_in(file, f.t.gsub);
+    fixed uint8[]:gpos = raw table_in(file, f.t.gpos);
+    LayoutTable:subs = l.subs.layout;
+    LayoutTable:moves = l.moves.layout;
+    uint32[3]:tags = raw script_tags(props.script);
+    ScriptChoice:sub_script = raw choose_script(gsub, subs, tags);
+    ScriptChoice:pos_script = raw choose_script(gpos, moves, tags);
+    int64:sub_language = raw choose_language(gsub, sub_script.at, props.language);
+    int64:pos_language = raw choose_language(gpos, pos_script.at, props.language);
+    Shaper:how = raw shaper_for(props.script, sub_script.tag);
+    bool:known = raw is_there(how);
+    if (!known) { how = Shaper.Default; }
+    Wishes:w = raw wishes_make();
+    drop collect_wishes(@w, how, props.dir == Direction.Rtl, asked);
+    if ((asked.len > 0i64) || (raw has_wishes(how))) { drop merge_wishes(@w); }           // the usual ones are all different
+    FeatureMap:m = raw map_make();
+    int64:required = raw required_feature(gsub, sub_language);
+    drop choose_features(@m, @w, gsub, subs, sub_language, gpos, moves, pos_language, raw feature_tag(gsub, subs, required));
+    drop choose_lookups(@m, @w, gsub, subs, sub_language, sub_variation, gpos, moves, pos_language, pos_variation, raw table_in(file, f.t.gdef), l.gdef.store, coords);
+    List<Feature>:kept = raw list_init::<Feature>(is (asked.len > 0i64) : asked.len : 1i64);
+    int64:i = 0i64;
+    while (i < asked.len) decreases (asked.len - i) { drop list_push(@kept, asked[i]); i = i + 1i64; }
+    ShapePlan:p = ShapePlan{ face: f.id, dir: props.dir, script: props.script, language: props.language, sub_variation: sub_variation, pos_variation: pos_variation, font: font, asked: move(kept),
+                             used: 0i64, how: how, known: known, map: move(m), kern_mask: 0u32, marks_placed: false, flat_marks: false, back: false, guess_places: false, guess_kinds: false, moves: false,
+                             kerns: false, masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], simple: false, inert: raw filled(ASCII_COUNT, -1i32) };
+    FeatureUse:kern = raw use_of(@p.map, TAG_kern);
+    p.kern_mask = kern.mask;
+    p.guess_kinds = l.gdef.classes == 0i64;
+    // Old Hebrew fonts have rules under another script that do harm.
+    p.moves = ((raw u16_at(gpos, 0i64)) != 0i64) && !((how == Shaper.Hebrew) && (pos_script.tag != TAG_hebr));
+    KernKinds:kinds = raw kern_kinds(raw table_in(file, f.t.kern));
+    p.kerns = ((kern.pos < 0i64) || !p.moves) && kinds.there && (raw helps_out(how));
+    p.flat_marks = ((raw flattening(how)) != 0i64) && !(p.kerns && kinds.programs);
+    p.marks_placed = p.moves && ((raw one_mask(@p.map, TAG_mark)) != 0u32);
+    p.back = !p.moves && !(p.kerns && kinds.crosswise);
+    p.guess_places = p.back && (raw helps_out(how));
+    p.simple = (how == Shaper.Default) && (props.dir == Direction.Ltr) && ((raw native_leftward(props.script)) <= 0i64) && !p.kerns;
+    if (p.simple) { drop find_inert(@p, file, f, l); }
+    pass p;
+};
+
+func:same_asked = bool(ShapeSession->:s, int64:k, fixed Feature[]:asked) never fails {
+    if (s.plans[k].asked.count != asked.len) { pass false; }
+    int64:i = 0i64;
+    while (i < asked.len) decreases (asked.len - i) {
+        Feature:x = s.plans[k].asked[i];
+        Feature:y = asked[i];
+        if ((x.tag != y.tag) || (x.value != y.value) || ((raw is_whole(x)) != (raw is_whole(y)))) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// --- What the session keeps ------------------------------------------------
+
+func:read_layout = FaceLayout(fixed uint8[]:file, FaceSlot->:f) never fails {
+    fixed uint8[]:gdef = raw table_in(file, f.t.gdef);
+    Gdef:g = raw gdef_places(gdef);
+    fixed uint8[]:gsub = raw table_in(file, f.t.gsub);
+    fixed uint8[]:gpos = raw table_in(file, f.t.gpos);
+    TableLookups:subs = raw table_lookups(gsub, false);
+    TableLookups:moves = raw table_lookups(gpos, true);
+    bool:varying = (raw has_varying_lookups(gsub, subs.layout)) || (raw has_varying_lookups(gpos, moves.layout));
+    pass FaceLayout{ face: f.id, chars: raw char_map(f.cmap), subs: move(subs), moves: move(moves), varying: varying, gdef: g, sets: raw mark_set_count(gdef, g), used: 0i64 };
+};
+
+fixed int64:MOST_LAYOUTS = 64i64;
+
+// The place of what is known of a face. `i` is the place of the face.
+pub func:layout_of = int64(ShapeSession->:s, int64:i, FaceSlot->:f) never fails {
+    int64:oldest = 0i64;
+    int64:k = 0i64;
+    while (k < s.layouts.count) decreases (s.layouts.count - k) {
+        if (s.layouts[k].face.i == f.id.i) { s.layouts[k].used = s.clock; pass k; }
+        if (s.layouts[k].used < s.layouts[oldest].used) { oldest = k; }
+        k = k + 1i64;
+    }
+    if (s.layouts.count >= MOST_LAYOUTS) { discard(raw list_swap_remove(@s.layouts, oldest)); }
+    FaceLayout:l = raw read_layout(raw face_file(s, i), f);
+    l.used = s.clock;
+    drop list_push(@s.layouts, move(l));
+    pass (s.layouts.count - 1i64);
+};
+
+func:variation_of = int64(ShapeSession->:s, int64:font, int64:i, FaceSlot->:f, int64:layout, bool:positioning) never fails {
+    fixed uint8[]:file = raw face_file(s, i);
+    LayoutTable:l = is (positioning) : s.layouts[layout].moves.layout : s.layouts[layout].subs.layout;
+    if (l.variations == 0i64) { pass -1i64; }
+    pass (raw find_variations(raw table_in(file, is (positioning) : f.t.gpos : f.t.gsub), l, raw table_in(file, f.t.gdef), s.layouts[layout].gdef.store,
+                              s.fonts[font].coords[0i64...s.fonts[font].coords.count]));
+};
+
+func:new_plan = ShapePlan(ShapeSession->:s, int64:font, int64:i, FaceSlot->:f, int64:layout, ShapeProps:props, fixed Feature[]:asked, int64:sub, int64:pos, FontId:own) never fails {
+    pass (raw make_plan(raw face_file(s, i), f, @s.layouts[layout], props, asked, sub, pos, own, s.fonts[font].coords[0i64...s.fonts[font].coords.count]));
+};
+
+// The place of the plan for a run with these properties
+pub func:plan_of = int64(ShapeSession->:s, int64:font, int64:i, FaceSlot->:f, int64:layout, ShapeProps:props, fixed Feature[]:asked) never fails {
+    int64:sub = raw variation_of(s, font, i, f, layout, false);
+    int64:pos = raw variation_of(s, font, i, f, layout, true);
+    FontId:own = is (s.layouts[layout].varying) : s.fonts[font].id : NO_FONT;
+    int64:oldest = 0i64;
+    int64:k = 0i64;
+    while (k < s.plans.count) decreases (s.plans.count - k) {
+        if ((s.plans[k].face.i == f.id.i) && (s.plans[k].dir == props.dir) && (s.plans[k].script == props.script) && (s.plans[k].language == props.language) &&
+            (s.plans[k].sub_variation == sub) && (s.plans[k].pos_variation == pos) && (s.plans[k].font.i == own.i)) {
+            if (raw same_asked(s, k, asked)) { s.plans[k].used = s.clock; pass k; }
+        }
+        if (s.plans[k].used < s.plans[oldest].used) { oldest = k; }
+        k = k + 1i64;
+    }
+    if ((s.plans.count >= s.lim.max_plans) && (s.plans.count > 0i64)) { discard(raw list_swap_remove(@s.plans, oldest)); }
+    ShapePlan:p = raw new_plan(s, font, i, f, layout, props, asked, sub, pos, own);
+    p.used = s.clock;
+    drop list_push(@s.plans, move(p));
+    pass (s.plans.count - 1i64);
+};

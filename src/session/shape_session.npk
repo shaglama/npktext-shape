@@ -6,6 +6,7 @@ pub use "../contracts/errors.npk".*;
 pub use "../contracts/handles.npk".*;
 pub use "../contracts/ot_types.npk".*;
 use "./scratch.npk".*;
+use "./shaping_state.npk".{ShapePlan, FaceLayout, TextWork};
 
 fixed int64:SLOTS = 1048576i64;                 // of each kind, 2^20. A handle is its slot and how often that was used before
 fixed int64:LAST_ID = 9223372036853727231i64;   // 2^63 - 1 - 2^20: no number after this one can follow
@@ -21,13 +22,6 @@ pub struct:FaceTables = {
     TableRange:cpal; TableRange:colr; TableRange:svg; TableRange:cbdt; TableRange:cblc; TableRange:sbix;
     TableRange:gdef; TableRange:gsub; TableRange:gpos;
 };
-
-// Which subtable of `cmap` is read, and how. Symbol fonts have their characters at U+F000 too, Arabic fonts
-// for Windows 3.1 have them at places of their own there, and old Macintosh fonts have another encoding.
-#[derive(Copy)]
-pub enum:CmapKind = { Unicode; Symbol; SimpleArabic; TraditionalArabic; MacRoman; Ascii; };
-#[derive(Copy)]
-pub struct:CmapChoice = { int64:at; CmapKind:kind; int64:selectors; };     // places in `cmap`, 0 for none
 
 #[derive(Copy)]
 pub struct:FaceSlot = {
@@ -48,6 +42,7 @@ pub struct:FontSlot = {
     sealed int64:next_free;
     sealed int64:face;          // in `faces`
     List<int32>:coords;         // F2Dot14, one for each axis. None when all are 0
+    List<int32>:advances;       // of the characters from U+0020 to U+007E, for the fast path. Empty until it is needed
 };
 
 pub struct:ShapeSession = {
@@ -64,6 +59,10 @@ pub struct:ShapeSession = {
     sealed List<GlyfWork>:glyf_works;   // one, unless it is lent
     sealed List<CffWork>:cff_works;
     sealed List<PaintWork>:paint_works;
+    List<TextWork>:texts;       // one, with the glyphs of the last run
+    List<ShapePlan>:plans;
+    List<FaceLayout>:layouts;
+    int64:clock;                        // counts runs, to know which plan was used last
 };
 
 func:no_tables = FaceTables() pure never fails {
@@ -78,7 +77,7 @@ pub func:no_face_slot = FaceSlot() never fails {
 };
 
 func:no_font_slot = FontSlot(FontId:id) never fails {
-    pass FontSlot{ id: id, live: false, next_free: 0i64, face: 0i64, coords: raw list_init::<int32>(1i64) };
+    pass FontSlot{ id: id, live: false, next_free: 0i64, face: 0i64, coords: raw list_init::<int32>(1i64), advances: raw list_init::<int32>(1i64) };
 };
 
 func:bounded = int64(int64:v, int64:most) pure never fails { pass (is (v < 0i64) : 0i64 : (is (v > most) : most : v)); };
@@ -92,7 +91,8 @@ pub func:session_init = ShapeSession(ShapeLimits:lim) never fails {
     ShapeSession:s = ShapeSession{ lim: l, held: 0i64, open_faces: 0i64, files: raw list_init::<buffer>(4i64), users: raw list_init::<int64>(4i64),
                                    faces: raw list_init::<FaceSlot>(4i64), fonts: raw list_init::<FontSlot>(4i64), free_face: 0i64, free_font: 0i64,
                                    glyf_works: raw list_init::<GlyfWork>(1i64), cff_works: raw list_init::<CffWork>(1i64),
-                                   paint_works: raw list_init::<PaintWork>(1i64) };
+                                   paint_works: raw list_init::<PaintWork>(1i64), texts: raw list_init::<TextWork>(1i64),
+                                   plans: raw list_init::<ShapePlan>(4i64), layouts: raw list_init::<FaceLayout>(4i64), clock: 0i64 };
     drop list_push(@s.files, buffer_new(0i64));
     drop list_push(@s.users, 0i64);
     drop list_push(@s.faces, raw no_face_slot());
@@ -127,6 +127,15 @@ pub func:lend_paint_work = PaintWork(ShapeSession->:s) never fails {
 };
 pub func:return_paint_work = NIL(ShapeSession->:s, move PaintWork:w) never fails {
     if (s.paint_works.count == 0i64) { drop list_push(@s.paint_works, move(w)); }
+    pass NIL;
+};
+
+// Forgets what was kept for shaping with a face.
+func:forget_layout = NIL(ShapeSession->:s, FaceId:id) never fails {
+    int64:i = s.plans.count;
+    while (i > 0i64) decreases i { i = i - 1i64; if (s.plans[i].face.i == id.i) { discard(raw list_swap_remove(@s.plans, i)); } }
+    i = s.layouts.count;
+    while (i > 0i64) decreases i { i = i - 1i64; if (s.layouts[i].face.i == id.i) { discard(raw list_swap_remove(@s.layouts, i)); } }
     pass NIL;
 };
 
@@ -228,6 +237,7 @@ pub func:face_close = NIL(ShapeSession->:s, FaceId:id) never fails {
         k = k + 1i64;
     }
     drop leave_file(s, s.faces[i].file);
+    drop forget_layout(s, id);
     FaceSlot:gone = raw no_face_slot();
     gone.id = id;
     if (id.i <= LAST_ID) {
@@ -252,7 +262,7 @@ pub func:font_place = int64(ShapeSession->:s, FontId:id) never fails {
 pub func:session_add_font = FontId(ShapeSession->:s, int64:face, move List<int32>:coords) {
     int64:i = s.free_font;
     if ((i == 0i64) && (s.fonts.count >= SLOTS)) { fail ShapeNoSlot; }
-    FontSlot:f = FontSlot{ id: FontId{ i: s.fonts.count }, live: true, next_free: 0i64, face: face, coords: move(coords) };
+    FontSlot:f = FontSlot{ id: FontId{ i: s.fonts.count }, live: true, next_free: 0i64, face: face, coords: move(coords), advances: raw list_init::<int32>(1i64) };
     if (i > 0i64) {
         s.free_font = s.fonts[i].next_free;
         f.id = FontId{ i: s.fonts[i].id.i + SLOTS };

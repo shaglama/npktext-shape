@@ -1,0 +1,173 @@
+mod:fallback_marks;
+
+// Marks in fonts that have no rules for their places: each goes above or below its letter by what Unicode says about it, in the middle or to a side, and
+// those after it farther out. After HarfBuzz's hb-ot-shape-fallback.cc.
+use "../contracts/buffer_types.npk".*;
+use "../contracts/ot_types.npk".{saturated};
+use "../session/shape_session.npk".{FaceSlot};
+use "../session/scratch.npk".{GlyfWork, CffWork};
+use "../sfnt/metrics_cmap.npk".{HmtxShape};
+use "../sfnt/extents.npk".*;
+use "../sfnt/outlines_glyf.npk".{varied_advance};
+use "../ucd/ucd_lookup.npk".{GC_MN};
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+
+fixed int64:BELOW = 220i64;
+fixed int64:BELOW_RIGHT = 222i64;
+fixed int64:ABOVE_LEFT = 228i64;
+fixed int64:ABOVE = 230i64;
+fixed int64:ABOVE_RIGHT = 232i64;
+
+// Where a mark goes: its combining class when this says so, else what is known of its script.
+func:place_class = int64(uint32:c, int64:class) never fails {
+    if (class >= 200i64) { pass class; }
+    int64:k = class;
+    if ((c >= 3584u32) && (c < 3840u32)) {              // Thai and Lao
+        if (k == 0i64) {
+            if ((c == 3633u32) || ((c >= 3636u32) && (c <= 3639u32)) || (c == 3655u32) || ((c >= 3660u32) && (c <= 3662u32))) { k = ABOVE_RIGHT; }
+            if ((c == 3761u32) || ((c >= 3764u32) && (c <= 3767u32)) || (c == 3771u32) || (c == 3788u32) || (c == 3789u32)) { k = ABOVE; }
+            if (c == 3772u32) { k = BELOW; }
+        } else if (c == 3642u32) { k = BELOW_RIGHT; }
+    }
+    // The classes that are changed to sort marks: Hebrew, Arabic, Thai, Lao, Tibetan
+    if (((k >= 15i64) && (k <= 25i64)) || (k == 30i64) || (k == 33i64) || (k == 118i64) || (k == 129i64) || (k == 131i64)) { pass BELOW; }
+    if (k == 13i64) { pass 214i64; }
+    if ((k == 10i64) || (k == 107i64)) { pass ABOVE_RIGHT; }
+    if ((k == 11i64) || (k == 14i64)) { pass ABOVE_LEFT; }
+    if ((k == 26i64) || ((k >= 27i64) && (k <= 36i64)) || (k == 122i64) || (k == 132i64)) { pass ABOVE; }
+    if (k == 3i64) { pass BELOW_RIGHT; }
+    pass k;
+};
+
+// Before characters become glyphs: marks get the class that says where they go.
+pub func:find_places = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        if ((raw unicode_category(g)) == GC_MN) { drop put_info(b, i, raw with_class(g, raw place_class(g.glyph_id, raw sort_class(g)))); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The room that is taken, as HarfBuzz has it: from the upper left corner, the height downwards and so mostly below 0
+#[derive(Copy)]
+struct:Room = { int64:x; int64:y; int64:width; int64:height; };
+
+func:halved = int64(int64:v) pure never fails { pass (v / 2i64); };
+
+// Puts a mark on what is there, and gives the room with it.
+func:put_mark = Room(Buffer->:b, int64:i, GlyphBox:m, Room:taken, int64:class, int64:gap, bool:leftwards) never fails {
+    Room:r = taken;
+    int64:width = m.right - m.left;
+    int64:height = m.bottom - m.top;
+    int64:x = r.x + (raw halved(r.width - width)) - m.left;
+    if ((class == 233i64) || (class == 234i64)) { x = (is (leftwards) : r.x : (r.x + r.width)) - (raw halved(width)) - m.left; }          // over two letters
+    if ((class == 200i64) || (class == 218i64) || (class == ABOVE_LEFT)) { x = r.x - m.left; }
+    if ((class == 216i64) || (class == BELOW_RIGHT) || (class == ABOVE_RIGHT)) { x = r.x + r.width - width - m.left; }
+    int64:y = 0i64;
+    if ((class == 233i64) || (class == 218i64) || (class == BELOW) || (class == BELOW_RIGHT) || (class == 200i64) || (class == 202i64)) {
+        if ((class != 200i64) && (class != 202i64)) { r.height = r.height - gap; }
+        y = r.y + r.height - m.top;
+        if ((gap > 0i64) == (y > 0i64)) { r.height = r.height - y; y = 0i64; }              // one that is low enough stays there
+        r.height = r.height + height;
+    }
+    else if ((class == 234i64) || (class == ABOVE_LEFT) || (class == ABOVE) || (class == ABOVE_RIGHT) || (class == 214i64) || (class == 216i64)) {
+        if ((class != 214i64) && (class != 216i64)) { r.y = r.y + gap; r.height = r.height - gap; }
+        y = r.y - m.top - height;
+        if ((gap > 0i64) != (y > 0i64)) {               // one that is high already comes down half of the way only
+            int64:back = 0i64 - (raw halved(y));
+            r.y = r.y + back;
+            r.height = r.height - back;
+            y = y + back;
+        }
+        r.y = r.y - height;
+        r.height = r.height + height;
+    }
+    GlyphPos:p = raw pos_at(b, i);
+    p.x_offset = raw saturated(x);
+    p.y_offset = raw saturated(y);
+    drop put_pos(b, i, p);
+    pass r;
+};
+
+// The marks from behind the letter at `base` to `stop`
+func:put_marks = NIL(Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, int64:base, int64:stop, bool:leftwards, bool:asked_left,
+                     bool:back) never fails {
+    drop unsafe_to_break(b, base, stop);
+    GlyphInfo:letter = raw info_at(b, base);
+    GlyphPos:own = raw pos_at(b, base);
+    GlyphBox:box = raw glyph_box(w, c, file, f, m, coords, letter.glyph_id => int64);
+    int64:i = base + 1i64;
+    if (!box.there) {
+        while (i < stop) decreases (stop - i) {
+            GlyphPos:p = raw pos_at(b, i);
+            if ((raw unicode_category(raw info_at(b, i))) == GC_MN) {
+                if (back) { p.x_offset = raw saturated((p.x_offset => int64) - (p.x_advance => int64)); }
+                p.x_advance = 0i32;
+                drop put_pos(b, i, p);
+            }
+            i = i + 1i64;
+        }
+        pass NIL;
+    }
+    // The advance is a better measure than the ink, and spaces have none.
+    Room:whole = Room{ x: own.x_offset => int64, y: box.top + (own.y_offset => int64), width: raw varied_advance(w, file, f, m, coords, letter.glyph_id => int64), height: box.bottom - box.top };
+    int64:gap = f.units_per_em / 16i64;
+    int64:parts = raw lig_parts(letter);
+    int64:shift = is (leftwards) : 0i64 : (0i64 - (own.x_advance => int64));
+    Room:part = whole;
+    Room:taken = whole;
+    int64:last_part = -1i64;
+    int64:last_class = 255i64;
+    while (i < stop) decreases (stop - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        int64:class = raw sort_class(g);
+        if (class != 0i64) {
+            if (parts > 1i64) {
+                int64:its = (raw lig_part(g)) - 1i64;
+                if (((raw lig_id(letter)) == 0i64) || ((raw lig_id(letter)) != (raw lig_id(g))) || (its >= parts)) { its = parts - 1i64; }
+                if (its != last_part) {
+                    last_part = its;
+                    last_class = 255i64;
+                    part = whole;
+                    part.x = whole.x + (is (asked_left) : (parts - 1i64 - its) : its) * whole.width / parts;
+                    part.width = whole.width / parts;
+                }
+            }
+            if (class != last_class) { last_class = class; taken = part; }
+            GlyphBox:mark = raw glyph_box(w, c, file, f, m, coords, g.glyph_id => int64);
+            if (mark.there) { taken = raw put_mark(b, i, mark, taken, class, gap, leftwards); }
+            GlyphPos:p = raw pos_at(b, i);
+            p.x_advance = 0i32;
+            p.x_offset = raw saturated((p.x_offset => int64) + shift);
+            drop put_pos(b, i, p);
+        } else {
+            int64:v = (raw pos_at(b, i)).x_advance => int64;
+            shift = is (leftwards) : (shift + v) : (shift - v);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:is_passed = bool(GlyphInfo:g) never fails { pass ((raw is_hidden(g)) || (raw ignorable(g))); };
+
+// After `GPOS`, which had nothing about marks. `back`: marks lose their width to the left.
+pub func:place_marks = NIL(Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, bool:leftwards, bool:asked_left, bool:back) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:stop = i + 1i64;
+        if (!(raw is_unicode_mark(raw info_at(b, i)))) {
+            while (stop < b.len) decreases (b.len - stop) {
+                GlyphInfo:g = raw info_at(b, stop);
+                if (!(raw is_passed(g)) && !(raw is_unicode_mark(g))) { break; }
+                stop = stop + 1i64;
+            }
+            if (stop - i > 1i64) { drop put_marks(b, w, c, file, f, m, coords, i, stop, leftwards, asked_left, back); }
+        }
+        i = stop;
+    }
+    pass NIL;
+};

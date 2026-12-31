@@ -157,10 +157,10 @@ def made_condition(chance: random.Random, axes: int, deep: int) -> bytes:
     return pointers(struct.pack(">H", 5) if kind == 5 else struct.pack(">HB", kind, len(parts)), 3, parts)
 
 
-def made_layout(chance: random.Random, glyphs: int, axes: int) -> bytes:
-    """A `GSUB` with scripts, features and lookups at random, and features that depend on the position"""
-    features, lookups = chance.randrange(1, 12), chance.randrange(1, 9)
-    tags = sorted(chance.choices((b"liga", b"kern", b"ss01", b"calt", b"aalt", b"locl"), k=features))
+def made_layout(chance: random.Random, glyphs: int, axes: int, own: list[bytes] = (), known: tuple[bytes, ...] = (b"liga", b"kern", b"ss01", b"calt", b"aalt", b"locl")) -> bytes:
+    """A `GSUB` or `GPOS` with scripts, features and lookups at random, or these lookups of the caller's, and features that depend on the position"""
+    features, lookups = chance.randrange(1, 12), len(own) or chance.randrange(1, 9)
+    tags = sorted(chance.choices(known, k=features))
     some = lambda most: (lambda n: struct.pack(f">H{n}H", n, *(chance.randrange(most) for _ in range(n))))(chance.randrange(6))
     language = lambda: struct.pack(">2H", 0, chance.choice((65535, chance.randrange(features)))) + some(features)
     feature = lambda: bytes(2) + some(lookups)
@@ -181,11 +181,17 @@ def made_layout(chance: random.Random, glyphs: int, axes: int) -> bytes:
     conditions = [pointers(struct.pack(">H", n), 4, [made_condition(chance, axes, 3) for _ in range(n)]) for n in (chance.randrange(1, 4) for _ in range(count))]
     changed = [sorted(chance.sample(range(features), chance.randrange(1, features + 1))) for _ in range(count)]
     others = [joined(struct.pack(">3H", 1, 0, len(c)) + b"".join(struct.pack(">HI", f, 0) for f in c), [(8 + 6 * i, 4, feature()) for i in range(len(c))]) for c in changed]
+    varying = joined(struct.pack(">2HI", 1, 0, count) + bytes(8 * count), [p for i in range(count) for p in ((8 + 8 * i, 4, conditions[i]), (12 + 8 * i, 4, others[i]))])
+    if own and chance.random() < 0.5:         # Newer ones say it for single lookups too. Their places count from the start of the table, which is why they are written last
+        single = sorted(chance.sample(range(features), chance.randrange(1, features + 1)))
+        lists = [joined(struct.pack(">3HI", 1, 0, chance.randrange(2), n) + bytes(8 * n), [p for i in range(n) for p in ((10 + 8 * i, 4, made_condition(chance, axes, 3)), (14 + 8 * i, 4, some(lookups)))])
+                 for n in (chance.randrange(4) for _ in single)]
+        varying = joined(struct.pack(">2HI", 1, 1, count) + bytes(8 * count) + struct.pack(">I", len(single)) + b"".join(struct.pack(">HI", f, 0) for f in single), [
+            *(p for i in range(count) for p in ((8 + 8 * i, 4, conditions[i]), (12 + 8 * i, 4, others[i]))), *((14 + 8 * count + 6 * i, 4, l) for i, l in enumerate(lists))])
     return joined(struct.pack(">5HI", 1, 1, 0, 0, 0, 0), [
         (4, 2, joined(struct.pack(">H", len(names)) + b"".join(n + bytes(2) for n in names), [(6 + 6 * i, 2, script()) for i in range(len(names))])),
         (6, 2, joined(struct.pack(">H", features) + b"".join(t + bytes(2) for t in tags), [(6 + 6 * i, 2, feature()) for i in range(features)])),
-        (8, 2, pointers(struct.pack(">H", lookups), 2, [lookup() for _ in range(lookups)])),
-        (10, 4, joined(struct.pack(">2HI", 1, 0, count) + bytes(8 * count), [p for i in range(count) for p in ((8 + 8 * i, 4, conditions[i]), (12 + 8 * i, 4, others[i]))]))])
+        (8, 2, pointers(struct.pack(">H", lookups), 2, list(own) or [lookup() for _ in range(lookups)])), (10, 4, varying)])
 
 
 def made_font(name: str, data: bytes, seed: int) -> bytes:

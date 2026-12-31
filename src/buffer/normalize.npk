@@ -1,0 +1,350 @@
+mod:normalize;
+
+// Characters become those that the font has: a letter with its accents one character or several, whichever there is, marks in their order, and each with its
+// glyph in `var1`. This is hb-ot-shape-normalize.cc: taking apart, sorting the marks, and putting together again. What is one character in Unicode's
+// normalization needn't be one here, because the font decides.
+use "../contracts/buffer_types.npk".*;
+pub use "../session/shaping_state.npk".{Shaper, CharMap, char_map};
+use "../sfnt/metrics_cmap.npk".{cmap_glyph, selected_glyph};
+use "../ucd/ucd_lookup.npk".*;
+use "./hb_buffer.npk".*;
+use "./glyph_props.npk".*;
+
+// The glyph that a font has for a character, or 0
+pub func:glyph_of = int64(fixed uint8[]:cmap, CharMap->:m, uint32:c) never fails {
+    int64:i = (c & 255u32) => int64;
+    if (2i64 * i + 1i64 >= m.memo.count) { pass 0i64; }             // never
+    if (m.memo[2i64 * i] == (c => int64) + 1i64) { pass m.memo[2i64 * i + 1i64]; }
+    int64:g = raw cmap_glyph(cmap, m.choice, c => int64);
+    m.memo[2i64 * i] = (c => int64) + 1i64;
+    m.memo[2i64 * i + 1i64] = g;
+    pass g;
+};
+
+// --- One character and two -------------------------------------------------
+
+fixed uint32[27]:WITH_DAGESH = [            // for U+05D0 to U+05EA
+    64304u32, 64305u32, 64306u32, 64307u32, 64308u32, 64309u32, 64310u32, 0u32, 64312u32, 64313u32, 64314u32, 64315u32, 64316u32, 0u32, 64318u32,
+    0u32, 64320u32, 64321u32, 0u32, 64323u32, 64324u32, 0u32, 64326u32, 64327u32, 64328u32, 64329u32, 64330u32 ];
+
+// Old Hebrew fonts have letters with points that Unicode never puts together.
+func:compose_hebrew = uint32(uint32:a, uint32:b) never fails {
+    if (b == 1468u32) {
+        if ((a >= 1488u32) && (a <= 1514u32)) { pass WITH_DAGESH[(a - 1488u32) => int64]; }
+        if (a == 64298u32) { pass 64300u32; }
+        if (a == 64299u32) { pass 64301u32; }
+    }
+    if ((b == 1460u32) && (a == 1497u32)) { pass 64285u32; }
+    if ((b == 1463u32) && (a == 1522u32)) { pass 64287u32; }
+    if ((b == 1463u32) && (a == 1488u32)) { pass 64302u32; }
+    if ((b == 1464u32) && (a == 1488u32)) { pass 64303u32; }
+    if ((b == 1465u32) && (a == 1493u32)) { pass 64331u32; }
+    if (b == 1471u32) {
+        if (a == 1489u32) { pass 64332u32; }
+        if (a == 1499u32) { pass 64333u32; }
+        if (a == 1508u32) { pass 64334u32; }
+    }
+    if ((b == 1473u32) && (a == 1513u32)) { pass 64298u32; }
+    if ((b == 1473u32) && (a == 64329u32)) { pass 64300u32; }
+    if ((b == 1474u32) && (a == 1513u32)) { pass 64299u32; }
+    if ((b == 1474u32) && (a == 64329u32)) { pass 64301u32; }
+    pass 0u32;
+};
+
+// The character for two, 0 when there is none
+pub func:composed_for = uint32(Shaper:how, bool:marks_placed, uint32:a, uint32:b) never fails {
+    if ((how == Shaper.Indic) || (how == Shaper.Khmer) || (how == Shaper.Universal)) {
+        if (raw props_mark(raw char_props(a))) { pass 0u32; }                       // vowel signs of several parts stay apart
+        if ((how == Shaper.Indic) && (a == 2479u32) && (b == 2492u32)) { pass 2527u32; }          // Unicode leaves the Bengali YYA in two
+    }
+    uint32:c = raw compose(a, b);
+    if ((c == 0u32) && (how == Shaper.Hebrew) && !marks_placed) { c = raw compose_hebrew(a, b); }
+    pass c;
+};
+
+// What a character is made of. `a` is 0 when it stays whole.
+pub func:decomposed_for = Decomposition(Shaper:how, uint32:c) never fails {
+    if ((how == Shaper.Indic) && ((c == 2353u32) || (c == 2524u32) || (c == 2525u32) || (c == 2964u32))) { pass Decomposition{ a: 0u32, b: 0u32 }; }
+    if (how == Shaper.Khmer) {              // vowel signs with a part on the left, of which Unicode doesn't say so
+        if ((c == 6078u32) || (c == 6079u32) || (c == 6080u32) || (c == 6084u32) || (c == 6085u32)) { pass Decomposition{ a: 6081u32, b: c }; }
+    }
+    pass (raw decompose(c));
+};
+
+// --- Taking apart ----------------------------------------------------------
+
+fixed int64:DEEPEST = 8i64;             // a character is made of others that are made of others. Unicode has four at most
+
+func:put_character = NIL(Buffer->:b, uint32:c, int64:glyph) never fails {
+    GlyphInfo:g = raw cur(b);
+    g.var1 = glyph =>! uint32;
+    drop put_info(b, b.idx, g);
+    drop output_glyph(b, c);
+    drop put_out(b, b.out_len - 1i64, raw with_character(raw prev(b), raw character_props(b, c)));
+    pass NIL;
+};
+
+func:keep_character = NIL(Buffer->:b, int64:glyph) never fails {
+    GlyphInfo:g = raw cur(b);
+    g.var1 = glyph =>! uint32;
+    drop put_info(b, b.idx, g);
+    drop next_glyph(b);
+    pass NIL;
+};
+
+// Writes the parts of a character that the font has, the largest ones with `shortest`. False when it hasn't all.
+func:take_apart = bool(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, Shaper:how, bool:shortest, uint32:c) never fails {
+    uint32[8]:second = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    int64[8]:its_glyph = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    int64:deep = -1i64;                 // the level where the first part is one that the font has
+    uint32:first = 0u32;
+    int64:first_glyph = 0i64;
+    uint32:rest = c;
+    int64:i = 0i64;
+    while (i < DEEPEST) decreases (DEEPEST - i) {
+        Decomposition:d = raw decomposed_for(how, rest);
+        if (d.a == 0u32) { break; }
+        int64:g = is (d.b == 0u32) : 0i64 : (raw glyph_of(cmap, m, d.b));
+        if ((d.b != 0u32) && (g == 0i64)) { break; }
+        second[i] = d.b;
+        its_glyph[i] = g;
+        int64:h = raw glyph_of(cmap, m, d.a);
+        if (h != 0i64) { deep = i; first = d.a; first_glyph = h; if (shortest) { break; } }
+        rest = d.a;
+        i = i + 1i64;
+    }
+    if (deep < 0i64) { pass false; }
+    drop put_character(b, first, first_glyph);
+    while ((deep >= 0i64) && (deep < DEEPEST)) decreases (deep + 1i64) {
+        if (second[deep] != 0u32) { drop put_character(b, second[deep], its_glyph[deep]); }
+        deep = deep - 1i64;
+    }
+    pass true;
+};
+
+// The space that another one stands for when the font doesn't have it: 1 to 16 for that part of an em, and the others by name. 0 is none.
+pub fixed uint32:SPACE_4_OF_18 = 17u32;
+pub fixed uint32:SPACE_PLAIN = 18u32;
+pub fixed uint32:SPACE_FIGURE = 19u32;
+pub fixed uint32:SPACE_PUNCTUATION = 20u32;
+pub fixed uint32:SPACE_NARROW = 21u32;
+
+func:space_kind = uint32(uint32:c) never fails {
+    if ((c == 32u32) || (c == 160u32)) { pass SPACE_PLAIN; }
+    if ((c >= 8192u32) && (c <= 8202u32)) {
+        uint32[11]:kinds = [2u32, 1u32, 2u32, 1u32, 3u32, 4u32, 6u32, SPACE_FIGURE, SPACE_PUNCTUATION, 5u32, 16u32];
+        pass kinds[(c - 8192u32) => int64];
+    }
+    if (c == 8239u32) { pass SPACE_NARROW; }
+    if (c == 8287u32) { pass SPACE_4_OF_18; }
+    pass (is (c == 12288u32) : 1u32 : 0u32);
+};
+
+func:one_character = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, Shaper:how, bool:shortest) never fails {
+    GlyphInfo:g = raw cur(b);
+    uint32:c = g.glyph_id;
+    int64:glyph = raw glyph_of(cmap, m, c);
+    if (shortest && (glyph != 0i64)) { drop keep_character(b, glyph); pass NIL; }
+    if (raw take_apart(b, cmap, m, how, shortest, c)) { drop skip_glyph(b); pass NIL; }
+    if (glyph == 0i64) {
+        if (raw is_space(g)) {
+            uint32:kind = raw space_kind(c);
+            int64:space = is (kind == 0u32) : 0i64 : (raw glyph_of(cmap, m, 32u32));
+            if (space != 0i64) {
+                drop put_info(b, b.idx, raw with_character(g, (g.var2 & 255u32) | (kind << 8u32)));
+                b.scratch = b.scratch | HAS_SPACE_FALLBACK;
+                glyph = space;
+            }
+        }
+        else if (c == 8209u32) { glyph = raw glyph_of(cmap, m, 8208u32); }          // the hyphen where no line breaks
+    }
+    drop keep_character(b, glyph);
+    pass NIL;
+};
+
+// A letter with marks from the current one to `stop`, among them variation selectors: these are for the font alone.
+func:selected_characters = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, int64:stop) never fails {
+    while ((b.idx < stop - 1i64) && b.ok) decreases (stop - b.idx) {
+        GlyphInfo:g = raw cur(b);
+        uint32:selector = (raw info_at(b, b.idx + 1i64)).glyph_id;
+        int64:plain = raw glyph_of(cmap, m, g.glyph_id);
+        if (raw props_selector(raw char_props(selector))) {
+            int64:own = raw selected_glyph(cmap, m.choice, g.glyph_id => int64, selector => int64);
+            if (own < 0i64) { own = plain; }
+            if (own != 0i64) {
+                g.var1 = own =>! uint32;
+                drop put_info(b, b.idx, g);
+                drop replace_glyphs(b, 2i64, g.glyph_id);
+            } else {
+                // `GSUB` can have something for the two.
+                drop keep_character(b, plain);
+                b.scratch = b.scratch | HAS_SELECTOR_FALLBACK;
+                GlyphInfo:s = raw with_category(raw cur(b), GC_CF);
+                s.var2 = s.var2 | IS_SELECTOR;
+                drop put_info(b, b.idx, s);
+                drop keep_character(b, raw glyph_of(cmap, m, selector));
+            }
+            while ((b.idx < stop) && b.ok) decreases (stop - b.idx) {
+                uint32:more = (raw cur(b)).glyph_id;
+                if (!(raw props_selector(raw char_props(more)))) { break; }
+                drop keep_character(b, raw glyph_of(cmap, m, more));
+            }
+        } else { drop keep_character(b, plain); }
+    }
+    if ((b.idx < stop) && b.ok) { drop keep_character(b, raw glyph_of(cmap, m, (raw cur(b)).glyph_id)); }
+    pass NIL;
+};
+
+// The first glyph from `from` on that is a mark, or isn't
+func:next_that = int64(Buffer->:b, int64:from, bool:mark) never fails {
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) {
+        if ((raw is_unicode_mark(raw info_at(b, i))) == mark) { break; }
+        i = i + 1i64;
+    }
+    pass i;
+};
+
+// Whether there was nothing but characters that stand alone and stayed one.
+func:apart = bool(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, Shaper:how, bool:keep, bool:shortest) never fails {
+    bool:simple = true;
+    int64:count = b.len;
+    drop clear_output(b);
+    while ((b.idx < count) && b.ok) decreases (count - b.idx) {
+        int64:stop = raw next_that(b, b.idx + 1i64, true);
+        if (stop < count) { stop = stop - 1i64; }                       // the last one is what the marks are on
+        while ((b.idx < stop) && b.ok) decreases (stop - b.idx) { drop one_character(b, cmap, m, how, shortest); }
+        if ((b.idx >= count) || !b.ok) { break; }
+        simple = false;
+        stop = raw next_that(b, b.idx + 1i64, false);
+        bool:selectors = false;
+        int64:i = b.idx;
+        while (i < stop) decreases (stop - i) { if (raw props_selector(raw char_props((raw info_at(b, i)).glyph_id))) { selectors = true; break; } i = i + 1i64; }
+        if (selectors) { drop selected_characters(b, cmap, m, stop); }
+        else { while ((b.idx < stop) && b.ok) decreases (stop - b.idx) { drop one_character(b, cmap, m, how, keep); } }
+    }
+    if (b.ok && (b.out_len != count)) { simple = false; }
+    discard(raw sync(b));
+    pass simple;
+};
+
+// --- Putting marks in order ------------------------------------------------
+
+fixed int64:MOST_MARKS = 32i64;         // on a letter. More than these keep their order
+
+pub func:swap_infos = NIL(Buffer->:b, int64:i, int64:j) never fails {
+    GlyphInfo:g = raw info_at(b, i);
+    drop put_info(b, i, raw info_at(b, j));
+    drop put_info(b, j, g);
+    pass NIL;
+};
+
+func:sort_marks = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    int64:i = start + 1i64;
+    while (i < stop) decreases (stop - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        int64:class = raw sort_class(g);
+        int64:j = i;
+        while (j > start) decreases j { if ((raw sort_class(raw info_at(b, j - 1i64))) <= class) { break; } j = j - 1i64; }
+        if (j < i) {
+            drop merge_clusters(b, j, i + 1i64);
+            g = raw info_at(b, i);
+            int64:k = i;
+            while (k > j) decreases k { drop put_info(b, k, raw info_at(b, k - 1i64)); k = k - 1i64; }
+            drop put_info(b, j, g);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Hebrew: the meteg goes before the sheva or the hiriq when a patah or a qamats comes first.
+func:order_hebrew = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    int64:i = start + 2i64;
+    while (i < stop) decreases (stop - i) {
+        int64:c0 = raw sort_class(raw info_at(b, i - 2i64));
+        int64:c1 = raw sort_class(raw info_at(b, i - 1i64));
+        int64:c2 = raw sort_class(raw info_at(b, i));
+        if (((c0 == 20i64) || (c0 == 21i64)) && ((c1 == 22i64) || (c1 == 23i64)) && ((c2 == 25i64) || (c2 == 220i64))) {
+            drop merge_clusters(b, i - 1i64, i + 1i64);
+            drop swap_infos(b, i - 1i64, i);
+            break;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:order = NIL(Buffer->:b, Shaper:how) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((raw sort_class(raw info_at(b, i))) != 0i64) {
+            int64:stop = i + 1i64;
+            while (stop < b.len) decreases (b.len - stop) { if ((raw sort_class(raw info_at(b, stop))) == 0i64) { break; } stop = stop + 1i64; }
+            if (stop - i <= MOST_MARKS) {
+                drop sort_marks(b, i, stop);
+                if (how == Shaper.Hebrew) { drop order_hebrew(b, i, stop); }
+            }
+            i = stop;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Where a grapheme joiner kept no marks from changing places, lookups needn't see it.
+func:free_joiners = NIL(Buffer->:b) never fails {
+    int64:i = 1i64;
+    while (i + 1i64 < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        int64:next = raw sort_class(raw info_at(b, i + 1i64));
+        if ((g.glyph_id == 847u32) && ((next == 0i64) || ((raw sort_class(raw info_at(b, i - 1i64))) <= next))) {
+            g.var2 = g.var2 & ~IS_HIDDEN;
+            drop put_info(b, i, g);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Putting together ------------------------------------------------------
+
+// Marks go into the last character before them that isn't one, when the font has the two in one and no mark between them is in the way.
+func:together = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, Shaper:how, bool:marks_placed) never fails {
+    drop clear_output(b);
+    int64:starter = 0i64;
+    drop next_glyph(b);
+    while ((b.idx < b.len) && b.ok) decreases (b.len - b.idx) {
+        GlyphInfo:g = raw cur(b);
+        int64:glyph = 0i64;
+        uint32:one = 0u32;
+        if ((raw is_unicode_mark(g)) && ((starter == b.out_len - 1i64) || ((raw sort_class(raw prev(b))) < (raw sort_class(g))))) {
+            one = raw composed_for(how, marks_placed, (raw out_at(b, starter)).glyph_id, g.glyph_id);
+            if (one != 0u32) { glyph = raw glyph_of(cmap, m, one); }
+        }
+        drop next_glyph(b);
+        if (b.ok && (glyph != 0i64)) {
+            drop merge_out_clusters(b, starter, b.out_len);
+            b.out_len = b.out_len - 1i64;
+            GlyphInfo:s = raw out_at(b, starter);
+            s.glyph_id = one;
+            s.var1 = glyph =>! uint32;
+            drop put_out(b, starter, raw with_character(s, raw character_props(b, one)));
+        }
+        else if ((raw sort_class(raw prev(b))) == 0i64) { starter = b.out_len - 1i64; }
+    }
+    discard(raw sync(b));
+    pass NIL;
+};
+
+// Every character of the buffer gets its properties before this. `marks_placed`: the font has rules for the places of marks.
+pub func:normalize = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, Shaper:how, bool:marks_placed) never fails {
+    if (b.len == 0i64) { pass NIL; }
+    bool:keep = (how == Shaper.Hangul) || (how == Shaper.Zawgyi);               // as it is, whenever the font has it
+    bool:shortest = keep || (how == Shaper.Default) || (how == Shaper.Hebrew) || (how == Shaper.Arabic) || (how == Shaper.Thai);
+    bool:simple = raw apart(b, cmap, m, how, keep, shortest);
+    if (!simple) { drop order(b, how); }
+    if ((b.scratch & HAS_CGJ) != 0u32) { drop free_joiners(b); }
+    if (!simple && !keep && b.ok) { drop together(b, cmap, m, how, marks_placed); }
+    pass NIL;
+};

@@ -1,0 +1,238 @@
+mod:feature_map;
+
+// Which lookups a run gets, and in what order: a shaper says which features it wants, and in which stage each one is; the user turns others on or off, for all of
+// the text or for a part. Features that a font has get bits in the masks of the glyphs, unless they are on everywhere.
+//
+// After HarfBuzz's hb-ot-map.cc.
+use "../contracts/arrays.npk".{filled};
+use "../layout/gdef_common.npk".*;
+use "../session/sfnt_cursor.npk".{u16_at, records_there};
+pub use "../session/shaping_state.npk".*;
+
+// What a wish can say
+pub fixed uint32:ON_EVERYWHERE = 1u32;
+pub fixed uint32:HAS_FALLBACK = 2u32;           // a shaper does something when the font doesn't have it, and needs the mask
+pub fixed uint32:SEES_ZWNJ = 4u32;              // rules don't pass it over around their glyphs
+pub fixed uint32:SEES_ZWJ = 8u32;               // nor this one between them
+pub fixed uint32:SEES_JOINERS = 12u32;
+pub fixed uint32:PICKS_AT_RANDOM = 32u32;
+pub fixed uint32:PER_SYLLABLE = 64u32;
+
+#[derive(Copy)]
+pub struct:Wish = { uint32:tag; uint32:flags; int64:value; int64:everywhere; int64:stage; };       // the largest value anywhere, and the one that all glyphs begin with
+fixed Wish:NO_WISH = Wish{ tag: 0u32, flags: 0u32, value: 0i64, everywhere: 0i64, stage: 0i64 };
+
+pub fixed int64:MOST_WISHES = MOST_USES;        // those of the shapers are fewer than 100
+pub fixed int64:MOST_USER_FEATURES = 512i64;
+pub fixed int64:MOST_STAGES = 64i64;
+
+pub struct:Wishes = {
+    List<Wish>:list;            // always MOST_WISHES
+    int64:count;
+    List<Pause>:pauses;         // always MOST_STAGES: what comes after each stage
+    int64:stage;
+};
+
+pub func:wishes_make = Wishes() never fails {
+    pass Wishes{ list: raw filled(MOST_WISHES, NO_WISH), count: 0i64, pauses: raw filled(MOST_STAGES, Pause.Nothing), stage: 0i64 };
+};
+
+pub func:wish = NIL(Wishes->:w, uint32:tag, uint32:flags, int64:value) never fails {
+    if ((tag != 0u32) && (w.count >= 0i64) && (w.count < w.list.count)) {
+        w.list[w.count] = Wish{ tag: tag, flags: flags, value: value, everywhere: is ((flags & ON_EVERYWHERE) != 0u32) : value : 0i64, stage: w.stage };
+        w.count = w.count + 1i64;
+    }
+    pass NIL;
+};
+// On for all glyphs, and one that a shaper turns on for some
+pub func:enable = NIL(Wishes->:w, uint32:tag, uint32:flags) never fails { drop wish(w, tag, flags | ON_EVERYWHERE, 1i64); pass NIL; };
+pub func:offer = NIL(Wishes->:w, uint32:tag, uint32:flags) never fails { drop wish(w, tag, flags, 1i64); pass NIL; };
+
+pub func:end_stage = NIL(Wishes->:w, Pause:p) never fails {
+    if ((w.stage >= 0i64) && (w.stage < w.pauses.count - 1i64)) {
+        w.pauses[w.stage] = p;
+        w.stage = w.stage + 1i64;
+    }
+    pass NIL;
+};
+
+func:wish_at = Wish(Wishes->:w, int64:i) never fails { pass (is ((i >= 0i64) && (i < w.list.count)) : w.list[i] : NO_WISH); };
+func:set_wish = NIL(Wishes->:w, int64:i, Wish:v) never fails { if ((i >= 0i64) && (i < w.list.count)) { w.list[i] = v; } pass NIL; };
+
+// In order of their tags, those with the same tag as one. The last one decides, but one for a part of the text adds to what was there.
+pub func:merge_wishes = NIL(Wishes->:w) never fails {
+    int64:i = 1i64;
+    while (i < w.count) decreases (w.count - i) {
+        Wish:v = raw wish_at(w, i);
+        int64:j = i;
+        while (j > 0i64) decreases j { if ((raw wish_at(w, j - 1i64)).tag <= v.tag) { break; } drop set_wish(w, j, raw wish_at(w, j - 1i64)); j = j - 1i64; }
+        drop set_wish(w, j, v);
+        i = i + 1i64;
+    }
+    int64:n = 0i64;
+    i = 0i64;
+    while (i < w.count) decreases (w.count - i) {
+        Wish:v = raw wish_at(w, i);
+        Wish:o = raw wish_at(w, n - 1i64);
+        if ((n > 0i64) && (o.tag == v.tag)) {
+            if ((v.flags & ON_EVERYWHERE) != 0u32) { o.flags = o.flags | ON_EVERYWHERE; o.value = v.value; o.everywhere = v.everywhere; }
+            else { o.flags = o.flags & ~ON_EVERYWHERE; if (v.value > o.value) { o.value = v.value; } }
+            o.flags = o.flags | (v.flags & HAS_FALLBACK);
+            if (v.stage < o.stage) { o.stage = v.stage; }
+            drop set_wish(w, n - 1i64, o);
+        } else { drop set_wish(w, n, v); n = n + 1i64; }
+        i = i + 1i64;
+    }
+    w.count = n;
+    pass NIL;
+};
+
+// --- What the font has of it -----------------------------------------------
+
+pub fixed uint32:ALL_GLYPHS = 2147483648u32;    // the bit for features that are on everywhere
+fixed int64:LAST_BIT = 31i64;
+fixed int64:FIRST_BIT = 4i64;                   // HarfBuzz has three flags for the caller in the lowest bits, this library two of them
+fixed int64:MOST_BITS = 8i64;                   // for the values of a feature
+
+func:bits_for = int64(int64:value) never fails {
+    int64:n = 0i64;
+    int64:v = value;
+    while ((v > 0i64) && (n < MOST_BITS)) decreases v { v = v >> 1i64; n = n + 1i64; }
+    pass n;
+};
+
+// The uses are in order of their tags.
+func:add_use = NIL(FeatureMap->:m, FeatureUse:u) never fails {
+    if ((m.count < 0i64) || (m.count >= m.uses.count)) { pass NIL; }
+    int64:i = m.count;
+    while (i > 0i64) decreases i { if (m.uses[i - 1i64].tag <= u.tag) { break; } m.uses[i] = m.uses[i - 1i64]; i = i - 1i64; }
+    if (i >= 0i64) { m.uses[i] = u; }
+    m.count = m.count + 1i64;
+    pass NIL;
+};
+
+// Gives the wishes that the font can fulfil their bits, in the order of the wishes, which shows when features that share a lookup choose alternates. `required` is the tag of the feature that `GSUB` always has for the language.
+pub func:choose_features = NIL(FeatureMap->:m, Wishes->:w, fixed uint8[]:gsub, LayoutTable:subs, int64:sub_language, fixed uint8[]:gpos, LayoutTable:moves, int64:pos_language,
+                               uint32:required) never fails {
+    m.everywhere = ALL_GLYPHS;
+    m.required_stage = 0i64;
+    m.count = 0i64;
+    int64:next = FIRST_BIT;
+    int64:i = 0i64;
+    while (i < w.count) decreases (w.count - i) {
+        Wish:v = raw wish_at(w, i);
+        i = i + 1i64;
+        bool:plain = ((v.flags & ON_EVERYWHERE) != 0u32) && (v.value == 1i64);
+        int64:bits = is (plain) : 0i64 : (raw bits_for(v.value));
+        if ((v.value > 0i64) && (next + bits <= LAST_BIT)) {
+            if (v.tag == required) { m.required_stage = v.stage; }
+            FeatureUse:u = NO_USE;
+            u.tag = v.tag;
+            u.flags = v.flags;
+            u.stage = v.stage;
+            u.sub = raw find_feature(gsub, subs, sub_language, v.tag);
+            u.pos = raw find_feature(gpos, moves, pos_language, v.tag);
+            if ((u.sub >= 0i64) || (u.pos >= 0i64) || ((v.flags & HAS_FALLBACK) != 0u32)) {
+                if (plain) { u.shift = LAST_BIT; u.mask = ALL_GLYPHS; }
+                else {
+                    u.shift = next;
+                    u.mask = ((1i64 << (next + bits)) - (1i64 << next)) =>! uint32;
+                    next = next + bits;
+                    m.everywhere = m.everywhere | ((((v.everywhere & 255i64) << u.shift) =>! uint32) & u.mask);
+                }
+                u.one = ((1i64 << u.shift) =>! uint32) & u.mask;
+                drop add_use(m, u);
+            }
+        }
+    }
+    pass NIL;
+};
+
+pub func:use_of = FeatureUse(FeatureMap->:m, uint32:tag) never fails {
+    int64:lo = 0i64;
+    int64:hi = is (m.count < m.uses.count) : m.count : m.uses.count;
+    while (lo < hi) decreases (hi - lo) {
+        int64:mid = (lo + hi) >> 1i64;
+        FeatureUse:u = m.uses[mid];
+        if (u.tag == tag) { pass u; }
+        if (u.tag < tag) { lo = mid + 1i64; } else { hi = mid; }
+    }
+    pass NO_USE;
+};
+// The bits that turn a feature on, 0 when the font doesn't have it.
+pub func:one_mask = uint32(FeatureMap->:m, uint32:tag) never fails { pass (raw use_of(m, tag)).one; };
+
+// Notes lookups in `noted`, which has a place for each lookup of the table: `n` numbers from `at` on. A lookup that several features have is used once.
+func:note_numbers = NIL(fixed uint8[]:t, int64:at, int64:n, uint32:mask, uint32:flags, LookupUse[]:noted) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:k = raw u16_at(t, at + i * 2i64);
+        if (k < noted.len) {
+            LookupUse:u = noted[k];
+            if (u.lookup < 0i64) { u = LookupUse{ lookup: k, mask: mask, flags: flags }; }
+            else { u.mask = u.mask | mask; u.flags = u.flags | (flags & SEES_JOINERS); }
+            noted[k] = u;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Those of a feature, at the coordinates of the font
+func:note_lookups = NIL(fixed uint8[]:t, LayoutTable:l, int64:feature, int64:variation, fixed uint8[]:gdef, int64:store, fixed int32[]:coords, uint32:mask, uint32:flags,
+                        LookupUse[]:noted) never fails {
+    int64:list = raw varying_lookups(t, l, feature);
+    if ((list < 0i64) || ((list > 0i64) && (((raw u16_at(t, list + 4i64)) & 1i64) != 0i64))) {
+        int64:place = raw feature_place(t, l, feature, variation);
+        drop note_numbers(t, place + 4i64, raw feature_lookups(t, place), mask, flags, noted);
+    }
+    int64:n = raw varying_count(t, list);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:numbers = raw varying_entry(t, list, i, gdef, store, coords);
+        if (numbers > 0i64) { drop note_numbers(t, numbers + 2i64, raw records_there(t, numbers + 2i64, raw u16_at(t, numbers), 2i64), mask, flags, noted); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The features of a stage. The one that the language always has comes in the first, unless there is a stage for its tag. `GPOS` has only one stage.
+pub func:note_stage = NIL(FeatureMap->:m, fixed uint8[]:t, LayoutTable:l, int64:variation, fixed uint8[]:gdef, int64:store, fixed int32[]:coords, int64:required, int64:stage,
+                          bool:positioning, LookupUse[]:noted) never fails {
+    if ((required >= 0i64) && (positioning || (stage == m.required_stage))) { drop note_lookups(t, l, required, variation, gdef, store, coords, ALL_GLYPHS, 0u32, noted); }
+    int64:i = 0i64;
+    while ((i < m.count) && (i < m.uses.count)) decreases (m.count - i) {
+        FeatureUse:u = m.uses[i];
+        int64:feature = is (positioning) : u.pos : u.sub;
+        if ((feature >= 0i64) && (positioning || (u.stage == stage))) { drop note_lookups(t, l, feature, variation, gdef, store, coords, u.mask, u.flags, noted); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:add_noted = NIL(List<LookupUse>->:l, List<LookupUse>->:noted) never fails {
+    int64:i = 0i64;
+    while (i < noted.count) decreases (noted.count - i) {
+        LookupUse:u = (<-noted)[i];
+        if (u.lookup >= 0i64) { drop list_push(l, u); (<-noted)[i] = NOT_USED; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The lookups of all stages, each stage in the order of the table.
+pub func:choose_lookups = NIL(FeatureMap->:m, Wishes->:w, fixed uint8[]:gsub, LayoutTable:subs, int64:sub_language, int64:sub_variation, fixed uint8[]:gpos, LayoutTable:moves,
+                              int64:pos_language, int64:pos_variation, fixed uint8[]:gdef, int64:store, fixed int32[]:coords) never fails {
+    List<LookupUse>:noted = raw filled(raw lookup_count(gsub, subs), NOT_USED);
+    int64:stage = 0i64;
+    while (stage <= w.stage) decreases (w.stage + 1i64 - stage) {
+        drop note_stage(m, gsub, subs, sub_variation, gdef, store, coords, raw required_feature(gsub, sub_language), stage, false, noted[0i64...noted.count]);
+        drop add_noted(@m.subs, @noted);
+        drop list_push(@m.stages, StageEnd{ last: m.subs.count, pause: is (stage < w.pauses.count) : w.pauses[stage] : Pause.Nothing });
+        stage = stage + 1i64;
+    }
+    List<LookupUse>:moved = raw filled(raw lookup_count(gpos, moves), NOT_USED);
+    drop note_stage(m, gpos, moves, pos_variation, gdef, store, coords, raw required_feature(gpos, pos_language), 0i64, true, moved[0i64...moved.count]);
+    drop add_noted(@m.moves, @moved);
+    pass NIL;
+};

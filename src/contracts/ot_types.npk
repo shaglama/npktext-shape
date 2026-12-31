@@ -30,6 +30,13 @@ pub func:saturated = int32(int64:v) pure never fails {
     pass (v =>! int32);
 };
 
+// Which subtable of `cmap` is read, and how. Symbol fonts have their characters at U+F000 too, Arabic fonts
+// for Windows 3.1 have them at places of their own there, and old Macintosh fonts have another encoding.
+#[derive(Copy)]
+pub enum:CmapKind = { Unicode; Symbol; SimpleArabic; TraditionalArabic; MacRoman; Ascii; };
+#[derive(Copy)]
+pub struct:CmapChoice = { int64:at; CmapKind:kind; int64:selectors; };     // places in `cmap`, 0 for none
+
 #[derive(Copy)]
 pub enum:Direction = { Ltr; Rtl; };
 

@@ -1,0 +1,101 @@
+mod:extents;
+
+// The box around the outline of a glyph, in whole font units. Points that aren't on a curve count too, so that the box can be a little too large, never too small.
+use "../session/shape_session.npk".*;
+use "../session/scratch.npk".*;
+use "../session/sfnt_cursor.npk".*;
+use "./metrics_cmap.npk".*;
+use "./outlines_glyf.npk".*;
+use "./outlines_cff.npk".{CffFont, cff_font, cff_outline};
+use "../contracts/outline_paint_sink.npk".{OutlineCmd};
+
+// `there` is false for a glyph that the font doesn't have, or that is damaged. A space is there, and has a box without any size.
+#[derive(Copy)]
+pub struct:GlyphBox = { bool:there; int64:left; int64:bottom; int64:right; int64:top; };
+pub fixed GlyphBox:NO_BOX = GlyphBox{ there: false, left: 0i64, bottom: 0i64, right: 0i64, top: 0i64 };
+fixed GlyphBox:EMPTY_BOX = GlyphBox{ there: true, left: 0i64, bottom: 0i64, right: 0i64, top: 0i64 };
+
+func:down = int64(int64:v) pure never fails { pass (v >> 20i64); };
+func:up = int64(int64:v) pure never fails { pass ((v + POINT_ONE - 1i64) >> 20i64); };
+
+func:smaller = int64(int64:x, int64:y) pure never fails { pass (is (x < y) : x : y); };
+func:larger = int64(int64:x, int64:y) pure never fails { pass (is (x > y) : x : y); };
+
+// What a glyph of `glyf` says about itself. Its left side is where the metrics have it.
+func:stated_box = GlyphBox(fixed uint8[]:glyf, int64:at, fixed uint8[]:hmtx, HmtxShape:m, int64:glyph) never fails {
+    int64:x1 = raw i16_at(glyf, at + 2i64);
+    int64:y1 = raw i16_at(glyf, at + 4i64);
+    int64:x2 = raw i16_at(glyf, at + 6i64);
+    int64:y2 = raw i16_at(glyf, at + 8i64);
+    int64:left = is (glyph < m.bearings) : (raw left_bearing(hmtx, m, glyph)) : (raw smaller(x1, x2));
+    pass GlyphBox{ there: true, left: left, bottom: raw smaller(y1, y2), right: left + (raw larger(x1, x2)) - (raw smaller(x1, x2)), top: raw larger(y1, y2) };
+};
+
+// Around the points that load_glyph has loaded
+pub func:loaded_box = GlyphBox(GlyfWork->:w) never fails {
+    int64:n = w.count - 4i64;                   // the last four say where the glyph begins and ends
+    if ((n <= 0i64) || (w.count > w.points.count)) { pass EMPTY_BOX; }
+    int64:shift = w.points[n].x;
+    int64:x1 = w.points[0i64].x;
+    int64:x2 = x1;
+    int64:y1 = w.points[0i64].y;
+    int64:y2 = y1;
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) {
+        Point:p = w.points[i];
+        x1 = raw smaller(x1, p.x);
+        x2 = raw larger(x2, p.x);
+        y1 = raw smaller(y1, p.y);
+        y2 = raw larger(y2, p.y);
+        i = i + 1i64;
+    }
+    if ((x1 >= x2) || (y1 >= y2)) { pass EMPTY_BOX; }
+    pass GlyphBox{ there: true, left: raw down(x1 - shift), bottom: raw down(y1), right: raw up(x2 - shift), top: raw up(y2) };
+};
+
+pub func:glyph_box = GlyphBox(GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, int64:glyph) never fails {
+    if ((glyph < 0i64) || (glyph >= f.glyphs)) { pass NO_BOX; }
+    bool:long = ((raw u16_at(raw table_in(file, f.t.head), 50i64)) != 0i64);
+    if (glyph < f.t.loca.len / (is (long) : 4i64 : 2i64) - 1i64) {
+        fixed uint8[]:glyf = raw table_in(file, f.t.glyf);
+        fixed uint8[]:loca = raw table_in(file, f.t.loca);
+        fixed uint8[]:hmtx = raw table_in(file, f.t.hmtx);
+        TableRange:r = raw glyph_range(loca, glyf.len, long, glyph);
+        if ((r.len < 10i64) || ((raw u16_at(glyf, r.at)) == 0i64)) { pass EMPTY_BOX; }
+        if ((coords.len == 0i64) || (f.t.gvar.len == 0i64)) { pass (raw stated_box(glyf, r.at, hmtx, m, glyph)); }
+        if (!(raw load_glyph(w, glyf, loca, long, raw table_in(file, f.t.gvar), hmtx, m, f.glyphs, f.units_per_em, coords, glyph))) { pass NO_BOX; }
+        pass (raw loaded_box(w));
+    }
+    bool:second = (f.t.cff2.len > 0i64);
+    if (!second && (f.t.cff.len == 0i64)) { pass NO_BOX; }
+    fixed uint8[]:t = raw table_in(file, is (second) : f.t.cff2 : f.t.cff);
+    CffFont:x = raw cff_font(t, second);
+    List<OutlineCmd>:none = raw list_init::<OutlineCmd>(1i64);
+    int64:n = raw cff_outline(c, t, x, coords, glyph, none[0i64...0i64]);
+    if ((n == 0i64) && !c.ok) { pass NO_BOX; }
+    GlyphBox:o = EMPTY_BOX;
+    if (c.low_x < c.high_x) { o.left = raw down(c.low_x); o.right = raw up(c.high_x); }
+    if (c.low_y < c.high_y) { o.bottom = raw down(c.low_y); o.top = raw up(c.high_y); }
+    pass o;
+};
+
+// --- For consumers ---------------------------------------------------------
+
+func:box_of = GlyphBox(ShapeSession->:s, GlyfWork->:w, CffWork->:c, int64:font, FaceSlot->:f, int64:glyph) never fails {
+    fixed uint8[]:file = raw face_file(s, s.fonts[font].face);
+    HmtxShape:m = raw hmtx_shape(raw table_in(file, f.t.hhea), raw table_in(file, f.t.hmtx), f.glyphs, f.units_per_em);
+    pass (raw glyph_box(w, c, file, f, m, s.fonts[font].coords[0i64...s.fonts[font].coords.count], glyph));
+};
+
+// The box around a glyph's outline, in font units with y upwards. All 0 for a glyph without an outline.
+pub func:glyph_extents = GlyphExtents(ShapeSession->:s, FontId:font, uint32:glyph) {
+    int64:k = raw font_place(s, font);
+    if (k == 0i64) { fail ShapeStaleHandle; }
+    FaceSlot:f = s.faces[s.fonts[k].face];
+    GlyfWork:w = raw lend_glyf_work(s);
+    CffWork:c = raw lend_cff_work(s);
+    GlyphBox:b = raw box_of(s, @w, @c, k, @f, glyph => int64);
+    drop return_glyf_work(s, move(w));
+    drop return_cff_work(s, move(c));
+    pass GlyphExtents{ x_min: raw saturated(b.left), y_min: raw saturated(b.bottom), x_max: raw saturated(b.right), y_max: raw saturated(b.top) };
+};

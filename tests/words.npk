@@ -1,0 +1,36 @@
+mod:words;
+
+// 32-bit numbers in the cases and the answers of a test program, and a few things that several of them do.
+use "../src/contracts/buffer_types.npk".{ClusterLevel};
+
+pub struct:Out = { buffer:bytes; int64:n; };
+
+pub func:out_make = Out() never fails { pass Out{ bytes: buffer_new(1048576i64), n: 0i64 }; };
+
+pub func:set_word = NIL(Out->:o, int64:at, int64:v) never fails {
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { o.bytes[at + i] = (v >> (8i64 * i)) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+
+pub func:put = NIL(Out->:o, int64:v) never fails {
+    if (o.n + 4i64 > o.bytes.len) {
+        buffer:more = buffer_new(2i64 * o.bytes.len);
+        int64:k = 0i64;
+        while (k < o.n) decreases (o.n - k) { more[k] = o.bytes[k]; k = k + 1i64; }
+        o.bytes = move(more);
+    }
+    drop set_word(o, o.n, v);
+    o.n = o.n + 4i64;
+    pass NIL;
+};
+
+pub func:word = int64(fixed uint8[]:b, int64:at) never fails {
+    pass ((b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64));
+};
+
+pub func:level_of = ClusterLevel(int64:v) never fails {
+    if (v == 0i64) { pass ClusterLevel.MonotoneGraphemes; }
+    if (v == 1i64) { pass ClusterLevel.MonotoneCharacters; }
+    pass (is (v == 2i64) : ClusterLevel.Characters : ClusterLevel.Graphemes);
+};

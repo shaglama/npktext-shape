@@ -1,0 +1,9 @@
+# Test lines of HarfBuzz that npk_hb_shape isn't for, one rule in each line: a reason, a tab, and what the line must have for it. `table` is followed by tables of the
+# font, any of which is enough; everything else is a regular expression for the options, or with `file` for the name of the .tests file.
+vertical	--direction=[tb]
+Apple's layout tables	table morx mort kerx trak
+Apple's state machine for kerning	table kern-programs
+pixel sizes	--font-ptem|--font-ppem
+synthetic slant and weight	--font-slant|--font-bold
+an option that the tool doesn't have	--safe-to-insert-tatweel|--bot|--eot|--not-found-variation-selector-glyph
+mirrored or uneven sizes	--font-size[= ](-|\d+[ ,]\d)

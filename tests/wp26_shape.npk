@@ -1,0 +1,330 @@
+mod:wp26_shape;
+
+// Each case is a font file, whose length is the first number, then coordinates, a tag and a value in 16.16 for each of as many as the third number says, and then runs
+// of text as hbx_shape in tests/hb_internals.cc takes them. So is the answer. The fifth number says how often all are shaped. When
+// the sixth isn't 0, runs that took the fast path have 2 more in the place that says whether the buffer is good.
+use "../src/sfnt/directory_woff.npk".*;
+use "../src/sfnt/variations.npk".*;
+use "../src/session/shape_session.npk".*;
+use "../src/contracts/buffer_types.npk".*;
+use "../src/contracts/arrays.npk".{filled};
+use "../src/session/shaping_state.npk".*;
+use "../src/session/scratch.npk".*;
+use "../src/sfnt/metrics_cmap.npk".{HmtxShape};
+use "../src/sfnt/extents.npk".*;
+use "../src/sfnt/outlines_cff.npk".{CffFont};
+use "../src/contracts/outline_paint_sink.npk".{OutlineCmd};
+use "../src/buffer/hb_buffer.npk".*;
+use "../src/layout/gdef_common.npk".*;
+use "../src/layout/lookups.npk".{LookupInfo, PartInfo, TableLookups};
+use "../src/shapers/feature_map.npk".*;
+use "../src/shapers/default_hangul_hebrew.npk".*;
+use "../src/shapers/fallback.npk".*;
+use "../src/shapers/fallback_marks.npk".*;
+use "../src/shapers/plan_compiler.npk".*;
+use "../src/shapers/shape_run.npk".*;
+use "./veil.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:runs = NIL(ShapeSession->:s, FontId:font, fixed uint8[]:in_, bool:quiet, bool:path, Out->:o) {
+    List<GlyphInfo>:infos = raw filled(64i64, NO_GLYPH);
+    List<GlyphPos>:places = raw filled(64i64, NO_POSITION);
+    int64:at = 0i64;
+    while (at < in_.len) decreases (in_.len - at) {
+        int64:bytes = raw word(in_, at);
+        ShapeProps:p = ShapeProps{ dir: is ((raw word(in_, at + 12i64)) != 0i64) : Direction.Rtl : Direction.Ltr, script: (raw word(in_, at + 16i64)) =>! uint32,
+                                   language: (raw word(in_, at + 20i64)) =>! uint32, cluster_level: raw level_of(raw word(in_, at + 24i64)), flags: (raw word(in_, at + 28i64)) =>! uint32 };
+        int64:count = raw word(in_, at + 32i64);
+        List<Feature>:asked = raw list_init::<Feature>(count + 1i64);
+        int64:i = 0i64;
+        while (i < count) decreases (count - i) {
+            int64:k = at + 40i64 + 16i64 * i;
+            drop list_push(@asked, Feature{ tag: (raw word(in_, k)) =>! uint32, value: (raw word(in_, k + 4i64)) =>! uint32, byte_lo: (raw word(in_, k + 8i64)) =>! uint32,
+                                            byte_hi: (raw word(in_, k + 12i64)) =>! uint32 });
+            i = i + 1i64;
+        }
+        int64:from = at + 40i64 + 16i64 * count;
+        ShapeOutcome:r = relay shape(s, font, in_[from...(from + bytes)], raw word(in_, at + 4i64), raw word(in_, at + 8i64), p, asked[0i64...asked.count]);
+        drop put(o, (is ((r.flags & SHAPE_BUDGET_EXHAUSTED) == 0u32) : 1i64 : 0i64) | (is (path && ((r.flags & SHAPE_FAST_PATH) != 0u32)) : 2i64 : 0i64));
+        drop put(o, r.glyph_count);
+        i = 0i64;
+        while (i < r.glyph_count) decreases (r.glyph_count - i) {
+            int64:n = raw shape_output(s, i, infos[0i64...64i64], places[0i64...64i64]);
+            int64:k = 0i64;
+            while ((k < n) && !quiet) decreases (n - k) {
+                drop put(o, infos[k].glyph_id => int64); drop put(o, infos[k].cluster_byte_off => int64); drop put(o, infos[k].mask_flags => int64);
+                drop put(o, places[k].x_advance => int64); drop put(o, places[k].x_offset => int64); drop put(o, places[k].y_offset => int64);
+                k = k + 1i64;
+            }
+            i = i + (is (n > 0i64) : n : 1i64);
+        }
+        at = from + ((bytes + 3i64) & -4i64);
+    }
+    pass NIL;
+};
+
+func:one = NIL(fixed uint8[]:bytes, Case:c) {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    int64:n = c.n[0i64];
+    Out:o = raw out_make();
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = bytes[c.from + i]; i = i + 1i64; }
+    FaceId:id = relay face_open(@s, move(own), c.n[3i64] =>! int32);
+    List<VariationAxisCoord>:wanted = raw list_init::<VariationAxisCoord>(8i64);
+    int64:at = c.from + n;
+    i = 0i64;
+    while (i < c.n[2i64]) decreases (c.n[2i64] - i) {
+        drop list_push(@wanted, VariationAxisCoord{ axis_tag: (raw word(bytes, at)) =>! uint32, value_q16: (raw word(bytes, at + 4i64)) =>! int32 });
+        at = at + 8i64;
+        i = i + 1i64;
+    }
+    FontId:font = relay font_create(@s, id, wanted[0i64...wanted.count]);
+    i = 1i64;
+    while (i < c.n[4i64]) decreases (c.n[4i64] - i) { relay runs(@s, font, bytes[at...c.to], true, false, @o); o.n = 0i64; i = i + 1i64; }         // to measure the time
+    relay runs(@s, font, bytes[at...c.to], false, c.n[5i64] != 0i64, @o);
+    drop answer(s.faces[raw face_place(@s, id)].glyphs, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// --- For NIKOS: any tables, and any buffer with room for 40 glyphs, which doesn't grow -----------------------
+
+fixed int64:SOME = 1000i64;
+
+func:maybe = bool() never fails { pass ((raw veil_int(1i64, 0i64, 1i64)) == 1i64); };
+func:some_place = int64() never fails { pass (raw veil_int(5i64, -1i64, 65535i64)); };
+func:some_word = uint32() never fails { pass ((raw veil_int(5i64, 0i64, 4294967295i64)) =>! uint32); };
+
+pub func:ensure_model = bool(Buffer->:b, int64:n) never fails { pass (n <= b.room); };
+pub func:glyph_model = int64(fixed uint8[]:cmap, CmapChoice:choice, int64:c) never fails { pass (raw veil_int(5i64, 0i64, 65535i64)); };
+pub func:advance_model = int64(GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, int64:glyph) never fails { pass (raw veil_int(5i64, 0i64, 9999999i64)); };
+pub func:box_model = GlyphBox(GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, int64:glyph) never fails {
+    pass GlyphBox{ there: raw maybe(), left: raw veil_int(5i64, -9999999i64, 9999999i64), bottom: raw veil_int(5i64, -9999999i64, 9999999i64), right: raw veil_int(5i64, -9999999i64, 9999999i64),
+                   top: raw veil_int(5i64, -9999999i64, 9999999i64) };
+};
+
+func:some_table = buffer() never fails {
+    buffer:t = buffer_new(SOME);
+    drop veil_bytes(t[0i64...SOME]);
+    pass move(t);
+};
+
+func:some_buffer = Buffer() never fails {
+    Buffer:b = raw buffer_make();
+    b.cells = raw filled(80i64, GlyphInfo{ glyph_id: raw some_word(), cluster_byte_off: raw some_word(), mask_flags: raw some_word(), var1: raw some_word(), var2: raw some_word() });
+    b.pos = raw filled(40i64, GlyphPos{ x_advance: (raw some_word()) =>! int32, y_advance: 0i32, x_offset: (raw some_word()) =>! int32, y_offset: (raw some_word()) =>! int32, scratch: raw some_word() });
+    b.room = 40i64;
+    b.max_len = 40i64;
+    b.ops = raw veil_int(99i64, 0i64, 999i64);
+    b.len = raw veil_int(9i64, 0i64, 40i64);
+    b.flags = (raw veil_int(5i64, 0i64, 15i64)) =>! uint32;
+    b.scratch = raw some_word();
+    b.level = is (raw maybe()) : ClusterLevel.MonotoneGraphemes : ClusterLevel.Characters;
+    pass move(b);
+};
+
+func:some_face = FaceSlot() never fails {
+    FaceSlot:f = raw no_face_slot();
+    f.units_per_em = raw veil_int(1000i64, 16i64, 16384i64);
+    f.glyphs = raw some_place();
+    f.t.kern = TableRange{ at: 0i64, len: SOME };
+    f.t.gsub = f.t.kern;
+    f.t.gpos = f.t.kern;
+    f.t.gdef = f.t.kern;
+    f.t.cmap = f.t.kern;
+    f.t.hmtx = f.t.kern;
+    f.t.hhea = f.t.kern;
+    f.t.head = f.t.kern;
+    f.t.loca = f.t.kern;
+    f.t.glyf = f.t.kern;
+    f.t.gvar = f.t.kern;
+    f.t.cff = f.t.kern;
+    pass f;
+};
+
+func:features_harness = int32() never fails {
+    buffer:t = raw some_table();
+    int32[2]:coords = [(raw veil_int(5i64, -16384i64, 16384i64)) =>! int32, 5i32];
+    Wishes:w = raw wishes_make();
+    Feature[2]:asked = [Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: raw some_word(), byte_hi: raw some_word() },
+                        Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: 0u32, byte_hi: WHOLE_RUN }];
+    drop collect_wishes(@w, is (raw maybe()) : Shaper.Hangul : Shaper.Default, raw maybe(), asked[0i64...2i64]);
+    drop merge_wishes(@w);
+    FeatureMap:m = raw map_make();
+    LayoutTable:l = raw layout_table(t[0i64...SOME]);
+    drop choose_features(@m, @w, t[0i64...SOME], l, raw some_place(), t[0i64...SOME], l, raw some_place(), raw some_word());
+    List<LookupUse>:noted = raw filled(50i64, NOT_USED);
+    drop note_stage(@m, t[0i64...SOME], l, raw some_place(), t[0i64...SOME], raw some_place(), coords[0i64...2i64], raw some_place(), raw veil_int(1i64, 0i64, 3i64), raw maybe(), noted[0i64...50i64]);
+    if ((raw one_mask(@m, raw some_word())) == 77u32) { pass 1i32; }
+    pass 0i32;
+};
+
+func:hangul_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    CharMap:c = raw char_map(CmapChoice{ at: raw some_place(), kind: CmapKind.Unicode, selectors: 0i64 });
+    drop order_hangul(@b, t[0i64...SOME], @c, raw maybe(), raw maybe());
+    FeatureMap:m = raw map_make();
+    m.count = raw veil_int(9i64, 0i64, 640i64);
+    drop hangul_masks(@b, @m);
+    if (b.len == 7i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:kern_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    b.have_positions = true;
+    Apply:a = raw apply_make();
+    a.leftwards = raw maybe();
+    KernKinds:k = raw kern_kinds(t[0i64...SOME]);
+    drop kern_run(@a, @b, t[0i64...SOME], raw some_word(), k.programs);
+    drop flatten_marks(@b, raw maybe());
+    if (b.ops == 7i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:marks_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    b.have_positions = true;
+    FaceSlot:f = raw some_face();
+    GlyfWork:w = raw glyf_work();
+    CffWork:c = raw cff_work();
+    int32[1]:coords = [0i32];
+    HmtxShape:m = HmtxShape{ wide: 5i64, bearings: 5i64, missing: 5i64 };
+    drop find_places(@b);
+    drop place_marks(@b, @w, @c, t[0i64...SOME], @f, m, coords[0i64...0i64], raw maybe(), raw maybe(), raw maybe());
+    drop widen_spaces(@b, @w, t[0i64...SOME], @f, m, coords[0i64...0i64]);
+    if (b.ops == 7i64) { pass 1i32; }
+    pass 0i32;
+};
+
+pub func:load_model = bool(GlyfWork->:w, fixed uint8[]:glyf, fixed uint8[]:loca, bool:long, fixed uint8[]:gvar, fixed uint8[]:hmtx, HmtxShape:m, int64:glyphs, int64:em, fixed int32[]:coords, int64:glyph) never fails {
+    w.count = raw veil_int(9i64, 0i64, 999i64);
+    pass (raw maybe());
+};
+pub func:drawn_model = int64(CffWork->:w, fixed uint8[]:t, CffFont:f, fixed int32[]:coords, int64:glyph, OutlineCmd[]:out) never fails {
+    w.low_x = raw veil_int(5i64, -99999999999i64, 99999999999i64);
+    w.high_x = raw veil_int(5i64, -99999999999i64, 99999999999i64);
+    w.low_y = raw veil_int(5i64, -99999999999i64, 99999999999i64);
+    w.high_y = raw veil_int(5i64, -99999999999i64, 99999999999i64);
+    w.ok = raw maybe();
+    pass (raw veil_int(5i64, 0i64, 99i64));
+};
+
+func:box_harness = int32() never fails {
+    buffer:t = raw some_table();
+    FaceSlot:f = raw some_face();
+    GlyfWork:w = raw glyf_work();
+    CffWork:c = raw cff_work();
+    int32[1]:coords = [5i32];
+    HmtxShape:m = HmtxShape{ wide: 5i64, bearings: 5i64, missing: 5i64 };
+    GlyphBox:b = raw glyph_box(@w, @c, t[0i64...SOME], @f, m, coords[0i64...(is (raw maybe()) : 0i64 : 1i64)], raw some_place());
+    if (b.left == 7i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:text_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    b.len = 0i64;
+    int64:lo = raw veil_int(5i64, 0i64, 30i64);
+    int64:hi = raw veil_int(9i64, 30i64, 60i64);
+    if (raw is_boundary(t[0i64...SOME], lo)) { drop read_run(@b, t[0i64...SOME], lo, hi); }
+    Around:a = raw read_around(t[0i64...SOME], lo, hi);
+    if ((a.before_count == 5i64) && (a.before[0i64] == 7u32) && ((raw guess_script(t[0i64...SOME])) == 7u32)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:step_model = NIL(Buffer->:b) never fails {
+    b.len = raw veil_int(9i64, 0i64, 40i64);
+    b.ok = raw maybe();
+    b.idx = 0i64;
+    pass NIL;
+};
+pub func:normal_model = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, Shaper:how, bool:marks_placed) never fails { drop step_model(b); pass NIL; };
+pub func:hangul_model = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, CharMap->:m, fixed int32[]:coords) never fails { drop step_model(b); pass NIL; };
+pub func:lookup_model = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, int64:lookup) never fails { drop step_model(b); pass NIL; };
+pub func:kern_model = NIL(Apply->:a, Buffer->:b, fixed uint8[]:kern, uint32:mask, bool:alone) never fails { b.ok = raw maybe(); pass NIL; };
+pub func:offsets_model = NIL(Apply->:a, Buffer->:b) never fails { b.ok = raw maybe(); pass NIL; };
+pub func:place_model = NIL(Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, bool:leftwards, bool:asked_left, bool:back) never fails { pass NIL; };
+
+func:run_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    Apply:a = raw apply_make();
+    FaceSlot:f = raw some_face();
+    GlyfWork:w = raw glyf_work();
+    CffWork:c = raw cff_work();
+    int32[1]:coords = [0i32];
+    TableLookups:none = TableLookups{ layout: LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 }, lookups: raw filled(1i64, NO_LOOKUP), parts: raw filled(1i64, NO_PART) };
+    TableLookups:none2 = TableLookups{ layout: LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 }, lookups: raw filled(1i64, NO_LOOKUP), parts: raw filled(1i64, NO_PART) };
+    FaceLayout:l = FaceLayout{ face: NO_FACE, chars: raw char_map(CmapChoice{ at: raw some_place(), kind: CmapKind.Unicode, selectors: 0i64 }), subs: move(none), moves: move(none2), varying: false,
+                               gdef: Gdef{ classes: raw some_place(), carets: 0i64, mark_classes: raw some_place(), mark_sets: raw some_place(), store: raw some_place() }, sets: 0i64, used: 0i64 };
+    FeatureMap:m = raw map_make();
+    m.count = raw veil_int(9i64, 0i64, 640i64);
+    m.subs = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
+    m.moves = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
+    m.stages = raw filled(3i64, StageEnd{ last: raw veil_int(3i64, 0i64, 9i64), pause: is (raw maybe()) : Pause.ForgetSubstitutions : Pause.Nothing });
+    uint32:script = raw some_word();
+    ShapePlan:p = ShapePlan{ face: NO_FACE, dir: Direction.Ltr, script: script, language: 0u32, sub_variation: 0i64, pos_variation: 0i64, font: NO_FONT, asked: raw list_init::<Feature>(1i64), used: 0i64,
+                             how: is (raw maybe()) : Shaper.Hangul : (is (raw maybe()) : Shaper.Default : Shaper.Universal), known: true, map: move(m), kern_mask: raw some_word(), marks_placed: raw maybe(),
+                             flat_marks: raw maybe(), back: raw maybe(), guess_places: raw maybe(), guess_kinds: raw maybe(), moves: raw maybe(), kerns: raw maybe(),
+                             masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], simple: false, inert: raw list_init::<int32>(1i64) };
+    ShapeProps:props = ShapeProps{ dir: is (raw maybe()) : Direction.Ltr : Direction.Rtl, script: script, language: 0u32, cluster_level: b.level, flags: b.flags };
+    Feature[1]:asked = [Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: raw some_word(), byte_hi: raw some_word() }];
+    if ((raw shape_buffer(@a, @b, @w, @c, t[0i64...SOME], @f, coords[0i64...0i64], @l, @p, props, asked[0i64...1i64])) && (b.len == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:fast_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    FaceSlot:f = raw some_face();
+    GlyfWork:w = raw glyf_work();
+    int32[1]:coords = [0i32];
+    List<int32>:inert = raw filled(ASCII_COUNT, (raw some_word()) =>! int32);
+    List<int32>:advances = raw ascii_advances(@w, t[0i64...SOME], @f, coords[0i64...0i64]);
+    if (!(raw is_inert(t[0i64...40i64], @inert)) || !(raw put_inert(@b, t[0i64...40i64], raw some_place(), @inert, @advances))) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) {
+        exit ((raw features_harness()) + (raw hangul_harness()) + (raw kern_harness()) + (raw marks_harness()) + (raw box_harness()) + (raw text_harness()) + (raw run_harness()) + (raw fast_harness()));
+    }
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        Result<NIL>:r = one(file.bytes[0i64...file.bytes.len], c);
+        if (r.is_error) { drop answer(-1i64, 0i64, 0i64, 0i64, file.bytes[0i64...0i64]); }
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

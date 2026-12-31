@@ -190,12 +190,23 @@ func:standard_glyph = int64(fixed uint8[]:t, CffFont:f, int64:code) never fails 
 
 func:near = int64(int64:v) pure never fails { pass (raw clamped(v, 0i64 - FARTHEST, FARTHEST)); };
 
+// The box around all points so far, those that aren't on a curve among them
+func:widen = NIL(CffWork->:w, int64:x, int64:y) never fails {
+    if (x < w.low_x) { w.low_x = x; }
+    if (x > w.high_x) { w.high_x = x; }
+    if (y < w.low_y) { w.low_y = y; }
+    if (y > w.high_y) { w.high_y = y; }
+    pass NIL;
+};
+
 func:put_op = NIL(CffWork->:w, OutlineCmd[]:out, OutlineOp:op, int64:ax, int64:ay, int64:bx, int64:by, int64:x, int64:y) never fails {
     if ((w.commands >= 0i64) && (w.commands < out.len)) {
         out[w.commands] = OutlineCmd{ op: op, x1: raw sixty_fourth(ax), y1: raw sixty_fourth(ay), x2: raw sixty_fourth(bx), y2: raw sixty_fourth(by),
                                       x: raw sixty_fourth(x), y: raw sixty_fourth(y) };
     }
     w.commands = w.commands + 1i64;
+    drop widen(w, x, y);
+    if (op == OutlineOp.CubicTo) { drop widen(w, ax, ay); drop widen(w, bx, by); }
     pass NIL;
 };
 
@@ -500,6 +511,10 @@ pub func:cff_outline = int64(CffWork->:w, fixed uint8[]:t, CffFont:f, fixed int3
     w.dy = 0i64;
     w.base = 0i64;
     w.accent = 0i64;
+    w.low_x = FARTHEST * 4i64;
+    w.low_y = FARTHEST * 4i64;
+    w.high_x = 0i64 - FARTHEST * 4i64;
+    w.high_y = 0i64 - FARTHEST * 4i64;
     if (!(raw run_glyph(w, t, f, coords, glyph, out))) { pass 0i64; }
     if (w.base > 0i64) {
         int64:accent = w.accent;

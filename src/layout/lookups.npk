@@ -9,26 +9,13 @@ use "../contracts/arrays.npk".{filled};
 use "../contracts/buffer_types.npk".*;
 use "../buffer/hb_buffer.npk".*;
 use "../session/sfnt_cursor.npk".*;
+pub use "../session/shaping_state.npk".{LookupInfo, PartInfo, NO_LOOKUP, NO_PART, TableLookups};
 use "./gdef_common.npk".*;
 use "./matching.npk".*;
 use "./gsub_engine.npk".{substitute};
 use "./gpos_engine.npk".{position};
 
 // --- What is known about lookups beforehand --------------------------------
-
-#[derive(Copy)]
-pub struct:LookupInfo = { int64:flag; int64:first; int64:count; bool:reverse; Digest:digest; };
-#[derive(Copy)]
-pub struct:PartInfo = { int64:at; int64:kind; Digest:digest; };
-pub fixed LookupInfo:NO_LOOKUP = LookupInfo{ flag: 0i64, first: 0i64, count: 0i64, reverse: false, digest: EMPTY_DIGEST };
-pub fixed PartInfo:NO_PART = PartInfo{ at: 0i64, kind: 0i64, digest: EMPTY_DIGEST };
-
-// All lookups of a table with their subtables, and filters for the glyphs that these can be for.
-pub struct:TableLookups = {
-    LayoutTable:layout;
-    List<LookupInfo>:lookups;
-    List<PartInfo>:parts;
-};
 
 fixed int64:MOST_PARTS = 131072i64;             // subtables of a table that are used
 fixed int64:LEAST_WORK = 1000000i64;            // records that filters are made of, and more for a large table. Subtables after that get one that lets all pass
@@ -161,9 +148,9 @@ func:chain_at = Chain(fixed uint8[]:t, int64:at, bool:plain) never fails {
 };
 
 // Whether glyph `k` behind the first one is what a rule wants there, in its input or behind that.
-func:fits_ahead = bool(fixed uint8[]:t, Chain:c, int64:behind, int64:k, Want:input, Want:after, int64:glyph) never fails {
-    if (k < behind) { pass (raw fits(t, input, raw u16_at(t, c.input_at + k * 2i64), glyph)); }
-    if (k - behind < c.after) { pass (raw fits(t, after, raw u16_at(t, c.after_at + (k - behind) * 2i64), glyph)); }
+func:fits_ahead = bool(Apply->:a, fixed uint8[]:t, Chain:c, int64:behind, int64:k, Want:input, Want:after, int64:glyph) never fails {
+    if (k < behind) { pass (raw fits(a, t, input, raw u16_at(t, c.input_at + k * 2i64), glyph)); }
+    if (k - behind < c.after) { pass (raw fits(a, t, after, raw u16_at(t, c.after_at + (k - behind) * 2i64), glyph)); }
     pass true;
 };
 
@@ -200,8 +187,8 @@ func:try_rules = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gde
             bool:hopeless = false;
             if (short) { if (behind + c.after > 0i64) { hopeless = true; missed = stop2; } }
             else if (second >= 0i64) {
-                if (!(raw fits_ahead(t, c, behind, 0i64, input, after, second))) { hopeless = true; if (missed == 0i64) { missed = stop2; } }
-                else if ((third >= 0i64) && !(raw fits_ahead(t, c, behind, 1i64, input, after, third))) { hopeless = true; missed = stop3; }
+                if (!(raw fits_ahead(a, t, c, behind, 0i64, input, after, second))) { hopeless = true; if (missed == 0i64) { missed = stop2; } }
+                else if ((third >= 0i64) && !(raw fits_ahead(a, t, c, behind, 1i64, input, after, third))) { hopeless = true; missed = stop3; }
             }
             if (!hopeless) {
                 Tried:r = is (plain) : (raw try_context(a, b, t, gdef, c.input, c.input_at, c.records_at, c.records, input))
@@ -228,13 +215,13 @@ pub func:try_around = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[
         Want:w = Want{ kind: Wanted.Covered, at: at };
         if (plain) {
             int64:n = raw u16_at(t, at + 2i64);
-            if ((raw coverage(t, raw part16(t, at, at + 6i64), glyph)) < 0i64) { pass Tried.No; }
+            if ((raw number_in(a, t, raw part16(t, at, at + 6i64), glyph)) < 0i64) { pass Tried.No; }
             pass (raw try_context(a, b, t, gdef, n, at + 8i64, at + 6i64 + n * 2i64, raw u16_at(t, at + 4i64), w));
         }
         int64:before = raw u16_at(t, at + 2i64);
         int64:p = at + 4i64 + before * 2i64;
         int64:input = raw u16_at(t, p);
-        if ((input == 0i64) || ((raw coverage(t, raw part16(t, at, p + 2i64), glyph)) < 0i64)) { pass Tried.No; }
+        if ((input == 0i64) || ((raw number_in(a, t, raw part16(t, at, p + 2i64), glyph)) < 0i64)) { pass Tried.No; }
         int64:q = p + 2i64 + input * 2i64;
         int64:after = raw u16_at(t, q);
         int64:r = q + 2i64 + after * 2i64;
@@ -242,7 +229,7 @@ pub func:try_around = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[
                          records_at: r + 2i64 };
         pass (raw try_chain(a, b, t, gdef, c, w, w, w));
     }
-    int64:i = raw coverage(t, raw part16(t, at, at + 2i64), glyph);
+    int64:i = raw number_in(a, t, raw part16(t, at, at + 2i64), glyph);
     if ((i < 0i64) || (format < 1i64) || (format > 2i64)) { pass Tried.No; }
     if (format == 1i64) {
         int64:set = is (i < (raw u16_at(t, at + 4i64))) : (raw part16(t, at, at + 6i64 + i * 2i64)) : 0i64;
@@ -250,13 +237,13 @@ pub func:try_around = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[
     }
     if (plain) {
         Want:w = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 4i64) };
-        int64:c = raw class_of(t, w.at, glyph);
+        int64:c = raw class_in(a, t, w.at, glyph);
         pass (raw try_rules(a, b, t, gdef, is (c < (raw u16_at(t, at + 6i64))) : (raw part16(t, at, at + 8i64 + c * 2i64)) : 0i64, true, w, w, w));
     }
     Want:before = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 4i64) };
     Want:input = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 6i64) };
     Want:after = Want{ kind: Wanted.Class, at: raw part16(t, at, at + 8i64) };
-    int64:c = raw class_of(t, input.at, glyph);
+    int64:c = raw class_in(a, t, input.at, glyph);
     pass (raw try_rules(a, b, t, gdef, is (c < (raw u16_at(t, at + 10i64))) : (raw part16(t, at, at + 12i64 + c * 2i64)) : 0i64, false, before, input, after));
 };
 
@@ -349,22 +336,42 @@ pub func:apply_here = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]
 
 // --- The whole run ---------------------------------------------------------
 
+// What glyphs the buffer has, for a filter. Lookups note what they add; this is for all else that puts glyphs into it.
+pub func:note_glyphs = NIL(Apply->:a, Buffer->:b) never fails {
+    Digest:d = EMPTY_DIGEST;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { d = raw digest_with(d, (raw info_at(b, i)).glyph_id => int64); i = i + 1i64; }
+    a.glyphs = d;
+    pass NIL;
+};
+
 // Before the first lookup: gives each glyph its kind, and takes the ligatures away that it may belong to.
-pub func:begin_kinds = NIL(Buffer->:b, fixed uint8[]:gdef, Gdef:places) never fails {
+pub func:begin_kinds = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef) never fails {
     int64:i = 0i64;
     while (i < b.len) decreases (b.len - i) {
         GlyphInfo:g = raw info_at(b, i);
-        g.var1 = (g.var1 & 4278190080u32) | ((raw glyph_kind(gdef, places, g.glyph_id => int64)) =>! uint32);
+        g.var1 = (g.var1 & 4278190080u32) | ((raw kind_of(a, gdef, g.glyph_id => int64)) =>! uint32);
         drop put_info(b, i, g);
         i = i + 1i64;
     }
     pass NIL;
 };
 
+// The next glyph from `from` on that a lookup can be for
+func:next_candidate = int64(Apply->:a, fixed GlyphInfo[]:infos, fixed uint8[]:gdef, Digest:d, int64:from) never fails {
+    uint32:mask = a.mask;
+    int64:j = is (from < 0i64) : 0i64 : from;
+    while (j < infos.len) decreases (infos.len - j) {
+        if (raw may_have(d, infos[j].glyph_id)) { if (((infos[j].mask_flags & mask) != 0u32) && (raw is_seen(a, gdef, infos[j]))) { break; } }
+        j = j + 1i64;
+    }
+    pass j;
+};
+
 // Applies a lookup to all glyphs that have one of the bits in `mask`, from the first to the last, or backwards for the one kind that wants it.
 pub func:apply_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, int64:lookup) never fails {
     LookupInfo:info = raw lookup_info(l, lookup);
-    if ((b.len == 0i64) || (a.mask == 0u32) || (info.count == 0i64)) { pass NIL; }
+    if ((b.len == 0i64) || (a.mask == 0u32) || (info.count == 0i64) || !(raw may_meet(info.digest, a.glyphs))) { pass NIL; }
     if (!(raw charge_ops(b, b.len >> 4i64))) { pass NIL; }
     drop set_flag(a, info.flag);
     a.last_base = -1i64;
@@ -384,12 +391,7 @@ pub func:apply_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[
     int64:fuel = b.ops + b.len + 1000i64;
     while (b.ok && (b.idx < b.len) && (fuel > 0i64)) decreases fuel {
         fuel = fuel - 1i64;
-        int64:j = b.idx;
-        while (j < b.len) decreases (b.len - j) {
-            GlyphInfo:g = raw info_at(b, j);
-            if ((raw may_have(info.digest, g.glyph_id)) && ((g.mask_flags & a.mask) != 0u32) && (raw is_seen(a, gdef, g))) { break; }
-            j = j + 1i64;
-        }
+        int64:j = raw next_candidate(a, raw infos_of(b), gdef, info.digest, b.idx);
         if (j > b.idx) { drop next_glyphs(b, j - b.idx); }
         if (b.ok && (b.idx < b.len)) { if (!(raw apply_here(a, b, t, gdef, coords, l, lookup))) { drop next_glyph(b); } }
     }

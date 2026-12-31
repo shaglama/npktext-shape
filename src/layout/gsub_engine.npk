@@ -22,6 +22,7 @@ func:note_kind = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, int64:glyph, int
     if (a.gdef.classes > 0i64) { p = (p & (HISTORY => int64)) | (raw glyph_kind(gdef, a.gdef, glyph)); }
     else if (guess != 0i64) { p = (p & (HISTORY => int64)) | guess; }
     drop put_info(b, b.idx, raw with_props(g, p));
+    a.glyphs = raw digest_with(a.glyphs, glyph);
     pass NIL;
 };
 
@@ -203,7 +204,7 @@ func:try_reverse = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gd
 pub func:substitute = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:kind, int64:at) never fails {
     int64:glyph = (raw cur(b)).glyph_id => int64;
     int64:format = raw u16_at(t, at);
-    int64:i = raw coverage(t, raw part16(t, at, at + 2i64), glyph);
+    int64:i = raw number_in(a, t, raw part16(t, at, at + 2i64), glyph);
     if (i < 0i64) { pass false; }
     if (kind == 1i64) {
         if (format == 1i64) { drop replace_by(a, b, gdef, (glyph + (raw u16_at(t, at + 4i64))) & 65535i64); pass true; }

@@ -1,0 +1,121 @@
+mod:glyph_props;
+
+// What a glyph knows about itself, in the numbers that HarfBuzz has for this (src/hb-ot-layout.hh), and what the text as a whole has in it.
+//
+// `var1` has its kind from GDEF in the lower half, with three bits for its history, then the ligature that it belongs to, and the syllable. `var2` has what
+// Unicode says about its character in the lower half.
+
+use "./hb_buffer.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+
+pub fixed uint32:SUBSTITUTED = 16u32;
+pub fixed uint32:LIGATED = 32u32;
+pub fixed uint32:MULTIPLIED = 64u32;
+pub fixed uint32:HISTORY = 112u32;
+
+pub fixed uint32:IS_IGNORABLE = 32u32;          // in `var2`, after five bits for the general category
+pub fixed uint32:IS_HIDDEN = 64u32;
+pub fixed uint32:IS_CONTINUATION = 128u32;
+pub fixed uint32:IS_ZWJ = 256u32;               // these for formats only. Marks have their combining class in the same place
+pub fixed uint32:IS_ZWNJ = 512u32;
+pub fixed uint32:IS_SELECTOR = 1024u32;         // a variation selector that the font knows nothing of
+
+pub func:props_of = int64(GlyphInfo:g) pure never fails { pass ((g.var1 & 65535u32) => int64); };
+pub func:with_props = GlyphInfo(GlyphInfo:g, int64:props) pure never fails {
+    GlyphInfo:r = g;
+    r.var1 = (g.var1 & 4294901760u32) | ((props & 65535i64) =>! uint32);
+    pass r;
+};
+pub func:is_mark = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 8u32) != 0u32); };
+pub func:is_base = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 2u32) != 0u32); };
+pub func:is_ligature = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 4u32) != 0u32); };
+pub func:syllable_of = uint32(GlyphInfo:g) pure never fails { pass (g.var1 >> 24u32); };
+pub func:unicode_category = int64(GlyphInfo:g) pure never fails { pass ((g.var2 & 31u32) => int64); };
+
+// The ligature that a glyph is or belongs to, 0 for none, and which of its parts a mark is on, 0 for the ligature itself. Pieces of a glyph that was
+// taken apart are numbered in the same place.
+pub func:lig_id = int64(GlyphInfo:g) pure never fails { pass (((g.var1 >> 21u32) & 7u32) => int64); };
+pub func:lig_part = int64(GlyphInfo:g) pure never fails { pass (is ((g.var1 & 1048576u32) != 0u32) : 0i64 : (((g.var1 >> 16u32) & 15u32) => int64)); };
+pub func:lig_parts = int64(GlyphInfo:g) pure never fails {
+    pass (is (((g.var1 & 4u32) != 0u32) && ((g.var1 & 1048576u32) != 0u32)) : (((g.var1 >> 16u32) & 15u32) => int64) : 1i64);
+};
+// The same for a glyph that becomes a part of a ligature: all pieces of one that was taken apart count as one.
+pub func:lig_parts_added = int64(GlyphInfo:g) pure never fails {
+    if (((g.var1 & MULTIPLIED) != 0u32) && ((raw lig_part(g)) != 0i64)) { pass 0i64; }
+    pass (raw lig_parts(g));
+};
+func:with_lig = GlyphInfo(GlyphInfo:g, int64:lig) pure never fails {
+    GlyphInfo:r = g;
+    r.var1 = (g.var1 & 4278255615u32) | (((lig & 255i64) << 16i64) =>! uint32);
+    pass r;
+};
+pub func:as_ligature = GlyphInfo(GlyphInfo:g, int64:id, int64:parts) never fails { pass (raw with_lig(g, (id << 5i64) | 16i64 | (parts & 15i64))); };
+pub func:as_part = GlyphInfo(GlyphInfo:g, int64:id, int64:part) never fails { pass (raw with_lig(g, (id << 5i64) | (part & 15i64))); };
+
+pub func:is_unicode_mark = bool(GlyphInfo:g) never fails {
+    int64:c = raw unicode_category(g);
+    pass ((c == GC_MN) || (c == GC_MC) || (c == GC_ME));
+};
+pub func:ignorable = bool(GlyphInfo:g) pure never fails { pass (((g.var2 & IS_IGNORABLE) != 0u32) && ((g.var1 & SUBSTITUTED) == 0u32)); };
+pub func:zwj = bool(GlyphInfo:g) never fails { pass (((raw unicode_category(g)) == GC_CF) && ((g.var2 & IS_ZWJ) != 0u32)); };
+pub func:zwnj = bool(GlyphInfo:g) never fails { pass (((raw unicode_category(g)) == GC_CF) && ((g.var2 & IS_ZWNJ) != 0u32)); };
+
+// --- From characters -------------------------------------------------------
+
+// For `scratch` of the buffer: what the text has, so that there is something to do later.
+pub fixed uint32:HAS_ATTACHMENT = 1u32;                 // glyphs that hang on others
+pub fixed uint32:HAS_FRACTION_SLASH = 2u32;
+pub fixed uint32:HAS_IGNORABLES = 4u32;
+pub fixed uint32:HAS_SPACE_FALLBACK = 8u32;             // spaces that the font doesn't have
+pub fixed uint32:HAS_CGJ = 16u32;
+pub fixed uint32:HAS_BROKEN_SYLLABLE = 32u32;
+pub fixed uint32:HAS_SELECTOR_FALLBACK = 64u32;
+pub fixed uint32:HAS_CONTINUATIONS = 128u32;
+pub fixed uint32:HAS_STRETCH = 256u32;                  // Syriac abbreviation marks
+
+// What Unicode says about a character, for the lower half of `var2`. Marks have their combining class in the upper byte.
+pub func:character_props = uint32(Buffer->:b, uint32:c) never fails {
+    uint32:r = raw char_props(c);
+    int64:category = raw props_category(r);
+    uint32:p = category =>! uint32;
+    if (c < 128u32) { pass p; }
+    if (raw props_ignorable(r)) {
+        b.scratch = b.scratch | HAS_IGNORABLES;
+        p = p | IS_IGNORABLE;
+        if (c == 8204u32) { p = p | IS_ZWNJ; }
+        else if (c == 8205u32) { p = p | IS_ZWJ; }
+        // These aren't drawn, but lookups see them: Mongolian variation selectors, tags of flags, and the combining grapheme joiner
+        else if ((c == 6155u32) || (c == 6156u32) || (c == 6157u32) || (c == 6159u32) || ((c >= 917536u32) && (c <= 917631u32))) { p = p | IS_HIDDEN; }
+        else if (c == 847u32) { b.scratch = b.scratch | HAS_CGJ; p = p | IS_HIDDEN; }
+    }
+    if (raw props_mark(r)) {
+        b.scratch = b.scratch | HAS_CONTINUATIONS;
+        p = p | IS_CONTINUATION | (((raw props_sort_class(r)) =>! uint32) << 8u32);
+    }
+    pass p;
+};
+
+pub func:with_character = GlyphInfo(GlyphInfo:g, uint32:props) pure never fails {
+    GlyphInfo:r = g;
+    r.var2 = (g.var2 & 4294901760u32) | (props & 65535u32);
+    pass r;
+};
+
+// Another category takes what the upper byte had away.
+pub func:with_category = GlyphInfo(GlyphInfo:g, int64:category) pure never fails {
+    GlyphInfo:r = g;
+    r.var2 = (g.var2 & 4294901984u32) | (category =>! uint32);
+    pass r;
+};
+
+// The class by which marks are put in order, 0 for what isn't a mark. `with_class` is for marks only.
+pub func:sort_class = int64(GlyphInfo:g) never fails { pass (is (raw is_unicode_mark(g)) : (((g.var2 >> 8u32) & 255u32) => int64) : 0i64); };
+pub func:with_class = GlyphInfo(GlyphInfo:g, int64:class) never fails {
+    GlyphInfo:r = g;
+    if (raw is_unicode_mark(g)) { r.var2 = (g.var2 & 4294902015u32) | (((class & 255i64) << 8i64) =>! uint32); }
+    pass r;
+};
+
+pub func:continues = bool(GlyphInfo:g) pure never fails { pass ((g.var2 & IS_CONTINUATION) != 0u32); };
+pub func:is_hidden = bool(GlyphInfo:g) pure never fails { pass ((g.var2 & IS_HIDDEN) != 0u32); };
+pub func:is_space = bool(GlyphInfo:g) never fails { pass ((raw unicode_category(g)) == GC_ZS); };

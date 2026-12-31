@@ -7,103 +7,14 @@ mod:matching;
 use "../contracts/buffer_types.npk".*;
 use "../contracts/arrays.npk".{filled};
 use "../buffer/hb_buffer.npk".*;
-use "../ucd/norm_tables_u18.npk".{GC_CF, GC_MN, GC_MC, GC_ME};
+pub use "../buffer/glyph_props.npk".*;
 use "../session/sfnt_cursor.npk".*;
+pub use "../session/shaping_state.npk".{Apply, apply_make, Rule, NO_RULE, LONGEST_RULE, DEEPEST_NESTING, MEMO};
+use "../contracts/handles.npk".{FaceId};
 use "./gdef_common.npk".*;
 
-pub fixed int64:LONGEST_RULE = 64i64;           // glyphs in the input of a rule
-pub fixed int64:DEEPEST_NESTING = 64i64;        // lookups inside of one another
-
-// --- What a glyph knows about itself ---------------------------------------
-// `var1` has its kind from GDEF in the lower half, with three bits for its history, then the ligature that it belongs to, and the syllable. `var2` has what
-// Unicode says about its character in the lower half.
-
-pub fixed uint32:SUBSTITUTED = 16u32;
-pub fixed uint32:LIGATED = 32u32;
-pub fixed uint32:MULTIPLIED = 64u32;
-pub fixed uint32:HISTORY = 112u32;
-
-pub fixed uint32:IS_IGNORABLE = 32u32;          // in `var2`, after five bits for the general category
-pub fixed uint32:IS_HIDDEN = 64u32;
-pub fixed uint32:IS_CONTINUATION = 128u32;
-pub fixed uint32:IS_ZWJ = 256u32;               // these for formats only. Marks have their combining class in the same place
-pub fixed uint32:IS_ZWNJ = 512u32;
-
-pub func:props_of = int64(GlyphInfo:g) pure never fails { pass ((g.var1 & 65535u32) => int64); };
-pub func:with_props = GlyphInfo(GlyphInfo:g, int64:props) pure never fails {
-    GlyphInfo:r = g;
-    r.var1 = (g.var1 & 4294901760u32) | ((props & 65535i64) =>! uint32);
-    pass r;
-};
-pub func:is_mark = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 8u32) != 0u32); };
-pub func:is_base = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 2u32) != 0u32); };
-pub func:is_ligature = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & 4u32) != 0u32); };
-pub func:syllable_of = uint32(GlyphInfo:g) pure never fails { pass (g.var1 >> 24u32); };
-pub func:unicode_category = int64(GlyphInfo:g) pure never fails { pass ((g.var2 & 31u32) => int64); };
-
-// The ligature that a glyph is or belongs to, 0 for none, and which of its parts a mark is on, 0 for the ligature itself. Pieces of a glyph that was
-// taken apart are numbered in the same place.
-pub func:lig_id = int64(GlyphInfo:g) pure never fails { pass (((g.var1 >> 21u32) & 7u32) => int64); };
-pub func:lig_part = int64(GlyphInfo:g) pure never fails { pass (is ((g.var1 & 1048576u32) != 0u32) : 0i64 : (((g.var1 >> 16u32) & 15u32) => int64)); };
-pub func:lig_parts = int64(GlyphInfo:g) pure never fails {
-    pass (is (((g.var1 & 4u32) != 0u32) && ((g.var1 & 1048576u32) != 0u32)) : (((g.var1 >> 16u32) & 15u32) => int64) : 1i64);
-};
-// The same for a glyph that becomes a part of a ligature: all pieces of one that was taken apart count as one.
-pub func:lig_parts_added = int64(GlyphInfo:g) pure never fails {
-    if (((g.var1 & MULTIPLIED) != 0u32) && ((raw lig_part(g)) != 0i64)) { pass 0i64; }
-    pass (raw lig_parts(g));
-};
-func:with_lig = GlyphInfo(GlyphInfo:g, int64:lig) pure never fails {
-    GlyphInfo:r = g;
-    r.var1 = (g.var1 & 4278255615u32) | (((lig & 255i64) << 16i64) =>! uint32);
-    pass r;
-};
-pub func:as_ligature = GlyphInfo(GlyphInfo:g, int64:id, int64:parts) never fails { pass (raw with_lig(g, (id << 5i64) | 16i64 | (parts & 15i64))); };
-pub func:as_part = GlyphInfo(GlyphInfo:g, int64:id, int64:part) never fails { pass (raw with_lig(g, (id << 5i64) | (part & 15i64))); };
-
-pub func:is_unicode_mark = bool(GlyphInfo:g) never fails {
-    int64:c = raw unicode_category(g);
-    pass ((c == GC_MN) || (c == GC_MC) || (c == GC_ME));
-};
-pub func:ignorable = bool(GlyphInfo:g) pure never fails { pass (((g.var2 & IS_IGNORABLE) != 0u32) && ((g.var1 & SUBSTITUTED) == 0u32)); };
-pub func:zwj = bool(GlyphInfo:g) never fails { pass (((raw unicode_category(g)) == GC_CF) && ((g.var2 & IS_ZWJ) != 0u32)); };
-pub func:zwnj = bool(GlyphInfo:g) never fails { pass (((raw unicode_category(g)) == GC_CF) && ((g.var2 & IS_ZWNJ) != 0u32)); };
 
 // --- The state while lookups are applied -----------------------------------
-
-pub struct:Apply = {
-    bool:positioning;           // `GPOS`, else `GSUB`
-    bool:leftwards;             // the text runs from right to left
-    uint32:mask;                // the glyphs with one of these bits are looked at
-    int64:flag;                 // of the lookup: what it skips
-    bool:auto_zwnj;
-    bool:auto_zwj;
-    bool:per_syllable;
-    bool:random;
-    int64:chance;               // the last number that was drawn
-    Gdef:gdef;
-    int64:sets;                 // of marks
-    int64:nesting;              // lookups that are open inside of one another
-    List<int64>:places;         // where the glyphs of the rule that matched are. Always LONGEST_RULE + 2
-    int64:stop;                 // where the last search ended
-    int64:parts;                // what the glyphs of a new ligature stand for
-    int64:last_base;            // for marks: the base that was found last, and from where on it has to be looked for
-    int64:last_base_until;
-    List<Rule>:rules;           // of contexts that are open. Always DEEPEST_NESTING
-    List<int64>:rule_places;    // LONGEST_RULE for each of them
-};
-
-// A context whose lookups are being applied: `count` glyphs matched, and its records say which lookup is for which.
-#[derive(Copy)]
-pub struct:Rule = { int64:count; int64:records; int64:left; int64:at; int64:stop; int64:len; int64:missed; };
-pub fixed Rule:NO_RULE = Rule{ count: 0i64, records: 0i64, left: 0i64, at: 0i64, stop: 0i64, len: 0i64, missed: 0i64 };
-
-pub func:apply_make = Apply() never fails {
-    pass Apply{ positioning: false, leftwards: false, mask: 1u32, flag: 0i64, auto_zwnj: true, auto_zwj: true, per_syllable: false, random: false, chance: 1i64,
-                gdef: Gdef{ classes: 0i64, carets: 0i64, mark_classes: 0i64, mark_sets: 0i64, store: 0i64 }, sets: 0i64, nesting: 0i64,
-                places: raw filled(LONGEST_RULE + 2i64, 0i64), stop: 0i64, parts: 0i64, last_base: -1i64, last_base_until: 0i64,
-                rules: raw filled(DEEPEST_NESTING, NO_RULE), rule_places: raw filled(DEEPEST_NESTING * LONGEST_RULE, 0i64) };
-};
 
 // Takes the flag of a lookup. A set of marks that isn't there filters nothing.
 pub func:set_flag = NIL(Apply->:a, int64:flag) never fails {
@@ -124,6 +35,52 @@ pub func:is_seen = bool(Apply->:a, fixed uint8[]:gdef, GlyphInfo:g) never fails 
     pass true;
 };
 
+// --- Answers that are kept -------------------------------------------------
+// The same few glyphs are looked up in the same tables again and again. A question is the font, the table, whether it is about a set or a class, the place of
+// that in its table, and the glyph.
+
+// Before a run: from another font than the last one, the answers of that one don't count any more.
+pub func:begin_memo = NIL(Apply->:a, FaceId:face) never fails {
+    if (a.memo_face.i == face.i) { pass NIL; }
+    a.memo_face = face;
+    a.memo_font = (a.memo_font + 1i64) & 4095i64;
+    if (a.memo_font == 0i64) { int64:i = 0i64; while (i < a.memo.count) decreases (a.memo.count - i) { a.memo[i] = -1i64; i = i + 1i64; } }
+    pass NIL;
+};
+
+pub fixed int64:IN_GSUB = 0i64;
+pub fixed int64:IN_GPOS = 1i64;
+pub fixed int64:IN_GDEF = 2i64;
+
+func:asked = int64(Apply->:a, fixed uint8[]:t, int64:which, int64:at, int64:glyph, bool:class) never fails {
+    int64:question = (((((a.memo_font << 2i64) | which) << 1i64) | (is (class) : 1i64 : 0i64)) << 48i64) | (at << 16i64) | glyph;
+    int64:i = (((at * 5i64) ^ glyph) & (MEMO - 1i64)) * 2i64;
+    if ((i < 0i64) || (i + 1i64 >= a.memo.count)) { pass 0i64; }            // never
+    if (a.memo[i] == question) { pass a.memo[i + 1i64]; }
+    int64:v = is (class) : (raw class_of(t, at, glyph)) : (raw coverage(t, at, glyph));
+    a.memo[i] = question;
+    a.memo[i + 1i64] = v;
+    pass v;
+};
+
+// `coverage` and `class_of` for the table whose lookups are applied, and `glyph_kind`
+pub func:number_in = int64(Apply->:a, fixed uint8[]:t, int64:at, int64:glyph) never fails {
+    if ((at <= 0i64) || (glyph > 65535i64)) { pass -1i64; }
+    pass (raw asked(a, t, is (a.positioning) : IN_GPOS : IN_GSUB, at, glyph, false));
+};
+pub func:class_in = int64(Apply->:a, fixed uint8[]:t, int64:at, int64:glyph) never fails {
+    if ((at <= 0i64) || (glyph > 65535i64)) { pass 0i64; }
+    pass (raw asked(a, t, is (a.positioning) : IN_GPOS : IN_GSUB, at, glyph, true));
+};
+pub func:kind_of = int64(Apply->:a, fixed uint8[]:gdef, int64:glyph) never fails {
+    if ((a.gdef.classes <= 0i64) || (glyph > 65535i64)) { pass 0i64; }
+    int64:c = raw asked(a, gdef, IN_GDEF, a.gdef.classes, glyph, true);
+    if (c == 1i64) { pass BASE_GLYPH; }
+    if (c == 2i64) { pass LIGATURE_GLYPH; }
+    if (c != 3i64) { pass 0i64; }
+    pass (MARK_GLYPH | (((raw class_of(gdef, a.gdef.mark_classes, glyph)) << 8i64) & 65535i64));
+};
+
 // --- Looking for a glyph ---------------------------------------------------
 
 // What a glyph has to be: any that isn't passed over, any at all, a glyph with this number, one of this class in the ClassDef at `at`, or one in the Coverage table that this offset from `at` is.
@@ -135,10 +92,10 @@ pub fixed Want:WANT_ANY = Want{ kind: Wanted.Any, at: 0i64 };
 pub fixed Want:WANT_WHATEVER = Want{ kind: Wanted.Whatever, at: 0i64 };
 pub fixed Want:WANT_GLYPH = Want{ kind: Wanted.Glyph, at: 0i64 };
 
-pub func:fits = bool(fixed uint8[]:t, Want:w, int64:value, int64:glyph) never fails {
+pub func:fits = bool(Apply->:a, fixed uint8[]:t, Want:w, int64:value, int64:glyph) never fails {
     if (w.kind == Wanted.Glyph) { pass (glyph == value); }
-    if (w.kind == Wanted.Class) { pass ((raw class_of(t, w.at, glyph)) == value); }
-    if (w.kind == Wanted.Covered) { pass ((value > 0i64) && ((raw coverage(t, w.at + value, glyph)) >= 0i64)); }
+    if (w.kind == Wanted.Class) { pass ((raw class_in(a, t, w.at, glyph)) == value); }
+    if (w.kind == Wanted.Covered) { pass ((value > 0i64) && ((raw number_in(a, t, w.at + value, glyph)) >= 0i64)); }
     pass true;
 };
 
@@ -164,7 +121,7 @@ pub func:judge = Verdict(Apply->:a, fixed uint8[]:t, fixed uint8[]:gdef, GlyphIn
     Passing:p = raw passes(a, gdef, g, context);
     if (p == Passing.Always) { pass Verdict.Skip; }
     bool:here = (g.mask_flags & (is (context) : ~0u32 : a.mask)) != 0u32;
-    if (here && (w.kind != Wanted.Any)) { here = raw fits(t, w, value, g.glyph_id => int64); if (here) { pass Verdict.Match; } }
+    if (here && (w.kind != Wanted.Any)) { here = raw fits(a, t, w, value, g.glyph_id => int64); if (here) { pass Verdict.Match; } }
     if (here && (p == Passing.Never)) { pass Verdict.Match; }
     pass (is (p == Passing.Never) : Verdict.NoMatch : Verdict.Skip);
 };

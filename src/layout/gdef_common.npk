@@ -6,6 +6,7 @@ mod:gdef_common;
 // A place is the offset of a structure in its table. 0 is one that isn't there, and has nothing in it.
 use "../session/sfnt_cursor.npk".*;
 use "../session/shape_session.npk".*;
+pub use "../session/shaping_state.npk".{Digest, EMPTY_DIGEST, FULL_DIGEST, LayoutTable, Gdef};
 use "../session/scratch.npk".*;
 use "../sfnt/metrics_cmap.npk".{hmtx_shape, HmtxShape};
 use "../sfnt/variations.npk".{delta_at, rounded, FINE_ONE};
@@ -49,12 +50,6 @@ pub func:class_of = int64(fixed uint8[]:t, int64:at, int64:glyph) never fails {
     pass (is (i < 0i64) : 0i64 : (raw u16_at(t, at + 8i64 + i * 6i64)));
 };
 
-// A small filter for a set of glyphs: three words, each of which has a bit for some bits of the glyph's number. What it hasn't isn't in the set.
-#[derive(Copy)]
-pub struct:Digest = { uint64:a; uint64:b; uint64:c; };
-pub fixed Digest:EMPTY_DIGEST = Digest{ a: 0u64, b: 0u64, c: 0u64 };
-pub fixed Digest:FULL_DIGEST = Digest{ a: ~0u64, b: ~0u64, c: ~0u64 };
-
 pub func:may_have = bool(Digest:d, uint32:glyph) pure never fails {
     uint64:g = glyph => uint64;
     pass (((d.a >> ((g >> 4u64) & 63u64)) & (d.b >> (g & 63u64)) & (d.c >> ((g >> 6u64) & 63u64)) & 1u64) != 0u64);
@@ -97,10 +92,6 @@ pub func:coverage_digest = Digest(fixed uint8[]:t, int64:at) never fails {
 };
 
 // --- Scripts, languages, features ------------------------------------------
-
-// What `GSUB` or `GPOS` begins with
-#[derive(Copy)]
-pub struct:LayoutTable = { int64:scripts; int64:features; int64:lookups; int64:variations; };
 
 pub func:layout_table = LayoutTable(fixed uint8[]:t) never fails {
     if ((raw u16_at(t, 0i64)) != 1i64) { pass LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 }; }
@@ -295,6 +286,34 @@ pub func:feature_place = int64(fixed uint8[]:t, LayoutTable:l, int64:feature, in
     pass (raw part16(t, l.features, l.features + 6i64 + feature * 6i64));
 };
 
+// Newer tables also say for single lookups at which coordinates a feature has them. Where that list is for a feature: 0 when it is empty, -1 when there is none.
+pub func:varying_lookups = int64(fixed uint8[]:t, LayoutTable:l, int64:feature) never fails {
+    int64:v = l.variations;
+    if ((v == 0i64) || ((raw u16_at(t, v)) != 1i64) || ((raw u16_at(t, v + 2i64)) == 0i64)) { pass -1i64; }
+    int64:at = v + 8i64 + 8i64 * (raw u32_at(t, v + 4i64));
+    int64:n = raw records_there(t, at + 4i64, raw u32_at(t, at), 6i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((raw u16_at(t, at + 4i64 + i * 6i64)) == feature) { pass (raw part32(t, v, at + 6i64 + i * 6i64)); }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+// Whether there is such a list for any feature
+pub func:has_varying_lookups = bool(fixed uint8[]:t, LayoutTable:l) never fails {
+    int64:v = l.variations;
+    pass ((v != 0i64) && ((raw u16_at(t, v)) == 1i64) && ((raw u16_at(t, v + 2i64)) != 0i64) && ((raw u32_at(t, v + 8i64 + 8i64 * (raw u32_at(t, v + 4i64)))) != 0i64));
+};
+// Entry i of the list: the place of the numbers of lookups, their count first, when it holds at these coordinates, else 0. `varying_count` says how many there are.
+pub func:varying_count = int64(fixed uint8[]:t, int64:list) never fails {
+    int64:n = is (list > 0i64) : (raw records_there(t, list + 10i64, raw u32_at(t, list + 6i64), 8i64)) : 0i64;
+    pass (is (n > MOST_CONDITIONS) : MOST_CONDITIONS : n);
+};
+pub func:varying_entry = int64(fixed uint8[]:t, int64:list, int64:i, fixed uint8[]:gdef, int64:store, fixed int32[]:coords) never fails {
+    if (!(raw condition_holds(t, raw part32(t, list, list + 10i64 + i * 8i64), gdef, store, coords))) { pass 0i64; }
+    pass (raw part32(t, list, list + 14i64 + i * 8i64));
+};
+
 pub func:feature_lookups = int64(fixed uint8[]:t, int64:place) never fails { pass (is (place > 0i64) : (raw records_there(t, place + 4i64, raw u16_at(t, place + 2i64), 2i64)) : 0i64); };
 pub func:feature_lookup = int64(fixed uint8[]:t, int64:place, int64:i) never fails { pass (raw u16_at(t, place + 4i64 + i * 2i64)); };
 
@@ -334,9 +353,6 @@ pub func:subtable_at = Subtable(fixed uint8[]:t, Lookup:l, int64:i, int64:extens
 };
 
 // --- GDEF ------------------------------------------------------------------
-
-#[derive(Copy)]
-pub struct:Gdef = { int64:classes; int64:carets; int64:mark_classes; int64:mark_sets; int64:store; };
 
 pub func:gdef_places = Gdef(fixed uint8[]:t) never fails {
     if ((raw u16_at(t, 0i64)) != 1i64) { pass Gdef{ classes: 0i64, carets: 0i64, mark_classes: 0i64, mark_sets: 0i64, store: 0i64 }; }

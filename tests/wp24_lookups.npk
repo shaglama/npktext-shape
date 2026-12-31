@@ -193,7 +193,8 @@ func:texts = NIL(ShapeSession->:s, FontId:font, bool:positioning, fixed uint8[]:
             drop add_char(@b, (raw word(in_, g + 20i64 * i)) =>! uint32, (raw word(in_, g + 20i64 * i + 4i64)) =>! uint32);
             i = i + 1i64;
         }
-        drop begin_kinds(@b, gdef, a.gdef);
+        drop begin_kinds(@a, @b, gdef);
+        drop note_glyphs(@a, @b);
         i = 0i64;
         while (i < n) decreases (n - i) {
             GlyphInfo:c = raw info_at(@b, i);
@@ -486,7 +487,7 @@ func:pass_harness = int32() never fails {
     b.have_positions = positioning;
     Apply:a = raw some_apply(positioning);
     TableLookups:l = raw some_lookups();
-    drop begin_kinds(@b, t[0i64...SOME], a.gdef);
+    drop begin_kinds(@a, @b, t[0i64...SOME]);
     drop apply_lookup(@a, @b, t[0i64...SOME], t[0i64...SOME], c[0i64...4i64], @l, raw veil_int(3i64, 0i64, 9i64));
     if (b.len == 7i64) { pass 1i32; }
     pass 0i32;

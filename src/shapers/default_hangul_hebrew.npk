@@ -1,0 +1,199 @@
+mod:default_hangul_hebrew;
+
+// Scripts for which the features of the font do nearly everything: Latin, Greek, Cyrillic, Chinese, Japanese and most others. Hebrew has only its marks
+// in another order, and letters with points that old fonts have (normalize.npk). Hangul syllables are put together or taken apart here.
+//
+// Hangul is HarfBuzz's hb-ot-shaper-hangul.cc.
+use "../session/shape_session.npk".{FaceSlot};
+use "../session/scratch.npk".{GlyfWork};
+use "../session/sfnt_cursor.npk".{table_in};
+use "../sfnt/metrics_cmap.npk".{hmtx_shape};
+use "../sfnt/outlines_glyf.npk".{varied_advance};
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "../buffer/normalize.npk".*;
+use "./feature_map.npk".*;
+
+pub fixed uint32:TAG_ljmo = 1818914159u32;
+pub fixed uint32:TAG_vjmo = 1986686319u32;
+pub fixed uint32:TAG_tjmo = 1953131887u32;
+pub fixed uint32:TAG_calt = 1667329140u32;
+
+// Which of these a part of a syllable gets, in the uppermost byte of `var2`: 1, 2 and 3
+fixed uint32:LEADING_PART = 16777216u32;
+fixed uint32:VOWEL_PART = 33554432u32;
+fixed uint32:TRAILING_PART = 50331648u32;
+
+pub func:hangul_wishes = NIL(Wishes->:w) never fails {
+    drop offer(w, TAG_ljmo, 0u32);
+    drop offer(w, TAG_vjmo, 0u32);
+    drop offer(w, TAG_tjmo, 0u32);
+    pass NIL;
+};
+// Some fonts have their lookups for these in `calt` as well, where they do harm: it gets a mask, which the parts of syllables lose.
+pub func:hangul_last_wishes = NIL(Wishes->:w) never fails { drop offer(w, TAG_calt, 0u32); pass NIL; };
+
+func:is_leading = bool(uint32:c) pure never fails { pass (((c >= 4352u32) && (c <= 4447u32)) || ((c >= 43360u32) && (c <= 43388u32))); };
+func:is_vowel = bool(uint32:c) pure never fails { pass (((c >= 4448u32) && (c <= 4519u32)) || ((c >= 55216u32) && (c <= 55238u32))); };
+func:is_trailing = bool(uint32:c) pure never fails { pass (((c >= 4520u32) && (c <= 4607u32)) || ((c >= 55243u32) && (c <= 55291u32))); };
+func:is_tone = bool(uint32:c) pure never fails { pass ((c == 12334u32) || (c == 12335u32)); };
+// Those that syllables of today are made of
+func:joins_leading = bool(uint32:c) pure never fails { pass ((c >= 4352u32) && (c < 4371u32)); };
+func:joins_vowel = bool(uint32:c) pure never fails { pass ((c >= 4449u32) && (c < 4470u32)); };
+func:joins_trailing = bool(uint32:c) pure never fails { pass ((c > 4519u32) && (c < 4547u32)); };
+func:is_syllable = bool(uint32:c) pure never fails { pass ((c >= 44032u32) && (c < 55204u32)); };
+
+func:next_is = uint32(Buffer->:b, int64:k) never fails { pass (is (b.idx + k < b.len) : (raw info_at(b, b.idx + k)).glyph_id : 0u32); };
+
+func:put_part = NIL(Buffer->:b, int64:i, uint32:part) never fails {
+    GlyphInfo:g = raw out_at(b, i);
+    g.var2 = (g.var2 & 16777215u32) | part;
+    drop put_out(b, i, g);
+    pass NIL;
+};
+
+// Writes the next glyph, as this part of a syllable.
+func:next_part = NIL(Buffer->:b, uint32:part) never fails {
+    drop next_glyph(b);
+    if (b.ok) { drop put_part(b, b.out_len - 1i64, part); }
+    pass NIL;
+};
+
+// Two or three characters in place of the current one
+func:put_parts = NIL(Buffer->:b, uint32:x, uint32:y, uint32:z) never fails {
+    drop output_glyph(b, x);
+    drop output_glyph(b, y);
+    if (z != 0u32) { drop output_glyph(b, z); }
+    drop skip_glyph(b);
+    pass NIL;
+};
+
+// A tone mark is typed behind the syllable and goes before it, unless the font draws it back over it. Alone it gets a circle to be on.
+func:place_tone = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, bool:zero_width, int64:start, int64:stop) never fails {
+    if ((start < stop) && (stop == b.out_len)) {
+        drop unsafe_to_break_from_out(b, start, b.idx);
+        drop next_glyph(b);
+        if (b.ok && !zero_width) {
+            drop merge_out_clusters(b, start, stop + 1i64);
+            GlyphInfo:tone = raw out_at(b, stop);
+            int64:k = stop;
+            while (k > start) decreases (k - start) { drop put_out(b, k, raw out_at(b, k - 1i64)); k = k - 1i64; }
+            drop put_out(b, start, tone);
+        }
+        pass NIL;
+    }
+    if ((raw glyph_of(cmap, m, 9676u32)) == 0i64) { drop next_glyph(b); pass NIL; }
+    uint32:tone = (raw cur(b)).glyph_id;
+    if (zero_width) { drop put_parts(b, 9676u32, tone, 0u32); } else { drop put_parts(b, tone, 9676u32, 0u32); }
+    int64:circle = is (zero_width) : (b.out_len - 2i64) : (b.out_len - 1i64);
+    if (b.ok) { drop put_out(b, circle, raw with_character(raw out_at(b, circle), raw character_props(b, 9676u32))); }
+    pass NIL;
+};
+
+// The character that a syllable begins with, and how many glyphs are written for it. 0: none was found.
+func:place_letters = int64(Buffer->:b, fixed uint8[]:cmap, CharMap->:m) never fails {
+    uint32:l = raw next_is(b, 0i64);
+    uint32:v = raw next_is(b, 1i64);
+    if (!(raw is_leading(l)) || !(raw is_vowel(v))) { pass 0i64; }
+    int64:start = b.out_len;
+    uint32:t = raw next_is(b, 2i64);
+    if (!(raw is_trailing(t))) { t = 0u32; }
+    int64:n = is (t != 0u32) : 3i64 : 2i64;
+    drop unsafe_to_break(b, b.idx, b.idx + n);
+    if ((raw joins_leading(l)) && (raw joins_vowel(v)) && ((t == 0u32) || (raw joins_trailing(t)))) {
+        uint32:s = 44032u32 + (l - 4352u32) * 588u32 + (v - 4449u32) * 28u32 + (is (t != 0u32) : (t - 4519u32) : 0u32);
+        if ((raw glyph_of(cmap, m, s)) != 0i64) { drop replace_glyphs(b, n, s); pass 1i64; }
+    }
+    drop next_part(b, LEADING_PART);
+    drop next_part(b, VOWEL_PART);
+    if (t != 0u32) { drop next_part(b, TRAILING_PART); }
+    if (b.ok) { drop merge_out_grapheme_clusters(b, start, start + n); }
+    pass n;
+};
+
+func:place_syllable = int64(Buffer->:b, fixed uint8[]:cmap, CharMap->:m) never fails {
+    uint32:s = raw next_is(b, 0i64);
+    uint32:next = raw next_is(b, 1i64);
+    int64:start = b.out_len;
+    bool:has = (raw glyph_of(cmap, m, s)) != 0i64;
+    uint32:k = s - 44032u32;
+    uint32:t = k % 28u32;
+    if ((t == 0u32) && (raw joins_trailing(next))) {
+        uint32:whole = s + (next - 4519u32);
+        if ((raw glyph_of(cmap, m, whole)) != 0i64) { drop replace_glyphs(b, 2i64, whole); pass 1i64; }
+        drop unsafe_to_break(b, b.idx, b.idx + 2i64);
+    }
+    bool:more = (t == 0u32) && (raw is_trailing(next));             // an old letter that no syllable has in it
+    if (!has || more) {
+        uint32:l = 4352u32 + k / 588u32;
+        uint32:v = 4449u32 + (k % 588u32) / 28u32;
+        if (((raw glyph_of(cmap, m, l)) != 0i64) && ((raw glyph_of(cmap, m, v)) != 0i64) && ((t == 0u32) || ((raw glyph_of(cmap, m, 4519u32 + t)) != 0i64))) {
+            drop put_parts(b, l, v, is (t == 0u32) : 0u32 : (4519u32 + t));
+            int64:n = is (t == 0u32) : 2i64 : 3i64;
+            if (has && (t == 0u32)) { drop next_glyph(b); n = n + 1i64; }
+            if (!b.ok) { pass 0i64; }
+            drop put_part(b, start, LEADING_PART);
+            drop put_part(b, start + 1i64, VOWEL_PART);
+            if (n > 2i64) { drop put_part(b, start + 2i64, TRAILING_PART); }
+            drop merge_out_grapheme_clusters(b, start, start + n);
+            pass n;
+        }
+        if (more) { drop unsafe_to_break(b, b.idx, b.idx + 2i64); }
+    }
+    drop next_glyph(b);
+    pass (is (has) : 1i64 : -1i64);                 // written, but no syllable for a tone mark
+};
+
+// `zero_widths`: whether each of the two tone marks has no width in the font
+pub func:order_hangul = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, bool:zero_width, bool:zero_width2) never fails {
+    drop clear_output(b);
+    int64:start = 0i64;
+    int64:stop = 0i64;                  // of the last syllable, in the output
+    while ((b.idx < b.len) && b.ok) decreases (b.len - b.idx) {
+        uint32:c = (raw cur(b)).glyph_id;
+        if (raw is_tone(c)) {
+            drop place_tone(b, cmap, m, is (c == 12334u32) : zero_width : zero_width2, start, stop);
+            start = b.out_len;
+            stop = start;
+        } else {
+            start = b.out_len;
+            int64:n = 0i64;
+            if ((raw is_leading(c)) && (b.idx + 1i64 < b.len)) { n = raw place_letters(b, cmap, m); }
+            else if (raw is_syllable(c)) { n = raw place_syllable(b, cmap, m); }
+            if (n > 0i64) { stop = start + n; }
+            else if (n == 0i64) {
+                if (c == 9676u32) { stop = start + 1i64; }
+                drop next_glyph(b);
+            }
+        }
+    }
+    discard(raw sync(b));
+    pass NIL;
+};
+
+pub func:prepare_hangul = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, CharMap->:m, fixed int32[]:coords) never fails {
+    fixed uint8[]:cmap = raw table_in(file, f.t.cmap);
+    bool[2]:zero = [false, false];
+    int64:i = 0i64;
+    while (i < 2i64) decreases (2i64 - i) {
+        int64:g = raw glyph_of(cmap, m, 12334u32 + (i =>! uint32));
+        zero[i] = (g != 0i64) && ((raw varied_advance(w, file, f, raw hmtx_shape(raw table_in(file, f.t.hhea), raw table_in(file, f.t.hmtx), f.glyphs, f.units_per_em), coords, g)) == 0i64);
+        i = i + 1i64;
+    }
+    drop order_hangul(b, cmap, m, zero[0i64], zero[1i64]);
+    pass NIL;
+};
+
+pub func:hangul_masks = NIL(Buffer->:b, FeatureMap->:m) never fails {
+    uint32[4]:masks = [0u32, raw one_mask(m, TAG_ljmo), raw one_mask(m, TAG_vjmo), raw one_mask(m, TAG_tjmo)];
+    uint32:calt = raw one_mask(m, TAG_calt);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        g.mask_flags = g.mask_flags | masks[((g.var2 >> 24u32) & 3u32) => int64];
+        if ((raw is_leading(g.glyph_id)) || (raw is_vowel(g.glyph_id)) || (raw is_trailing(g.glyph_id))) { g.mask_flags = g.mask_flags & ~calt; }
+        drop put_info(b, i, g);
+        i = i + 1i64;
+    }
+    pass NIL;
+};

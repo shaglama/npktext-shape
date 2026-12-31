@@ -110,6 +110,14 @@ class Reference:
         """See hbx_lookups"""
         return self.words(library.hbx_lookups, table, pointer(texts), len(texts))
 
+    def normalized(self, texts: np.ndarray) -> np.ndarray:
+        """See hbx_normalize"""
+        return self.words(library.hbx_normalize, pointer(texts), len(texts))
+
+    def shaped(self, texts: np.ndarray) -> np.ndarray:
+        """See hbx_shape"""
+        return self.words(library.hbx_shape, pointer(texts), len(texts))
+
 
 def fonts() -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
     """The pinned ones, those of HarfBuzz's tests, and the hostile ones"""
@@ -120,10 +128,10 @@ def fonts() -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
     return pinned, tests, hostile
 
 
-def with_table(font: bytes, tag: bytes, data: bytes) -> bytes:
-    """The font with this table, in place of one with the same tag"""
+def with_table(font: bytes, tag: bytes, data: bytes, without: tuple[bytes, ...] = ()) -> bytes:
+    """The font with this table, in place of one with the same tag, and without some others"""
     [n] = struct.unpack_from(">H", font, 4)
-    tables = {t: font[at:at + size] for t, _, at, size in struct.iter_unpack(">4s3I", font[12:12 + 16 * n])} | {tag: data}
+    tables = {t: font[at:at + size] for t, _, at, size in struct.iter_unpack(">4s3I", font[12:12 + 16 * n]) if t not in without} | {tag: data}
     head, body = struct.pack(">4s4H", font[:4], len(tables), 0, 0, 0), b""
     for t in sorted(tables):
         head += struct.pack(">4s3I", t, 0, 12 + 16 * len(tables) + len(body), len(tables[t]))

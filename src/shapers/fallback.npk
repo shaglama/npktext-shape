@@ -1,0 +1,162 @@
+mod:fallback;
+
+// What a run gets that the font doesn't provide: widths of spaces, kerning from the old table `kern`, and marks without a width.
+// After HarfBuzz's hb-ot-shape-fallback.cc, hb-kern.hh and hb-ot-shape.cc.
+use "../contracts/ot_types.npk".{saturated};
+use "../session/shape_session.npk".{FaceSlot};
+use "../session/scratch.npk".{GlyfWork};
+use "../session/sfnt_cursor.npk".{table_in, u32_at};
+use "../sfnt/metrics_cmap.npk".*;
+use "../sfnt/outlines_glyf.npk".{varied_advance};
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "../buffer/normalize.npk".*;
+use "../layout/gdef_common.npk".{SKIP_MARKS};
+use "../layout/matching.npk".*;
+
+func:plus = int32(int32:v, int64:by) never fails { pass (raw saturated((v => int64) + by)); };
+
+// --- Spaces ----------------------------------------------------------------
+
+// The advance of the first of the characters from `c` to `last` that the font has, or -1.
+func:advance_of_first = int64(GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, uint32:c, uint32:last) never fails {
+    fixed uint8[]:cmap = raw table_in(file, f.t.cmap);
+    uint32:k = c;
+    while (k <= last) decreases ((last => int64) + 1i64 - (k => int64)) {
+        int64:g = raw cmap_glyph(cmap, f.cmap, k => int64);
+        if (g != 0i64) { pass (raw varied_advance(w, file, f, m, coords, g)); }
+        k = k + 1u32;
+    }
+    pass -1i64;
+};
+
+// Spaces that the font doesn't have were drawn as an ordinary one. Here they get the width that they should have.
+pub func:widen_spaces = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords) never fails {
+    int64:em = f.units_per_em;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        if ((raw is_space(g)) && ((g.var1 & LIGATED) == 0u32)) {
+            uint32:kind = (g.var2 >> 8u32) & 255u32;
+            GlyphPos:p = raw pos_at(b, i);
+            int64:v = -1i64;
+            if ((kind >= 1u32) && (kind <= 16u32)) { int64:n = kind => int64; v = (em + (n >> 1i64)) / n; }
+            else if (kind == SPACE_4_OF_18) { v = em * 4i64 / 18i64; }
+            else if (kind == SPACE_FIGURE) { v = raw advance_of_first(w, file, f, m, coords, 48u32, 57u32); }
+            else if (kind == SPACE_PUNCTUATION) {
+                v = raw advance_of_first(w, file, f, m, coords, 46u32, 46u32);
+                if (v < 0i64) { v = raw advance_of_first(w, file, f, m, coords, 44u32, 44u32); }
+            }
+            else if (kind == SPACE_NARROW) { v = (p.x_advance => int64) / 2i64; }
+            if (v >= 0i64) { p.x_advance = raw saturated(v); drop put_pos(b, i, p); }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Kerning ---------------------------------------------------------------
+
+// Whether the table is there, has subtables that are little programs of Apple's (which aren't run), and some that move glyphs up and down
+#[derive(Copy)]
+pub struct:KernKinds = { bool:there; bool:programs; bool:crosswise; };
+
+pub func:kern_kinds = KernKinds(fixed uint8[]:kern) never fails {
+    KernPart:p = raw first_kern(kern);
+    KernKinds:r = KernKinds{ there: p.format >= 0i64, programs: false, crosswise: false };
+    int64:left = 65536i64;
+    while ((p.format >= 0i64) && (left > 0i64)) decreases left {
+        if (p.format == 1i64) { r.programs = true; }
+        if (p.crosswise) { r.crosswise = true; }
+        p = raw next_kern(kern, p);
+        left = left - 1i64;
+    }
+    pass r;
+};
+
+// Lifts a glyph, and with it all behind it, or puts it back on the line.
+func:lift = NIL(Buffer->:b, int64:i, int64:v) never fails {
+    GlyphPos:p = raw pos_at(b, i);
+    if (v == -32768i64) { p.scratch = 0u32; p.y_offset = 0i32; }
+    else { p.y_offset = raw saturated(v); b.scratch = b.scratch | HAS_ATTACHMENT; }
+    drop put_pos(b, i, p);
+    pass NIL;
+};
+
+// Half of the space goes to each glyph, so that a mark between them, or the cursor, stays in the middle.
+func:kern_pairs = NIL(Apply->:a, Buffer->:b, fixed uint8[]:kern, KernPart:part) never fails {
+    int64:i = 0i64;
+    while ((i < b.len) && b.ok) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        if ((g.mask_flags & a.mask) == 0u32) { i = i + 1i64; }
+        else {
+            int64:j = raw find_next(a, b, kern, kern, i, false, 0u32, WANT_ANY, 0i64);
+            if (j <= i) { i = is (a.stop > i) : a.stop : (i + 1i64); }
+            else {
+                int64:v = raw kern_value(kern, part, g.glyph_id => int64, (raw info_at(b, j)).glyph_id => int64);
+                if ((v != 0i64) && part.crosswise) { drop lift(b, j, v); drop unsafe_to_break(b, i, j + 1i64); }
+                else if (v != 0i64) {
+                    GlyphPos:p = raw pos_at(b, i);
+                    GlyphPos:q = raw pos_at(b, j);
+                    p.x_advance = raw plus(p.x_advance, v >> 1i64);
+                    q.x_advance = raw plus(q.x_advance, v - (v >> 1i64));
+                    q.x_offset = raw plus(q.x_offset, v - (v >> 1i64));
+                    drop put_pos(b, i, p);
+                    drop put_pos(b, j, q);
+                    drop unsafe_to_break(b, i, j + 1i64);
+                }
+                i = j;
+            }
+        }
+    }
+    pass NIL;
+};
+
+// Each glyph hangs on the one before it, for subtables that lift glyphs.
+func:chain_all = NIL(Buffer->:b, bool:leftwards) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { GlyphPos:p = raw pos_at(b, i); p.scratch = is (leftwards) : 131073u32 : 196607u32; drop put_pos(b, i, p); i = i + 1i64; }
+    pass NIL;
+};
+
+// The table `kern`, in the glyphs that have the bits `mask`. Its pairs are in the order in which they are seen. With `alone`, there was no `GPOS` before it.
+pub func:kern_run = NIL(Apply->:a, Buffer->:b, fixed uint8[]:kern, uint32:mask, bool:alone) never fails {
+    drop all_unsafe_to_concat(b);
+    if (mask == 0u32) { pass NIL; }
+    a.positioning = true;
+    a.mask = mask;
+    a.flag = SKIP_MARKS;
+    if (a.leftwards) { drop reverse(b); }
+    KernPart:p = raw first_kern(kern);
+    bool:chained = false;
+    int64:left = 65536i64;
+    while ((p.format >= 0i64) && (left > 0i64) && b.ok) decreases left {
+        if (p.horizontal && !p.varying && (alone || !p.crosswise)) {
+            if (p.crosswise && !chained) { chained = true; drop chain_all(b, a.leftwards); }
+            discard(raw charge_ops(b, b.len));
+            drop kern_pairs(a, b, kern, p);
+        }
+        p = raw next_kern(kern, p);
+        left = left - 1i64;
+    }
+    if (a.leftwards) { drop reverse(b); }
+    if (chained && ((b.scratch & HAS_ATTACHMENT) != 0u32)) { drop all_unsafe_to_break(b); }
+    pass NIL;
+};
+
+// --- Marks -----------------------------------------------------------------
+
+// Marks take no room. In text to the right a mark without a place of its own is then drawn back over what is before it.
+pub func:flatten_marks = NIL(Buffer->:b, bool:back) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (raw is_mark(raw info_at(b, i))) {
+            GlyphPos:p = raw pos_at(b, i);
+            if (back) { p.x_offset = raw plus(p.x_offset, 0i64 - (p.x_advance => int64)); }
+            p.x_advance = 0i32;
+            drop put_pos(b, i, p);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
