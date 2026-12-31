@@ -82,7 +82,7 @@ func:one = NIL(fixed uint8[]:bytes, Case:c) {
 
 fixed int64:SOME = 1000i64;
 
-pub func:points_model = bool(List<Point>->:l, int64:n) never fails { pass (n <= l.count); };
+pub func:points_model = bool(List<GlyfPoint>->:l, int64:n) never fails { pass (n <= l.count); };
 pub func:numbers_model = bool(List<int64>->:l, int64:n) never fails { pass (n <= l.count); };
 
 func:load_harness = int32() never fails {
@@ -103,7 +103,7 @@ func:write_harness = int32() never fails {
     GlyfWork:w = raw glyf_work();
     int64:i = 0i64;
     while (i < w.points.count) decreases (w.points.count - i) {
-        w.points[i] = Point{ x: raw veil_int(5i64, -99999i64, 99999i64), y: 5i64, flags: (raw veil_int(5i64, 0i64, 7i64)) =>! uint8 };
+        w.points[i] = GlyfPoint{ x: raw veil_int(5i64, -99999i64, 99999i64), y: 5i64, flags: (raw veil_int(5i64, 0i64, 7i64)) =>! uint8 };
         i = i + 1i64;
     }
     w.count = raw veil_int(9i64, 4i64, 256i64);
@@ -126,7 +126,7 @@ func:cff_harness = int32() never fails {
 };
 
 func:grow_harness = int32() never fails {
-    List<Point>:l = raw filled(256i64, Point{ x: 1i64, y: 2i64, flags: 3u8 });
+    List<GlyfPoint>:l = raw filled(256i64, GlyfPoint{ x: 1i64, y: 2i64, flags: 3u8 });
     List<int64>:k = raw filled(256i64, 1i64);
     bool:a = raw ensure_points(@l, 500i64);
     bool:b = raw ensure_numbers(@k, 500i64);

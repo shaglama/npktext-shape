@@ -25,8 +25,8 @@ fixed uint8:ON_CURVE = 1u8;
 fixed uint8:LAST     = 2u8;                     // of its contour
 fixed uint8:TOUCHED  = 4u8;                     // `gvar` says itself how far this point moves
 
-fixed Point:NO_POINT = Point{ x: 0i64, y: 0i64, flags: 0u8 };
-fixed Open:NOT_OPEN = Open{ glyph: 0i64, at: 0i64, stop: 0i64, next: 0i64, first: 0i64, base: 0i64, done: 0i64, child: 0i64, child_from: 0i64 };
+fixed GlyfPoint:NO_POINT = GlyfPoint{ x: 0i64, y: 0i64, flags: 0u8 };
+fixed OpenGlyph:NOT_OPEN = OpenGlyph{ glyph: 0i64, at: 0i64, stop: 0i64, next: 0i64, first: 0i64, base: 0i64, done: 0i64, child: 0i64, child_from: 0i64 };
 
 func:spent = bool(GlyfWork->:w, int64:n) never fails {
     w.left = w.left - n;
@@ -35,11 +35,11 @@ func:spent = bool(GlyfWork->:w, int64:n) never fails {
 };
 
 // Makes a list so long that it has a place n - 1. It isn't, when the glyph has too many points.
-pub func:ensure_points = bool(List<Point>->:l, int64:n) never fails {
+pub func:ensure_points = bool(List<GlyfPoint>->:l, int64:n) never fails {
     int64:have = l.count;
     if (n <= have) { pass true; }
     if (n > 4i64 * MOST_POINTS) { pass false; }
-    List<Point>:more = raw filled(n + (n >> 1i64) + 32i64, NO_POINT);
+    List<GlyfPoint>:more = raw filled(n + (n >> 1i64) + 32i64, NO_POINT);
     int64:i = 0i64;
     while ((i < have) && (i < more.count)) decreases (have - i) { more[i] = (<-l)[i]; i = i + 1i64; }
     <-l = move(more);
@@ -56,8 +56,8 @@ pub func:ensure_numbers = bool(List<int64>->:l, int64:n) never fails {
 
 func:bounded = int64(int64:v) pure never fails { pass (raw clamped(v, 0i64 - FARTHEST, FARTHEST)); };
 
-func:point_at = Point(List<Point>->:l, int64:i) never fails { pass (is ((i >= 0i64) && (i < l.count)) : (<-l)[i] : NO_POINT); };
-func:set_point = NIL(List<Point>->:l, int64:i, Point:p) never fails { if ((i >= 0i64) && (i < l.count)) { (<-l)[i] = p; } pass NIL; };
+func:point_at = GlyfPoint(List<GlyfPoint>->:l, int64:i) never fails { pass (is ((i >= 0i64) && (i < l.count)) : (<-l)[i] : NO_POINT); };
+func:set_point = NIL(List<GlyfPoint>->:l, int64:i, GlyfPoint:p) never fails { if ((i >= 0i64) && (i < l.count)) { (<-l)[i] = p; } pass NIL; };
 
 // --- A glyph in the tables -------------------------------------------------
 
@@ -95,7 +95,7 @@ func:read_simple = bool(GlyfWork->:w, fixed uint8[]:glyf, int64:at, int64:stop, 
             p = p + 1i64;
         }
         while ((times > 0i64) && (i < n)) decreases times {
-            drop set_point(@w.points, from + i, Point{ x: f, y: 0i64, flags: (f & 1i64) =>! uint8 });
+            drop set_point(@w.points, from + i, GlyfPoint{ x: f, y: 0i64, flags: (f & 1i64) =>! uint8 });
             times = times - 1i64;
             i = i + 1i64;
         }
@@ -108,7 +108,7 @@ func:read_simple = bool(GlyfWork->:w, fixed uint8[]:glyf, int64:at, int64:stop, 
         int64:v = 0i64;
         i = 0i64;
         while (i < n) decreases (n - i) {
-            Point:q = raw point_at(@w.points, from + i);
+            GlyfPoint:q = raw point_at(@w.points, from + i);
             int64:f = is (turn == 0i64) : q.x : q.y;
             if ((f & short) != 0i64) {
                 if (p >= stop) { pass false; }
@@ -131,7 +131,7 @@ func:read_simple = bool(GlyfWork->:w, fixed uint8[]:glyf, int64:at, int64:stop, 
     while (i < contours) decreases (contours - i) {
         int64:k = raw u16_at(glyf, ends + i * 2i64);
         if (k < n) {
-            Point:q = raw point_at(@w.points, from + k);
+            GlyfPoint:q = raw point_at(@w.points, from + k);
             q.flags = q.flags | LAST;
             drop set_point(@w.points, from + k, q);
         }
@@ -142,14 +142,14 @@ func:read_simple = bool(GlyfWork->:w, fixed uint8[]:glyf, int64:at, int64:stop, 
 };
 
 // The four points at the end of a glyph
-func:put_phantoms = NIL(List<Point>->:l, int64:at, fixed uint8[]:glyf, TableRange:r, fixed uint8[]:hmtx, HmtxShape:m, int64:glyph, int64:em) never fails {
+func:put_phantoms = NIL(List<GlyfPoint>->:l, int64:at, fixed uint8[]:glyf, TableRange:r, fixed uint8[]:hmtx, HmtxShape:m, int64:glyph, int64:em) never fails {
     int64:x_min = is (r.len >= 10i64) : (raw i16_at(glyf, r.at + 2i64)) : 0i64;
     int64:y_max = is (r.len >= 10i64) : (raw i16_at(glyf, r.at + 8i64)) : 0i64;
     int64:left = x_min - (raw left_bearing(hmtx, m, glyph));
-    drop set_point(l, at, Point{ x: left * POINT_ONE, y: 0i64, flags: 0u8 });
-    drop set_point(l, at + 1i64, Point{ x: (left + (raw h_advance(hmtx, m, glyph))) * POINT_ONE, y: 0i64, flags: 0u8 });
-    drop set_point(l, at + 2i64, Point{ x: 0i64, y: y_max * POINT_ONE, flags: 0u8 });
-    drop set_point(l, at + 3i64, Point{ x: 0i64, y: (y_max - em) * POINT_ONE, flags: 0u8 });
+    drop set_point(l, at, GlyfPoint{ x: left * POINT_ONE, y: 0i64, flags: 0u8 });
+    drop set_point(l, at + 1i64, GlyfPoint{ x: (left + (raw h_advance(hmtx, m, glyph))) * POINT_ONE, y: 0i64, flags: 0u8 });
+    drop set_point(l, at + 2i64, GlyfPoint{ x: 0i64, y: y_max * POINT_ONE, flags: 0u8 });
+    drop set_point(l, at + 3i64, GlyfPoint{ x: 0i64, y: (y_max - em) * POINT_ONE, flags: 0u8 });
     pass NIL;
 };
 
@@ -189,7 +189,7 @@ func:read_parts = bool(GlyfWork->:w, fixed uint8[]:glyf, TableRange:r) never fai
             x = is (words) : (raw i16_at(glyf, at + 4i64)) : (raw i8_at(glyf, at + 4i64));
             y = is (words) : (raw i16_at(glyf, at + 6i64)) : (raw i8_at(glyf, at + 5i64));
         }
-        drop set_point(@w.parts, w.part_count, Point{ x: x * POINT_ONE, y: y * POINT_ONE, flags: LAST });
+        drop set_point(@w.parts, w.part_count, GlyfPoint{ x: x * POINT_ONE, y: y * POINT_ONE, flags: LAST });
         w.part_count = w.part_count + 1i64;
         at = raw next_part(glyf, at, stop);
     }
@@ -199,8 +199,8 @@ func:read_parts = bool(GlyfWork->:w, fixed uint8[]:glyf, TableRange:r) never fai
 // --- gvar ------------------------------------------------------------------
 
 // The points of a simple glyph are in `points`, the places of a composite one's components in `parts`.
-func:get_moved = Point(GlyfWork->:w, bool:parts, int64:i) never fails { pass (is (parts) : (raw point_at(@w.parts, i)) : (raw point_at(@w.points, i))); };
-func:put_moved = NIL(GlyfWork->:w, bool:parts, int64:i, Point:p) never fails {
+func:get_moved = GlyfPoint(GlyfWork->:w, bool:parts, int64:i) never fails { pass (is (parts) : (raw point_at(@w.parts, i)) : (raw point_at(@w.points, i))); };
+func:put_moved = NIL(GlyfWork->:w, bool:parts, int64:i, GlyfPoint:p) never fails {
     if (parts) { drop set_point(@w.parts, i, p); } else { drop set_point(@w.points, i, p); }
     pass NIL;
 };
@@ -258,7 +258,7 @@ func:read_moves = bool(GlyfWork->:w, bool:parts, int64:from, int64:count, fixed 
             int64:k = i;
             if (numbered) { k = is (own) : (raw number_at(@w.own, i)) : (raw number_at(@w.shared, i)); }
             if (k < count) {
-                Point:q = is (numbered) : (raw point_at(@w.moves, k)) : (raw get_moved(w, parts, from + k));
+                GlyfPoint:q = is (numbered) : (raw point_at(@w.moves, k)) : (raw get_moved(w, parts, from + k));
                 if (down) { q.y = raw bounded(q.y + step); } else { q.x = raw bounded(q.x + step); }
                 if (numbered) { q.flags = q.flags | TOUCHED; drop set_point(@w.moves, k, q); } else { drop put_moved(w, parts, from + k, q); }
             }
@@ -293,14 +293,14 @@ func:move_rest = NIL(GlyfWork->:w, int64:first, int64:last) never fails {
         int64:k = start + i;
         if (k > last) { k = k - n; }
         if (((raw point_at(@w.moves, k)).flags & TOUCHED) != 0u8) {
-            Point:a = raw point_at(@w.before, before);
-            Point:b = raw point_at(@w.before, k);
-            Point:move_a = raw point_at(@w.moves, before);
-            Point:move_b = raw point_at(@w.moves, k);
+            GlyfPoint:a = raw point_at(@w.before, before);
+            GlyfPoint:b = raw point_at(@w.before, k);
+            GlyfPoint:move_a = raw point_at(@w.moves, before);
+            GlyfPoint:move_b = raw point_at(@w.moves, k);
             int64:j = is (before == last) : first : (before + 1i64);
             while (j != k) decreases (is (j < k) : (k - j) : (k + n - j)) {
-                Point:t = raw point_at(@w.before, j);
-                Point:q = raw point_at(@w.moves, j);
+                GlyfPoint:t = raw point_at(@w.before, j);
+                GlyfPoint:q = raw point_at(@w.moves, j);
                 q.x = raw between(t.x >> 20i64, a.x >> 20i64, b.x >> 20i64, move_a.x, move_b.x);
                 q.y = raw between(t.y >> 20i64, a.y >> 20i64, b.y >> 20i64, move_a.y, move_b.y);
                 drop set_point(@w.moves, j, q);
@@ -411,8 +411,8 @@ func:finish_moves = NIL(GlyfWork->:w, bool:parts, int64:from, int64:count) never
     }
     i = 0i64;
     while (i < count) decreases (count - i) {
-        Point:q = raw get_moved(w, parts, from + i);
-        Point:d = raw point_at(@w.moves, i);
+        GlyfPoint:q = raw get_moved(w, parts, from + i);
+        GlyfPoint:d = raw point_at(@w.moves, i);
         q.x = raw bounded(q.x + d.x);
         q.y = raw bounded(q.y + d.y);
         drop put_moved(w, parts, from + i, q);
@@ -426,7 +426,7 @@ func:finish_moves = NIL(GlyfWork->:w, bool:parts, int64:from, int64:count) never
 func:times = int64(int64:v, int64:scale) pure never fails { pass ((v * scale + 8192i64) >> 14i64); };
 
 // Moves the points of a component, from `from` on, to where its glyph wants them. `at` is the component's record, `offset` its place.
-func:place_component = NIL(GlyfWork->:w, fixed uint8[]:glyf, int64:at, Point:offset, int64:from, int64:first) never fails {
+func:place_component = NIL(GlyfWork->:w, fixed uint8[]:glyf, int64:at, GlyfPoint:offset, int64:from, int64:first) never fails {
     int64:flags = raw u16_at(glyf, at);
     bool:words = ((flags & 1i64) != 0i64);
     int64:p = at + (is (words) : 8i64 : 6i64);
@@ -441,7 +441,7 @@ func:place_component = NIL(GlyfWork->:w, fixed uint8[]:glyf, int64:at, Point:off
     bool:first_moved = ((flags & 6144i64) == 2048i64);      // the place is scaled too
     int64:i = from;
     while (i < w.count) decreases (w.count - i) {
-        Point:q = raw point_at(@w.points, i);
+        GlyfPoint:q = raw point_at(@w.points, i);
         if (first_moved) { q.x = q.x + offset.x; q.y = q.y + offset.y; }
         if (!plain) {
             int64:x = (raw times(q.x, xx)) + (raw times(q.y, yx));
@@ -459,11 +459,11 @@ func:place_component = NIL(GlyfWork->:w, fixed uint8[]:glyf, int64:at, Point:off
     int64:a = is (words) : (raw u16_at(glyf, at + 4i64)) : (raw u8_at(glyf, at + 4i64));
     int64:b = is (words) : (raw u16_at(glyf, at + 6i64)) : (raw u8_at(glyf, at + 5i64));
     if ((a >= w.count - first) || (b >= w.count - from)) { pass NIL; }
-    Point:s = raw point_at(@w.points, first + a);
-    Point:t = raw point_at(@w.points, from + b);
+    GlyfPoint:s = raw point_at(@w.points, first + a);
+    GlyfPoint:t = raw point_at(@w.points, from + b);
     i = from;
     while (i < w.count) decreases (w.count - i) {
-        Point:q = raw point_at(@w.points, i);
+        GlyfPoint:q = raw point_at(@w.points, i);
         q.x = raw bounded(q.x + s.x - t.x);
         q.y = raw bounded(q.y + s.y - t.y);
         drop set_point(@w.points, i, q);
@@ -482,8 +482,8 @@ func:is_open = bool(GlyfWork->:w, int64:n, int64:glyph) never fails {
     pass false;
 };
 
-func:open_at = Open(GlyfWork->:w, int64:i) never fails { pass (is ((i >= 0i64) && (i < w.open.count)) : w.open[i] : NOT_OPEN); };
-func:set_open = NIL(GlyfWork->:w, int64:i, Open:o) never fails { if ((i >= 0i64) && (i < w.open.count)) { w.open[i] = o; } pass NIL; };
+func:open_at = OpenGlyph(GlyfWork->:w, int64:i) never fails { pass (is ((i >= 0i64) && (i < w.open.count)) : w.open[i] : NOT_OPEN); };
+func:set_open = NIL(GlyfWork->:w, int64:i, OpenGlyph:o) never fails { if ((i >= 0i64) && (i < w.open.count)) { w.open[i] = o; } pass NIL; };
 
 // Loads a glyph with all its components, and its four points at the end, which w.count counts. False when it is damaged or too much.
 pub func:load_glyph = bool(GlyfWork->:w, fixed uint8[]:glyf, fixed uint8[]:loca, bool:long, fixed uint8[]:gvar, fixed uint8[]:hmtx, HmtxShape:m, int64:glyphs,
@@ -518,14 +518,14 @@ pub func:load_glyph = bool(GlyfWork->:w, fixed uint8[]:glyf, fixed uint8[]:loca,
                 if (!(raw move_points(w, true, base, w.part_count - base, gvar, coords, next))) { pass false; }
                 int64:stop = r.at + r.len;
                 int64:at = is ((contours < 0i64) && (raw part_whole(glyf, r.at + 10i64, stop))) : (r.at + 10i64) : -1i64;
-                drop set_open(w, deep, Open{ glyph: next, at: r.at, stop: stop, next: at, first: w.count, base: base, done: 0i64, child: -1i64, child_from: w.count });
+                drop set_open(w, deep, OpenGlyph{ glyph: next, at: r.at, stop: stop, next: at, first: w.count, base: base, done: 0i64, child: -1i64, child_from: w.count });
                 deep = deep + 1i64;
                 next = -1i64;
             }
         }
         if (deep == 0i64) { pass w.ok; }
         // The innermost open glyph: a component of it is loaded, or all are.
-        Open:o = raw open_at(w, deep - 1i64);
+        OpenGlyph:o = raw open_at(w, deep - 1i64);
         if (o.child >= 0i64) {
             int64:flags = raw u16_at(glyf, o.child);
             if ((flags & 512i64) != 0i64) {             // its metrics are those of the whole
@@ -568,12 +568,12 @@ pub func:load_glyph = bool(GlyfWork->:w, fixed uint8[]:glyf, fixed uint8[]:loca,
 
 pub func:sixty_fourth = int32(int64:v) pure never fails { pass (raw saturated((v + 8192i64) >> 14i64)); };
 
-func:command = OutlineCmd(OutlineOp:op, Point:c, Point:p) pure never fails {
+func:command = OutlineCmd(OutlineOp:op, GlyfPoint:c, GlyfPoint:p) pure never fails {
     pass OutlineCmd{ op: op, x1: raw sixty_fourth(c.x), y1: raw sixty_fourth(c.y), x2: 0i32, y2: 0i32, x: raw sixty_fourth(p.x), y: raw sixty_fourth(p.y) };
 };
 
-func:middle = Point(Point:a, Point:b) pure never fails { pass Point{ x: (a.x + b.x) >> 1i64, y: (a.y + b.y) >> 1i64, flags: ON_CURVE }; };
-func:is_on = bool(Point:p) pure never fails { pass ((p.flags & ON_CURVE) != 0u8); };
+func:middle = GlyfPoint(GlyfPoint:a, GlyfPoint:b) pure never fails { pass GlyfPoint{ x: (a.x + b.x) >> 1i64, y: (a.y + b.y) >> 1i64, flags: ON_CURVE }; };
+func:is_on = bool(GlyfPoint:p) pure never fails { pass ((p.flags & ON_CURVE) != 0u8); };
 
 // Writes the outline of the glyph that load_glyph has loaded, as far as there is room, and says how many commands it has. A contour begins with its first
 // point if that is on the curve, else with its last one, else between the two; this is how FreeType and HarfBuzz draw it.
@@ -595,8 +595,8 @@ pub func:write_outline = int64(GlyfWork->:w, OutlineCmd[]:out) never fails {
     pass n;
 };
 
-func:shifted = Point(GlyfWork->:w, int64:i, int64:shift) never fails {
-    Point:p = raw point_at(@w.points, i);
+func:shifted = GlyfPoint(GlyfWork->:w, int64:i, int64:shift) never fails {
+    GlyfPoint:p = raw point_at(@w.points, i);
     p.x = p.x - shift;
     pass p;
 };
@@ -608,9 +608,9 @@ func:put_command = int64(OutlineCmd[]:out, int64:n, OutlineCmd:c) never fails {
 
 // The contour from point `first` to `last`. Between two points that are both off the curve lies one that is on it.
 func:write_contour = int64(GlyfWork->:w, int64:first, int64:last, int64:shift, OutlineCmd[]:out, int64:from) never fails {
-    Point:a = raw shifted(w, first, shift);
-    Point:z = raw shifted(w, last, shift);
-    Point:start = a;
+    GlyfPoint:a = raw shifted(w, first, shift);
+    GlyfPoint:z = raw shifted(w, last, shift);
+    GlyfPoint:start = a;
     int64:i = first + 1i64;
     int64:stop = last;
     if (!(raw is_on(a))) {
@@ -620,10 +620,10 @@ func:write_contour = int64(GlyfWork->:w, int64:first, int64:last, int64:shift, O
         else { start = raw middle(z, a); }
     }
     int64:n = raw put_command(out, from, raw command(OutlineOp.MoveTo, NO_POINT, start));
-    Point:control = NO_POINT;
+    GlyfPoint:control = NO_POINT;
     bool:curved = false;
     while (i <= stop) decreases (stop + 1i64 - i) {
-        Point:p = raw shifted(w, i, shift);
+        GlyfPoint:p = raw shifted(w, i, shift);
         if (raw is_on(p)) {
             n = raw put_command(out, n, is (curved) : (raw command(OutlineOp.QuadTo, control, p)) : (raw command(OutlineOp.LineTo, NO_POINT, p)));
             curved = false;
