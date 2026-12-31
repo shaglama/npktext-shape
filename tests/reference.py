@@ -114,6 +114,12 @@ class Reference:
         """See hbx_normalize"""
         return self.words(library.hbx_normalize, pointer(texts), len(texts))
 
+    def boxes(self, count: int) -> np.ndarray:
+        """Left, bottom, right and top of each glyph"""
+        out = np.zeros(4 * count, np.int32)
+        library.hbx_boxes(self.font, count, pointer(out))
+        return out
+
     def shaped(self, texts: np.ndarray) -> np.ndarray:
         """See hbx_shape"""
         return self.words(library.hbx_shape, pointer(texts), len(texts))

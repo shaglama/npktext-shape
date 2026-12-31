@@ -132,13 +132,15 @@ pub func:find_syllables = NIL(Buffer->:b, Machine:m, int64:broken) never fails {
     }
     pass NIL;
 };
-// No line may break in them.
+// No line may break in them, and none may begin where other text is put before it: all characters of these scripts, and joiners, can belong to a syllable that begins there.
+// What is none of them has category 0.
 pub func:keep_syllables = NIL(Buffer->:b) never fails {
     int64:i = 0i64;
     while (i < b.len) decreases (b.len - i) {
         int64:stop = raw next_piece(b, i);
         drop note_pieces(b, i, stop);
         drop unsafe_to_break(b, i, stop);
+        if ((raw category_at(b, i)) != 0i64) { drop unsafe_to_concat(b, i, i + 1i64); }
         i = stop;
     }
     pass NIL;
@@ -169,7 +171,7 @@ pub func:insert_circles = bool(Buffer->:b, int64:glyph, int64:broken, int64:cate
             drop output_info(b, raw with_kind(g, category, place));
             // The rest of the syllable, whose first glyph wouldn't make this loop come to an end
             if ((b.idx < b.len) && b.ok) { if ((raw syllable_of(raw cur(b))) == syllable) { drop next_glyph(b); } }
-        } else { drop next_glyph(b); }
+        } else { last = syllable; drop next_glyph(b); }              // always, since the numbers of syllables come again
     }
     discard(raw sync(b));
     pass true;

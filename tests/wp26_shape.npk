@@ -422,9 +422,10 @@ func:run_harness = int32() never fails {
                              flat_marks: raw maybe(), back: raw maybe(), guess_places: raw maybe(), guess_kinds: raw maybe(), moves: raw maybe(), kerns: raw maybe(),
                              masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], indic: raw some_rules(), own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw list_init::<int32>(1i64) };
     ShapeProps:props = ShapeProps{ dir: is (raw maybe()) : Direction.Ltr : Direction.Rtl, script: script, languages: [0u32, 0u32, 0u32], cluster_level: b.level, flags: b.flags };
+    List<int64>:wide = raw filled(WIDE, raw veil_int(5i64, -1i64, 281470681743360i64));
     Around:around = raw some_around();
     Feature[1]:asked = [Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: raw some_word(), byte_hi: raw some_word() }];
-    if ((raw shape_buffer(@a, @b, @w, @c, t[0i64...SOME], @f, coords[0i64...0i64], @l, @p, props, @around, asked[0i64...1i64])) && (b.len == 7i64)) { pass 1i32; }
+    if ((raw shape_buffer(@a, @b, @w, @c, t[0i64...SOME], @f, FontId{ i: 1i64 }, coords[0i64...(raw veil_int(1i64, 0i64, 1i64))], @wide, @l, @p, props, @around, asked[0i64...1i64])) && (b.len == 7i64)) { pass 1i32; }
     pass 0i32;
 };
 

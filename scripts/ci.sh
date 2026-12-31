@@ -66,5 +66,8 @@ step "WP-25 composing, decomposing and ordering of marks, next to HarfBuzz's (AT
 step "WP-26 to WP-30 whole runs of text in all scripts, next to HarfBuzz's (AT-SHP-18 to 21)" python3 -B tests/wp26_shape.py
 step "WP-26 the fast path for plain text, and how long shaping takes (AT-SHP-25)" python3 -B tests/wp26_fast.py
 step "WP-26 to WP-30 the lines of HarfBuzz's own tests (AT-SHP-23)" python3 -B tests/harfbuzz_diff_oracle.py
+step "WP-31 lines cut where the glyphs allow it (AT-SHP-22)" python3 -B tests/wp31_cuts.py
+step "WP-31 fonts that mean harm (AT-SHP-24)" python3 -B tests/malicious_font_fuzzer.py
+step "WP-31 the public file, and what layout outside needs (AT-SHP-26)" python3 -B tests/wp31_api.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

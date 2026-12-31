@@ -16,7 +16,7 @@ use "../buffer/normalize.npk".*;
 use "../ucd/ucd_lookup.npk".*;
 use "../layout/gdef_common.npk".*;
 use "../layout/lookups.npk".*;
-use "../layout/matching.npk".{begin_memo};
+use "../layout/matching.npk".{begin_memo, begin_deltas};
 use "../layout/gpos_engine.npk".{finish_offsets};
 use "./feature_map.npk".*;
 use "./fallback.npk".*;
@@ -343,11 +343,24 @@ func:replace_glyphs_by_plan = NIL(Apply->:a, Buffer->:b, fixed uint8[]:cmap, fix
 
 // --- Places ----------------------------------------------------------------
 
-func:give_advances = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords) never fails {
+pub fixed int64:WIDE = 1024i64;                     // advances that a font at other coordinates than its own keeps
+
+func:advance_of = int64(List<int64>->:wide, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, int64:glyph) never fails {
+    if (coords.len == 0i64) { pass (raw varied_advance(w, file, f, m, coords, glyph)); }         // that is one look into a table
+    int64:i = glyph & (WIDE - 1i64);
+    if (i >= wide.count) { pass (raw varied_advance(w, file, f, m, coords, glyph)); }
+    int64:known = (<-wide)[i];
+    if ((known >> 32i64) == glyph) { pass (((known & 4294967295i64) ^ 2147483648i64) - 2147483648i64); }
+    int64:v = (raw saturated(raw varied_advance(w, file, f, m, coords, glyph))) => int64;
+    (<-wide)[i] = (glyph << 32i64) | (v & 4294967295i64);
+    pass v;
+};
+
+func:give_advances = NIL(Buffer->:b, List<int64>->:wide, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords) never fails {
     int64:i = 0i64;
     while (i < b.len) decreases (b.len - i) {
         GlyphPos:p = NO_POSITION;
-        p.x_advance = raw saturated(raw varied_advance(w, file, f, m, coords, (raw info_at(b, i)).glyph_id => int64));
+        p.x_advance = raw saturated(raw advance_of(wide, w, file, f, m, coords, (raw info_at(b, i)).glyph_id => int64));
         drop put_pos(b, i, p);
         i = i + 1i64;
     }
@@ -409,7 +422,7 @@ func:finish_flags = NIL(Buffer->:b) never fails {
 // --- All of it -------------------------------------------------------------
 
 // The buffer has characters, and gets glyphs. False when the font wanted more work or glyphs than allowed: then what comes after `GSUB` had no lookups.
-pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p, ShapeProps:props, Around->:around,
+pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, FontId:font, fixed int32[]:coords, List<int64>->:wide, FaceLayout->:l, ShapePlan->:p, ShapeProps:props, Around->:around,
                              fixed Feature[]:asked) never fails {
     fixed uint8[]:cmap = raw table_in(file, f.t.cmap);
     fixed uint8[]:gdef = raw table_in(file, f.t.gdef);
@@ -419,6 +432,7 @@ pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, f
     a.sets = l.sets;
     a.chance = 1i64;
     drop begin_memo(a, l.face);
+    drop begin_deltas(a, font);
     drop mark_characters(b, p.map.everywhere);
     drop form_clusters(b);
     a.leftwards = raw goes_left(b, props.script, asked_left);
@@ -445,7 +459,7 @@ pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, f
     b.ok = true;
     b.have_output = false;
     drop clear_positions(b);
-    drop give_advances(b, w, file, f, h, coords);
+    drop give_advances(b, wide, w, file, f, h, coords);
     if ((b.scratch & HAS_SPACE_FALLBACK) != 0u32) { drop widen_spaces(b, w, file, f, h, coords); }
     bool:back = p.back && !a.leftwards;
     if (p.flat_marks && ((raw flattening(p.how)) == 1i64)) { drop flatten_marks(b, back); }
@@ -540,10 +554,11 @@ pub func:shape = ShapeOutcome(ShapeSession->:s, FontId:font, fixed uint8[]:parag
         }
     }
     drop read_run(@s.texts[0i64].b, paragraph_utf8, run_byte_lo, run_byte_hi);
+    if ((s.fonts[k].wide.count == 0i64) && (s.fonts[k].coords.count > 0i64)) { List<int64>:own = raw filled(WIDE, -1i64); s.fonts[k].wide = move(own); }
     Around:around = raw read_around(paragraph_utf8, run_byte_lo, run_byte_hi);
     // The parts of the session that this needs have nothing in common.
-    bool:fine = raw shape_buffer(@s.texts[0i64].a, @s.texts[0i64].b, @s.texts[0i64].w, @s.texts[0i64].c, s.files[n][0i64...s.files[n].len], @f,
-                                 s.fonts[k].coords[0i64...s.fonts[k].coords.count], @s.layouts[l], @s.plans[p], props, @around, features);
+    bool:fine = raw shape_buffer(@s.texts[0i64].a, @s.texts[0i64].b, @s.texts[0i64].w, @s.texts[0i64].c, s.files[n][0i64...s.files[n].len], @f, s.fonts[k].id,
+                                 s.fonts[k].coords[0i64...s.fonts[k].coords.count], @s.fonts[k].wide, @s.layouts[l], @s.plans[p], props, @around, features);
     pass ShapeOutcome{ glyph_count: s.texts[0i64].b.len, flags: is (fine) : 0u32 : SHAPE_BUDGET_EXHAUSTED };
 };
 

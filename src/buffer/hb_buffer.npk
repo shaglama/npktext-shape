@@ -300,13 +300,15 @@ func:flag_others = NIL(Buffer->:b, bool:out, int64:start, int64:stop, uint32:clu
     pass NIL;
 };
 
-// A span longer than this is left without flags, as in HarfBuzz. So is one whose place in the output lies behind its end in the input.
+// A span longer than this is left without flags, as in HarfBuzz.
 fixed int64:LONGEST_SPAN = 255i64;
 
 // From `start` in the output (or the input, when `from_out` is false or there is none) to `stop` in the input. With `interior`, the first
 // cluster of the span gets none: a break before it is safe.
 func:flag_span = NIL(Buffer->:b, uint32:mask, int64:start, int64:stop, bool:interior, bool:from_out) never fails {
-    if ((stop < start) || (stop - start > LONGEST_SPAN)) { pass NIL; }
+    // `start` is a place in the output and `stop` one in the input, which need not come after it when glyphs were added.
+    int64:span = is (from_out && b.have_output) : ((b.out_len - start) + (stop - b.idx)) : (stop - start);
+    if ((span < 0i64) || (span > LONGEST_SPAN)) { pass NIL; }
     int64:last = is (stop > b.len) : b.len : stop;
     if (interior && (!from_out) && (last - start < 2i64)) { pass NIL; }
     bool:two = from_out && b.have_output;

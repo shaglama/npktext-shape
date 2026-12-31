@@ -13,13 +13,19 @@ pub func:set_word = NIL(Out->:o, int64:at, int64:v) never fails {
     pass NIL;
 };
 
-pub func:put = NIL(Out->:o, int64:v) never fails {
-    if (o.n + 4i64 > o.bytes.len) {
+func:make_room = NIL(Out->:o, int64:n) never fails {
+    if (o.n + n > o.bytes.len) {
         buffer:more = buffer_new(2i64 * o.bytes.len);
         int64:k = 0i64;
         while (k < o.n) decreases (o.n - k) { more[k] = o.bytes[k]; k = k + 1i64; }
         o.bytes = move(more);
     }
+    pass NIL;
+};
+
+pub func:put_byte = NIL(Out->:o, uint8:v) never fails { drop make_room(o, 1i64); o.bytes[o.n] = v; o.n = o.n + 1i64; pass NIL; };
+pub func:put = NIL(Out->:o, int64:v) never fails {
+    drop make_room(o, 4i64);
     drop set_word(o, o.n, v);
     o.n = o.n + 4i64;
     pass NIL;

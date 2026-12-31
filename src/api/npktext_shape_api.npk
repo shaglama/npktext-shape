@@ -1,0 +1,52 @@
+mod:npktext_shape_api;
+
+// Everything that other repositories use of npktext-shape, in one import. A session opens fonts, makes instances of variable ones, shapes runs of text with them,
+// and gives the outlines, colours, pictures and metrics of their glyphs. All lengths are in font units, with y upwards.
+pub use "../contracts/errors.npk".*;                // what a call can fail with
+pub use "../contracts/handles.npk".*;               // FaceId, FontId
+pub use "../contracts/ot_types.npk".{
+    Direction, VariationAxisCoord, AxisInfo, FontMetrics, GlyphExtents, ShapeLimits, DEFAULT_SHAPE_LIMITS, ot_tag
+};
+pub use "../contracts/buffer_types.npk".{
+    ClusterLevel, GlyphInfo, GlyphPos, NO_GLYPH, NO_POSITION, GLYPH_FLAG_UNSAFE_TO_BREAK, GLYPH_FLAG_UNSAFE_TO_CONCAT, GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL,
+    ShapeProps, SHAPE_PRESERVE_DEFAULT_IGNORABLES, SHAPE_REMOVE_DEFAULT_IGNORABLES, SHAPE_PRODUCE_UNSAFE_TO_CONCAT, SHAPE_NO_FAST_PATH, SHAPE_PRODUCE_SAFE_TO_INSERT_TATWEEL,
+    SHAPE_NO_DOTTED_CIRCLES, ShapeOutcome, SHAPE_FAST_PATH, SHAPE_BUDGET_EXHAUSTED, Feature, WHOLE_RUN
+};
+pub use "../contracts/outline_paint_sink.npk".{
+    OutlineOp, OutlineCmd, OUTLINE_UNIT, PaintOp, GradientExtend, CompositeMode, ColorPaintCmd, ColorKind, BitmapFormat, EmbeddedBitmap
+};
+pub use "../session/shape_session.npk".{ ShapeSession, session_init, face_close, font_close };
+pub use "../sfnt/directory_woff.npk".{ face_count, face_open, face_open_sibling };
+pub use "../ucd/ucd_lookup.npk".{ lookup_script, script_extensions, language_tags };
+pub use "../sfnt/metrics_cmap.npk".{ nominal_glyph, variation_glyph, face_name };
+pub use "../sfnt/variations.npk".{ face_axes, font_create, font_metrics };
+pub use "../sfnt/outlines_glyf.npk".{ glyph_h_advance };
+pub use "../sfnt/outlines_cff.npk".{ glyph_outline };
+pub use "../sfnt/color_emoji.npk".{ glyph_color_kind, glyph_paint, glyph_bitmap, glyph_svg_document, face_bytes };
+pub use "../sfnt/extents.npk".{ glyph_extents };
+pub use "../layout/gdef_common.npk".{ lig_carets };
+pub use "../shapers/shape_run.npk".{ shape, shape_output, guess_script };
+
+use "../session/shape_session.npk".{ face_place, face_file };
+use "../contracts/ot_types.npk".{ TableRange };
+use "../sfnt/directory_woff.npk".{ table_of };
+
+func:whole_table = TableRange(ShapeSession->:s, FaceId:face, uint32:tag) {
+    int64:i = raw face_place(s, face);
+    if (i == 0i64) { fail ShapeStaleHandle; }
+    pass (raw table_of(raw face_file(s, i), s.faces[i].directory, tag));
+};
+
+// How many bytes a table of the font has, or -1 when there is no such table. For WOFF files these are the unpacked ones.
+pub func:face_table_len = int64(ShapeSession->:s, FaceId:face, uint32:tag) {
+    TableRange:r = relay whole_table(s, face, tag);
+    pass (is (r.at == 0i64) : -1i64 : r.len);
+};
+
+// Copies the bytes of a table from `offset` on, as many as there are and as there is room for. Says how many these are.
+pub func:face_table = int64(ShapeSession->:s, FaceId:face, uint32:tag, int64:offset, uint8[]:out) {
+    TableRange:r = relay whole_table(s, face, tag);
+    if ((offset < 0i64) || (offset > r.len)) { fail ShapeBadRange; }
+    int64:left = r.len - offset;
+    pass (relay face_bytes(s, face, r.at + offset, r.at + offset + (is (left > out.len) : out.len : left), out));
+};

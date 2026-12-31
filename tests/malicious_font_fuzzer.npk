@@ -1,0 +1,118 @@
+mod:malicious_font_fuzzer;
+
+// Does with each font what a program does that shows text: opens it, shapes three texts, takes the outlines of up to 2,000 glyphs and what else they are drawn with, and closes it.
+// A case is a font, whose length is the first number, and then the texts, whose lengths follow. The fifth number is a value in 16.16 for the first axis of variable fonts, or 0. The answer:
+// 1 when the font was opened, else 0; a sum over all that came out; the time that it took, in nanoseconds; and how many bytes the session holds more than before.
+use "../src/api/npktext_shape_api.npk".*;
+use "../src/contracts/arrays.npk".{filled};
+use "../src/contracts/outline_paint_sink.npk".{paint_cmd};
+use "./batch.npk".*;
+
+fixed int64:MOST_GLYPHS = 2000i64;
+fixed int64:ROOM = 4096i64;
+
+func:now = int64() never fails {
+    buffer:t = buffer_new(16i64);
+    int64:r = sys(228i64, 2i64, t.ptr) ?| (0i64 - 1i64);            // clock_gettime, of the processor
+    int64:seconds = 0i64;
+    int64:rest = 0i64;
+    int64:i = 8i64;
+    while (i > 0i64) decreases i { i = i - 1i64; seconds = (seconds << 8i64) | (t[i] => int64); rest = (rest << 8i64) | (t[i + 8i64] => int64); }
+    pass (is (r == 0i64) : (seconds * 1000000000i64 + rest) : 0i64);
+};
+
+struct:Rooms = { List<OutlineCmd>:lines; List<ColorPaintCmd>:paint; List<uint8>:bytes; List<GlyphInfo>:infos; List<GlyphPos>:places; };
+
+func:look_at = int64(ShapeSession->:s, FaceId:face, FontId:font, uint32:glyph, Rooms->:r) {
+    int64:sum = relay glyph_outline(s, font, glyph, r.lines[0i64...ROOM]);
+    GlyphExtents:e = relay glyph_extents(s, font, glyph);
+    sum = sum + (e.x_max => int64) - (e.y_min => int64) + ((relay glyph_h_advance(s, font, glyph)) => int64);
+    ColorKind:k = relay glyph_color_kind(s, face, glyph);
+    if ((k == ColorKind.ColrV0) || (k == ColorKind.ColrV1)) { sum = sum + (relay glyph_paint(s, font, glyph, 0u16, r.paint[0i64...ROOM])); }
+    if (k == ColorKind.Svg) { sum = sum + (relay glyph_svg_document(s, face, glyph, r.bytes[0i64...ROOM])); }
+    if (k == ColorKind.Bitmap) {
+        EmbeddedBitmap:m = relay glyph_bitmap(s, face, glyph, 64i32);
+        sum = sum + (relay face_bytes(s, face, m.byte_lo, m.byte_hi, r.bytes[0i64...ROOM]));
+    }
+    int32[8]:carets = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    pass (sum + (relay lig_carets(s, font, glyph, Direction.Ltr, carets[0i64...8i64])));
+};
+
+func:show = int64(ShapeSession->:s, fixed uint8[]:bytes, Case:c, move buffer:own, Rooms->:r) {
+    FaceId:face = relay face_open(s, move(own), 0i32);
+    AxisInfo[1]:axes = [AxisInfo{ axis_tag: 0u32, min_q16: 0i32, default_q16: 0i32, max_q16: 0i32, name_id: 0u16, is_hidden: false }];
+    int64:sum = relay face_axes(s, face, axes[0i64...1i64]);
+    VariationAxisCoord[1]:wanted = [VariationAxisCoord{ axis_tag: axes[0i64].axis_tag, value_q16: c.n[4i64] =>! int32 }];
+    FontId:font = relay font_create(s, face, wanted[0i64...(is (c.n[4i64] != 0i64) : 1i64 : 0i64)]);
+    sum = sum + ((relay font_metrics(s, font)).ascender => int64) + (relay face_name(s, face, 4u16, r.bytes[0i64...ROOM]));
+    int64:at = c.from + c.n[0i64];
+    int64:i = 1i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        fixed uint8[]:text = bytes[at...(at + c.n[i])];
+        uint32:script = raw guess_script(text);
+        bool:leftwards = (script == 1098015074u32) || (script == 1400468067u32);         // Arab, Syrc
+        ShapeProps:p = ShapeProps{ dir: is (leftwards) : Direction.Rtl : Direction.Ltr, script: script, languages: [0u32, 0u32, 0u32], cluster_level: ClusterLevel.MonotoneGraphemes,
+                                   flags: SHAPE_PRODUCE_UNSAFE_TO_CONCAT };
+        Feature[1]:asked = [Feature{ tag: raw ot_tag(97u8, 97u8, 108u8, 116u8), value: 1u32, byte_lo: 0u32, byte_hi: 9u32 }];
+        ShapeOutcome:o = relay shape(s, font, text, 0i64, text.len, p, asked[0i64...1i64]);
+        int64:n = raw shape_output(s, 0i64, r.infos[0i64...ROOM], r.places[0i64...ROOM]);
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) { sum = sum + (r.infos[k].glyph_id => int64) + (r.places[k].x_advance => int64) + (r.places[k].x_offset => int64); k = k + 1i64; }
+        sum = sum + o.glyph_count + (o.flags => int64);
+        at = at + c.n[i];
+        i = i + 1i64;
+    }
+    uint32:glyph = 0u32;
+    while (glyph < (MOST_GLYPHS =>! uint32)) decreases ((MOST_GLYPHS =>! uint32) - glyph) {
+        sum = sum + (relay look_at(s, face, font, glyph, r));
+        glyph = glyph + 1u32;
+    }
+    drop face_close(s, face);
+    pass sum;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    Rooms:r = Rooms{ lines: raw filled(ROOM, OutlineCmd{ op: OutlineOp.Close, x1: 0i32, y1: 0i32, x2: 0i32, y2: 0i32, x: 0i32, y: 0i32 }), paint: raw filled(ROOM, raw paint_cmd(PaintOp.PopTransform)),
+                     bytes: raw filled(ROOM, 0u8), infos: raw filled(ROOM, NO_GLYPH), places: raw filled(ROOM, NO_POSITION) };
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        int64:held = s.held;
+        buffer:own = buffer_new(c.n[0i64]);
+        int64:i = 0i64;
+        while (i < c.n[0i64]) decreases (c.n[0i64] - i) { own[i] = file.bytes[c.from + i]; i = i + 1i64; }
+        int64:start = raw now();
+        Result<int64>:o = show(@s, file.bytes[0i64...file.bytes.len], c, move(own), @r);
+        int64:took = (raw now()) - start;
+        int64:sum = 0i64;
+        if (!o.is_error) { sum = o.value; }
+        drop answer(is (o.is_error) : 0i64 : 1i64, sum, took, s.held - held, file.bytes[0i64...0i64]);
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

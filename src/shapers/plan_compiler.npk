@@ -341,8 +341,14 @@ func:new_plan = ShapePlan(ShapeSession->:s, int64:font, int64:i, FaceSlot->:f, i
 
 // The place of the plan for a run with these properties
 pub func:plan_of = int64(ShapeSession->:s, int64:font, int64:i, FaceSlot->:f, int64:layout, ShapeProps:props, fixed Feature[]:asked) never fails {
-    int64:sub = raw variation_of(s, font, i, f, layout, false);
-    int64:pos = raw variation_of(s, font, i, f, layout, true);
+    if (s.fonts[font].sub_variation == NOT_ASKED) {
+        int64:first = raw variation_of(s, font, i, f, layout, false);
+        int64:second = raw variation_of(s, font, i, f, layout, true);
+        s.fonts[font].sub_variation = first;
+        s.fonts[font].pos_variation = second;
+    }
+    int64:sub = s.fonts[font].sub_variation;
+    int64:pos = s.fonts[font].pos_variation;
     FontId:own = is (s.layouts[layout].varying) : s.fonts[font].id : NO_FONT;
     int64:oldest = 0i64;
     int64:k = 0i64;

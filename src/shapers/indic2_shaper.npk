@@ -578,8 +578,12 @@ func:order_last = NIL(Buffer->:b, IndicRules->:r, uint32[8]:masks, Around->:arou
         int64:category = GC_ZS;
         if (start > 0i64) { category = raw unicode_category(raw info_at(b, start - 1i64)); }
         else if (around.before_count > 0i64) { category = raw props_category(raw char_props(around.before[0i64])); }
-        if (!(raw is_in_word(category))) { drop turn_on(b, start, masks[INIT]); }
-        else if (start > 0i64) { drop unsafe_to_break(b, start - 1i64, start + 1i64); }
+        bool:first = !(raw is_in_word(category));
+        if (first) { drop turn_on(b, start, masks[INIT]); }
+        // What is drawn before this sign need not be the character before it when that belongs to a syllable too, so that this could come out otherwise in two pieces.
+        if (start > 0i64) {
+            if (!first || ((raw syllable_kind(raw info_at(b, start - 1i64))) != INDIC_NON_INDIC_CLUSTER)) { drop unsafe_to_break(b, start - 1i64, start + 1i64); }
+        }
     }
     pass NIL;
 };

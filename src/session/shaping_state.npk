@@ -85,6 +85,9 @@ pub struct:Apply = {
     List<int64>:memo;           // answers of searches in tables, a question and its answer in turn. Always 2 * MEMO
     int64:memo_font;            // stands for the font in the questions, from 0 to 4095
     FaceId:memo_face;
+    List<int64>:deltas;         // differences for the coordinates of a font, found by their numbers in the store of `GDEF`, in the same way. Always 2 * MEMO
+    int64:delta_font;
+    FontId:delta_owner;
     int64:nesting;              // lookups that are open inside of one another
     List<int64>:places;         // where the glyphs of the rule that matched are. Always LONGEST_RULE + 2
     int64:stop;                 // where the last search ended
@@ -102,7 +105,8 @@ pub fixed Rule:NO_RULE = Rule{ count: 0i64, records: 0i64, left: 0i64, at: 0i64,
 
 pub func:apply_make = Apply() never fails {
     pass Apply{ positioning: false, leftwards: false, mask: 1u32, flag: 0i64, auto_zwnj: true, auto_zwj: true, per_syllable: false, random: false, chance: 1i64,
-                gdef: Gdef{ classes: 0i64, carets: 0i64, mark_classes: 0i64, mark_sets: 0i64, store: 0i64 }, sets: 0i64, glyphs: FULL_DIGEST, memo: raw filled(2i64 * MEMO, -1i64), memo_font: 0i64, memo_face: NO_FACE, nesting: 0i64,
+                gdef: Gdef{ classes: 0i64, carets: 0i64, mark_classes: 0i64, mark_sets: 0i64, store: 0i64 }, sets: 0i64, glyphs: FULL_DIGEST, memo: raw filled(2i64 * MEMO, -1i64), memo_font: 0i64, memo_face: NO_FACE,
+                deltas: raw filled(2i64 * MEMO, -1i64), delta_font: 0i64, delta_owner: NO_FONT, nesting: 0i64,
                 places: raw filled(LONGEST_RULE + 2i64, 0i64), stop: 0i64, parts: 0i64, last_base: -1i64, last_base_until: 0i64,
                 rules: raw filled(DEEPEST_NESTING, NO_RULE), rule_places: raw filled(DEEPEST_NESTING * LONGEST_RULE, 0i64) };
 };

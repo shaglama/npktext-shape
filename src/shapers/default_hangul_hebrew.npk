@@ -163,7 +163,8 @@ pub func:order_hangul = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, bool:ze
             if (n > 0i64) { stop = start + n; }
             else if (n == 0i64) {
                 if (c == 9676u32) { stop = start + 1i64; }
-                drop next_glyph(b);
+                if ((raw is_vowel(c)) || (raw is_trailing(c))) { drop unsafe_to_concat(b, b.idx, b.idx + 1i64); }              // it can belong to a syllable that is put before it
+        drop next_glyph(b);
             }
         }
     }

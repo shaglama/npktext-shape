@@ -10,7 +10,8 @@ use "../buffer/hb_buffer.npk".*;
 pub use "../buffer/glyph_props.npk".*;
 use "../session/sfnt_cursor.npk".*;
 pub use "../session/shaping_state.npk".{Apply, apply_make, Rule, NO_RULE, LONGEST_RULE, DEEPEST_NESTING, MEMO};
-use "../contracts/handles.npk".{FaceId};
+use "../contracts/handles.npk".{FaceId, FontId};
+use "../sfnt/variations.npk".{delta_at};
 use "./gdef_common.npk".*;
 
 
@@ -46,6 +47,28 @@ pub func:begin_memo = NIL(Apply->:a, FaceId:face) never fails {
     a.memo_font = (a.memo_font + 1i64) & 4095i64;
     if (a.memo_font == 0i64) { int64:i = 0i64; while (i < a.memo.count) decreases (a.memo.count - i) { a.memo[i] = -1i64; i = i + 1i64; } }
     pass NIL;
+};
+
+// The same for differences, which depend on the coordinates of a font too
+pub func:begin_deltas = NIL(Apply->:a, FontId:font) never fails {
+    if (a.delta_owner.i == font.i) { pass NIL; }
+    a.delta_owner = font;
+    a.delta_font = (a.delta_font + 1i64) & 65535i64;
+    if (a.delta_font == 0i64) { int64:i = 0i64; while (i < a.deltas.count) decreases (a.deltas.count - i) { a.deltas[i] = -1i64; i = i + 1i64; } }
+    pass NIL;
+};
+
+// Difference `index` of the store in `GDEF`, as `delta_at` has it
+pub func:delta_of = int64(Apply->:a, fixed uint8[]:gdef, int64:index, fixed int32[]:coords) never fails {
+    if ((coords.len == 0i64) || (a.gdef.store == 0i64)) { pass 0i64; }
+    int64:question = (a.delta_font << 32i64) | (index & 4294967295i64);
+    int64:i = ((index ^ (index >> 13i64)) & (MEMO - 1i64)) * 2i64;
+    if ((i < 0i64) || (i + 1i64 >= a.deltas.count)) { pass 0i64; }          // never
+    if (a.deltas[i] == question) { pass a.deltas[i + 1i64]; }
+    int64:v = raw delta_at(gdef, a.gdef.store, index, coords);
+    a.deltas[i] = question;
+    a.deltas[i + 1i64] = v;
+    pass v;
 };
 
 pub fixed int64:IN_GSUB = 0i64;

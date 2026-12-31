@@ -1,0 +1,137 @@
+mod:wp31_api;
+
+// Uses this library as other repositories do: by its one public file. Each case is a font file, whose length is the first number, and then coordinates, a tag and a value in 16.16 for
+// each of as many as the second number says. The third is the font of a collection. What is done with it:
+//   tables: the bytes of all tables whose tags follow, read in pages of as many bytes as the fourth number says, or at once when it is 0. Before each comes its length, or -1.
+//   boxes: the box of each glyph.
+//   tour: one call of everything, whose results are only looked at for traps
+use "../src/api/npktext_shape_api.npk".*;
+use "../src/contracts/arrays.npk".{filled};
+use "./batch.npk".*;
+use "./words.npk".*;
+
+fixed int64:TABLES = 0i64;
+fixed int64:BOXES = 1i64;
+fixed int64:TOUR = 2i64;
+
+func:put_table = NIL(ShapeSession->:s, FaceId:face, uint32:tag, int64:most, Out->:o) {
+    int64:n = relay face_table_len(s, face, tag);
+    int64:page = is ((most == 0i64) || (most > n)) : n : most;
+    drop put(o, n);
+    List<uint8>:room = raw filled(page, 0u8);
+    int64:at = 0i64;
+    while (at < n) decreases (n - at) {
+        int64:got = relay face_table(s, face, tag, at, room[0i64...page]);
+        int64:i = 0i64;
+        while (i < got) decreases (got - i) { drop put_byte(o, room[i]); i = i + 1i64; }
+        at = at + (is (got > 0i64) : got : 1i64);
+    }
+    pass NIL;
+};
+
+func:tour = int64(ShapeSession->:s, FaceId:face, FontId:font, uint32:glyph) {
+    List<OutlineCmd>:lines = raw filled(4096i64, OutlineCmd{ op: OutlineOp.Close, x1: 0i32, y1: 0i32, x2: 0i32, y2: 0i32, x: 0i32, y: 0i32 });
+    int64:n = relay glyph_outline(s, font, glyph, lines[0i64...4096i64]);
+    AxisInfo[2]:axes = [AxisInfo{ axis_tag: 0u32, min_q16: 0i32, default_q16: 0i32, max_q16: 0i32, name_id: 0u16, is_hidden: false }, AxisInfo{ axis_tag: 0u32, min_q16: 0i32, default_q16: 0i32, max_q16: 0i32, name_id: 0u16, is_hidden: false }];
+    n = n + (relay face_axes(s, face, axes[0i64...2i64]));
+    uint8[64]:text = [84u8, 111u8, 32u8, 102u8, 105u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                      0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    n = n + (relay face_name(s, face, 1u16, text[8i64...64i64]));
+    uint32[3]:languages = [0u32, 0u32, 0u32];
+    discard(raw language_tags(text[0i64...2i64], languages[0i64...3i64]));
+    ShapeProps:p = ShapeProps{ dir: Direction.Ltr, script: raw guess_script(text[0i64...5i64]), languages: languages, cluster_level: ClusterLevel.MonotoneGraphemes, flags: SHAPE_PRODUCE_UNSAFE_TO_CONCAT };
+    Feature[1]:asked = [Feature{ tag: raw ot_tag(108u8, 105u8, 103u8, 97u8), value: 1u32, byte_lo: 0u32, byte_hi: WHOLE_RUN }];
+    ShapeOutcome:r = relay shape(s, font, text[0i64...5i64], 0i64, 5i64, p, asked[0i64...1i64]);
+    GlyphInfo[8]:infos = [NO_GLYPH, NO_GLYPH, NO_GLYPH, NO_GLYPH, NO_GLYPH, NO_GLYPH, NO_GLYPH, NO_GLYPH];
+    GlyphPos[8]:places = [NO_POSITION, NO_POSITION, NO_POSITION, NO_POSITION, NO_POSITION, NO_POSITION, NO_POSITION, NO_POSITION];
+    n = n + r.glyph_count + (raw shape_output(s, 0i64, infos[0i64...8i64], places[0i64...8i64]));
+    int32[4]:carets = [0i32, 0i32, 0i32, 0i32];
+    n = n + (relay lig_carets(s, font, infos[0i64].glyph_id, Direction.Ltr, carets[0i64...4i64]));
+    uint32[4]:scripts = [0u32, 0u32, 0u32, 0u32];
+    n = n + (raw script_extensions(raw lookup_script(65u32), scripts[0i64...4i64]));
+    if ((relay nominal_glyph(s, face, 84u32)) == (relay variation_glyph(s, face, 84u32, 65024u32))) { n = n + 1i64; }
+    n = n + ((relay glyph_h_advance(s, font, glyph)) => int64) + ((relay font_metrics(s, font)).ascender => int64);
+    if ((relay glyph_color_kind(s, face, glyph)) == ColorKind.Bitmap) {
+        EmbeddedBitmap:m = relay glyph_bitmap(s, face, glyph, 64i32);
+        n = n + (relay face_bytes(s, face, m.byte_lo, m.byte_hi, text[0i64...64i64]));
+    }
+    List<ColorPaintCmd>:paint = raw list_init::<ColorPaintCmd>(1i64);
+    n = n + (relay glyph_paint(s, font, glyph, 0u16, paint[0i64...0i64])) + (relay glyph_svg_document(s, face, glyph, text[0i64...64i64]));
+    pass n;
+};
+
+func:one = NIL(fixed uint8[]:bytes, Case:c, int64:what) {
+    ShapeSession:s = raw session_init(DEFAULT_SHAPE_LIMITS);
+    int64:n = c.n[0i64];
+    Out:o = raw out_make();
+    buffer:own = buffer_new(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { own[i] = bytes[c.from + i]; i = i + 1i64; }
+    int64:fonts = (raw face_count(own[0i64...n])) => int64;
+    FaceId:face = relay face_open(@s, move(own), c.n[2i64] =>! int32);
+    List<VariationAxisCoord>:wanted = raw list_init::<VariationAxisCoord>(8i64);
+    int64:at = c.from + n;
+    i = 0i64;
+    while (i < c.n[1i64]) decreases (c.n[1i64] - i) {
+        drop list_push(@wanted, VariationAxisCoord{ axis_tag: (raw word(bytes, at)) =>! uint32, value_q16: (raw word(bytes, at + 4i64)) =>! int32 });
+        at = at + 8i64;
+        i = i + 1i64;
+    }
+    FontId:font = relay font_create(@s, face, wanted[0i64...wanted.count]);
+    int64:sum = 0i64;
+    if (what == TABLES) { while (at < c.to) decreases (c.to - at) { relay put_table(@s, face, (raw word(bytes, at)) =>! uint32, c.n[3i64], @o); at = at + 4i64; } }
+    i = 0i64;
+    while ((what != TABLES) && (i < c.n[3i64])) decreases (c.n[3i64] - i) {
+        if (what == BOXES) {
+            GlyphExtents:e = relay glyph_extents(@s, font, i =>! uint32);
+            drop put(@o, e.x_min => int64); drop put(@o, e.y_min => int64); drop put(@o, e.x_max => int64); drop put(@o, e.y_max => int64);
+        } else { sum = sum + (relay tour(@s, face, font, (i * 7i64) =>! uint32)); }
+        i = i + 1i64;
+    }
+    if (what == TOUR) {
+        if (fonts > 1i64) { FaceId:other = relay face_open_sibling(@s, face, 1i32); drop face_close(@s, other); }
+        drop font_close(@s, font);
+        drop face_close(@s, face);
+    }
+    drop answer(fonts, sum, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    string:name = raw arg(argv, 1i64);
+    fixed uint8[]:letters = string_bytes(name);
+    if (letters.len < 2i64) { exit 0i32; }
+    int64:what = is (letters[0i64] == 98u8) : BOXES : (is (letters[1i64] == 97u8) : TABLES : TOUR);
+    FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));
+    if (!file.ok) { exit 2i32; }
+    int64:at = 0i64;
+    while (at < file.bytes.len) decreases (file.bytes.len - at) {
+        Case:c = raw case_at(file.bytes[0i64...file.bytes.len], at);
+        Result<NIL>:r = one(file.bytes[0i64...file.bytes.len], c, what);
+        if (r.is_error) { drop answer(-1i64, 0i64, 0i64, 0i64, file.bytes[0i64...0i64]); }
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (ShapeBadRange) { exit 84i32; }, (ShapeNoSlot) { exit 80i32; }, (ShapeBadFont) { exit 81i32; }, (ShapeTooLarge) { exit 82i32; }, (ShapeStaleHandle) { exit 83i32; },
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

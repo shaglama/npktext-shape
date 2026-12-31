@@ -290,6 +290,7 @@ pub func:stretch_marks = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceS
             if (!(raw is_piece(b, i - 1i64))) { i = i - 1i64; j = j - 1i64; drop move_glyph(b, i, j); continue; }
             Stretch:s = raw measure(b, i, w, file, f, m, coords);
             drop unsafe_to_break(b, s.word, i);
+            drop unsafe_to_concat(b, is (s.word > 0i64) : (s.word - 1i64) : 0i64, i);           // other text there could make the word longer
             j = raw lay_pieces(b, s, i, j, leftwards, w, file, f, m, coords);
             i = is (s.start < i) : s.start : (i - 1i64);
         }

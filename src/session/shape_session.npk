@@ -36,6 +36,7 @@ pub struct:FaceSlot = {
     FaceTables:t;
 };
 
+pub fixed int64:NOT_ASKED = -2i64;
 pub struct:FontSlot = {
     sealed FontId:id;
     sealed bool:live;
@@ -43,6 +44,9 @@ pub struct:FontSlot = {
     sealed int64:face;          // in `faces`
     List<int32>:coords;         // F2Dot14, one for each axis. None when all are 0
     List<int32>:advances;       // of the characters from U+0020 to U+007E, for the fast path. Empty until it is needed
+    List<int64>:wide;           // glyphs << 32, and their advances at these coordinates, found by their numbers. Empty until it is needed
+    int64:sub_variation;        // which features of `GSUB` and `GPOS` hold at these coordinates, NOT_ASKED before the first run
+    int64:pos_variation;
 };
 
 pub struct:ShapeSession = {
@@ -77,7 +81,8 @@ pub func:no_face_slot = FaceSlot() never fails {
 };
 
 func:no_font_slot = FontSlot(FontId:id) never fails {
-    pass FontSlot{ id: id, live: false, next_free: 0i64, face: 0i64, coords: raw list_init::<int32>(1i64), advances: raw list_init::<int32>(1i64) };
+    pass FontSlot{ id: id, live: false, next_free: 0i64, face: 0i64, coords: raw list_init::<int32>(1i64), advances: raw list_init::<int32>(1i64),
+                     wide: raw list_init::<int64>(1i64), sub_variation: NOT_ASKED, pos_variation: NOT_ASKED };
 };
 
 func:bounded = int64(int64:v, int64:most) pure never fails { pass (is (v < 0i64) : 0i64 : (is (v > most) : most : v)); };
@@ -262,7 +267,8 @@ pub func:font_place = int64(ShapeSession->:s, FontId:id) never fails {
 pub func:session_add_font = FontId(ShapeSession->:s, int64:face, move List<int32>:coords) {
     int64:i = s.free_font;
     if ((i == 0i64) && (s.fonts.count >= SLOTS)) { fail ShapeNoSlot; }
-    FontSlot:f = FontSlot{ id: FontId{ i: s.fonts.count }, live: true, next_free: 0i64, face: face, coords: move(coords), advances: raw list_init::<int32>(1i64) };
+    FontSlot:f = FontSlot{ id: FontId{ i: s.fonts.count }, live: true, next_free: 0i64, face: face, coords: move(coords), advances: raw list_init::<int32>(1i64),
+                     wide: raw list_init::<int64>(1i64), sub_variation: NOT_ASKED, pos_variation: NOT_ASKED };
     if (i > 0i64) {
         s.free_font = s.fonts[i].next_free;
         f.id = FontId{ i: s.fonts[i].id.i + SLOTS };

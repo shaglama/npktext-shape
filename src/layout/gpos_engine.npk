@@ -9,7 +9,7 @@ use "../contracts/buffer_types.npk".*;
 use "../contracts/ot_types.npk".{saturated};
 use "../buffer/hb_buffer.npk".*;
 use "../session/sfnt_cursor.npk".*;
-use "../sfnt/variations.npk".{delta_at, FINE_ONE};
+use "../sfnt/variations.npk".{FINE_ONE};
 use "./gdef_common.npk".*;
 use "./matching.npk".*;
 
@@ -39,6 +39,12 @@ func:value_size = int64(int64:format) never fails {
     pass (n * 2i64);
 };
 
+// What a table for a value adds at these coordinates, like `device_delta`
+func:device_of = int64(Apply->:a, fixed uint8[]:t, int64:device, fixed uint8[]:gdef, fixed int32[]:coords) never fails {
+    if ((device <= 0i64) || ((raw u16_at(t, device + 4i64)) != 32768i64)) { pass 0i64; }
+    pass (raw whole(raw delta_of(a, gdef, raw u32_at(t, device), coords)));
+};
+
 // Adds a value to the place of a glyph. The offsets in it are from `base`. True when something other than 0 was there.
 func:add_value = bool(Apply->:a, Buffer->:b, int64:i, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, int64:base, int64:format, int64:at) never fails {
     bool:some = false;
@@ -49,20 +55,19 @@ func:add_value = bool(Apply->:a, Buffer->:b, int64:i, fixed uint8[]:t, fixed uin
     if ((format & 4i64) != 0i64) { int64:v = raw i16_at(t, p); if (v != 0i64) { some = true; g.x_advance = raw plus(g.x_advance, v); } p = p + 2i64; }
     if ((format & 8i64) != 0i64) { p = p + 2i64; }
     if (((format & 240i64) != 0i64) && (coords.len > 0i64)) {
-        int64:store = a.gdef.store;
         if ((format & 16i64) != 0i64) {
             int64:d = raw part16(t, base, p);
-            if (d != 0i64) { some = true; g.x_offset = raw plus(g.x_offset, raw device_delta(t, d, gdef, store, coords)); }
+            if (d != 0i64) { some = true; g.x_offset = raw plus(g.x_offset, raw device_of(a, t, d, gdef, coords)); }
             p = p + 2i64;
         }
         if ((format & 32i64) != 0i64) {
             int64:d = raw part16(t, base, p);
-            if (d != 0i64) { some = true; g.y_offset = raw plus(g.y_offset, raw device_delta(t, d, gdef, store, coords)); }
+            if (d != 0i64) { some = true; g.y_offset = raw plus(g.y_offset, raw device_of(a, t, d, gdef, coords)); }
             p = p + 2i64;
         }
         if ((format & 64i64) != 0i64) {
             int64:d = raw part16(t, base, p);
-            if (d != 0i64) { some = true; g.x_advance = raw plus(g.x_advance, raw device_delta(t, d, gdef, store, coords)); }
+            if (d != 0i64) { some = true; g.x_advance = raw plus(g.x_advance, raw device_of(a, t, d, gdef, coords)); }
         }
     }
     drop put_pos(b, i, g);
@@ -125,8 +130,8 @@ func:meet_at = Meet(Apply->:a, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[
     if ((format == 3i64) && (coords.len > 0i64) && (a.gdef.store > 0i64)) {
         int64:dx = raw part16(t, at, at + 6i64);
         int64:dy = raw part16(t, at, at + 8i64);
-        if ((dx > 0i64) && ((raw u16_at(t, dx + 4i64)) == 32768i64)) { x = x + (raw delta_at(gdef, a.gdef.store, raw u32_at(t, dx), coords)); }
-        if ((dy > 0i64) && ((raw u16_at(t, dy + 4i64)) == 32768i64)) { y = y + (raw delta_at(gdef, a.gdef.store, raw u32_at(t, dy), coords)); }
+        if ((dx > 0i64) && ((raw u16_at(t, dx + 4i64)) == 32768i64)) { x = x + (raw delta_of(a, gdef, raw u32_at(t, dx), coords)); }
+        if ((dy > 0i64) && ((raw u16_at(t, dy + 4i64)) == 32768i64)) { y = y + (raw delta_of(a, gdef, raw u32_at(t, dy), coords)); }
     }
     pass Meet{ x: x, y: y };
 };

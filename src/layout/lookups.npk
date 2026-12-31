@@ -164,6 +164,8 @@ func:fits_ahead = bool(Apply->:a, fixed uint8[]:t, Chain:c, int64:behind, int64:
     pass true;
 };
 
+fixed int64:FREE_RULES = 256i64;                // of a set that cost nothing to try, as in HarfBuzz. A damaged font can have the same one thousands of times
+
 // The first rule of a set that fits. Glyphs that a rule before it has looked at in vain are marked for this when it is done: only what is behind it matters then.
 func:try_rules = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, int64:set, bool:plain, Want:before, Want:input, Want:after) never fails {
     int64:n = is (set > 0i64) : (raw records_there(t, set + 2i64, raw u16_at(t, set), 2i64)) : 0i64;
@@ -201,6 +203,10 @@ func:try_rules = Tried(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gde
                 else if ((third >= 0i64) && !(raw fits_ahead(a, t, c, behind, 1i64, input, after, third))) { hopeless = true; missed = stop3; }
             }
             if (!hopeless) {
+                if (i >= FREE_RULES) {
+                    int64:long = c.before + c.input + c.after;
+                    if (!(raw charge_ops(b, 1i64 + ((is (long > LONGEST_RULE) : LONGEST_RULE : long) >> 2i64)))) { pass Tried.No; }
+                }
                 Tried:r = is (plain) : (raw try_context(a, b, t, gdef, c.input, c.input_at, c.records_at, c.records, input))
                                      : (raw try_chain(a, b, t, gdef, c, before, input, after));
                 if (r != Tried.No) {

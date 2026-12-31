@@ -131,7 +131,26 @@ class Program:
 #   Characters above U+FFFF lose their upper bits in the search for their place in Mac Roman, and find those of others.
 #   The Universal Shaping Engine passes over characters that aren't drawn before the first syllable. They keep in the place for its number what lookups before have
 #   left there, which decides whether later ones see past them.
+#   A rule that begins in the output and ends in the input flags nothing as unsafe to break when lookups have made the text longer, because its first place then
+#   has the larger number, and the difference looks like a very long rule.
+#   A Syriac abbreviation mark is as long as the word behind it, but no flag says that text put behind that word can change it.
+#   Of two broken syllables that are 15 apart the second gets no dotted circle, because the numbers of syllables go from 1 to 15 and it is taken for the first.
+#   No flag says that letters and joiners at the beginning of a syllable can become a part of one that is put before them. Neither for the vowels and last
+#   consonants of old Hangul.
+#   Whether an Indic vowel sign is at the beginning of a word depends on the glyph that is drawn before it, or on the last character of the text before. That can
+#   be another one when a syllable is before it, but there is no flag for it.
 HARFBUZZ_ERRORS = [
+    ("hb-ot-shaper-hangul.cc", "     * this will prevent tone-mark reordering happening.\n     */\n",
+     "     * this will prevent tone-mark reordering happening.\n     */\n    if (isV (u) || isT (u)) buffer->unsafe_to_concat (buffer->idx, buffer->idx + 1);\n"),
+    ("hb-ot-shaper-indic.cc", "      info[start].mask |= indic_plan->mask_array[INDIC_INIT];\n",
+     "    {\n      info[start].mask |= indic_plan->mask_array[INDIC_INIT];\n      if (start && (info[start - 1].syllable () & 0x0F) != indic_non_indic_cluster)\n"
+     "        buffer->unsafe_to_break (start - 1, start + 1);\n    }\n"),
+    *((f"hb-ot-shaper-{name}.cc", "    hb_syllabic_record_cut (buffer, start, end);\n    buffer->unsafe_to_break (start, end);\n",
+       "    hb_syllabic_record_cut (buffer, start, end);\n    buffer->unsafe_to_break (start, end);\n"
+       f"    if (buffer->info[start].{name}_category ()) buffer->unsafe_to_concat (start, start + 1);\n") for name in ("indic", "khmer", "myanmar", "use")),
+    ("hb-ot-shaper-syllabic.cc", "    else\n      (void) buffer->next_glyph ();\n  }\n", "    else\n    {\n      last_syllable = syllable;\n      (void) buffer->next_glyph ();\n    }\n  }\n"),
+    ("hb-ot-shaper-arabic.cc", "\tbuffer->unsafe_to_break (context, end);\n", "\tbuffer->unsafe_to_break (context, end);\n\tbuffer->unsafe_to_concat (context ? context - 1 : 0, end);\n"),
+    ("hb-buffer.hh", "    if (unlikely (end != (unsigned) -1 && end - start > 255))\n", "    if (unlikely (end != (unsigned) -1 && (from_out_buffer && have_output ? out_len - start + (end - idx) : end - start) > 255))\n"),
     ("hb-ot-cmap-table.hh", "      unsigned c = unicode_to_macroman (codepoint);", "      unsigned c = codepoint > 0xFFFFu ? 0 : unicode_to_macroman (codepoint);"),
     ("hb-ot-layout-gsubgpos.hh", "  if (!(match_input (c,\n\t\t     inputCount, input,\n\t\t     lookup_context.funcs.match[1], lookup_context.match_data[1],\n"
      "\t\t     &match_end) && (end_index = match_end)\n",

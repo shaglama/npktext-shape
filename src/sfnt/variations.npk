@@ -189,7 +189,8 @@ pub func:delta_at = int64(fixed uint8[]:t, int64:store, int64:index, fixed int32
     int64:words = raw u16_at(t, data + 2i64);
     bool:long = ((words & 32768i64) != 0i64);
     words = words & 32767i64;
-    if (words > regions) { pass 0i64; }
+    // Each region counts once, so that there can't be more here than in the list of all.
+    if ((words > regions) || (regions > (raw u16_at(t, store + (raw u32_at(t, store + 2i64)) + 2i64)))) { pass 0i64; }
     int64:size = is (long) : 2i64 : 1i64;           // of the small ones
     int64:at = data + 6i64 + regions * 2i64 + row * (words + regions) * size;
     int64:sum = 0i64;

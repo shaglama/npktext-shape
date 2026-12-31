@@ -594,3 +594,15 @@ hbx_shape_often (hb_font_t *font, const uint32_t *in, unsigned words, uint32_t *
 {
   while (times--) hbx_shape (font, in, words, out, most);
 }
+
+// The box of each glyph: left, bottom, right and top
+DOOR void
+hbx_boxes (hb_font_t *font, unsigned count, int32_t *out)
+{
+  for (unsigned g = 0; g < count; g++)
+  {
+    hb_glyph_extents_t e = {0, 0, 0, 0};
+    hb_font_get_glyph_extents (font, g, &e);
+    for (int32_t v : {e.x_bearing, e.y_bearing + e.height, e.x_bearing + e.width, e.y_bearing}) *out++ = v;
+  }
+}
