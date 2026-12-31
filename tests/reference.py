@@ -120,10 +120,10 @@ class Reference:
 
 
 def fonts() -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
-    """The pinned ones, those of HarfBuzz's tests, and the hostile ones"""
+    """The pinned ones, those of HarfBuzz's tests, and the hostile ones. Names are the same on every machine, since texts at random depend on them"""
     pinned = {name: path.read_bytes() for name in lock() if name not in ("harfbuzz", "shape", "hostile", "ucd")
               for path in asset(name).iterdir() if path.suffix in (".ttf", ".otf")}
-    tests = {str(path): path.read_bytes() for path in sorted(asset("shape").rglob("*")) if path.suffix in (".ttf", ".otf", ".ttc")}
+    tests = {str(path.relative_to(asset("shape"))): path.read_bytes() for path in sorted(asset("shape").rglob("*")) if path.suffix in (".ttf", ".otf", ".ttc")}
     hostile = {path.name: path.read_bytes() for path in sorted(asset("hostile").iterdir()) if path.is_file() and path.name[0] != "."}
     return pinned, tests, hostile
 

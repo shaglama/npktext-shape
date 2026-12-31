@@ -51,7 +51,7 @@ def run(chance: random.Random, have: dict[str, list[int]], script: str, language
     if no_marks:
         text = "".join(c for c in text if category(c)[0] != "M")
     data = [t.encode("utf-8", "surrogatepass") for t in (around[0], text, around[1])]
-    if chance.random() < 0.02:
+    if chance.random() < 0.02 and not no_marks:
         data[1] += bytes(chance.randrange(256) for _ in range(4)) + b" "
     lo, hi = len(data[0]), len(data[0]) + len(data[1])
     asked = []
