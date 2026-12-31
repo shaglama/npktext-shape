@@ -63,14 +63,24 @@ pub func:read_lookups = NIL(fixed uint8[]:t, LayoutTable:l, bool:positioning, Lo
     pass NIL;
 };
 
-pub func:table_lookups = TableLookups(fixed uint8[]:t, bool:positioning) never fails {
+pub func:no_lookups = TableLookups() never fails {
+    pass TableLookups{ layout: LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 }, lookups: raw filled(0i64, NO_LOOKUP), parts: raw filled(0i64, NO_PART) };
+};
+pub func:learn_lookups = NIL(TableLookups->:r, fixed uint8[]:t, bool:positioning) never fails {
     LayoutTable:l = raw layout_table(t);
     int64:n = raw lookup_count(t, l);
     int64:all = 0i64;
     int64:i = 0i64;
     while (i < n) decreases (n - i) { all = all + (raw lookup_at(t, l, i)).parts; i = i + 1i64; }
-    TableLookups:r = TableLookups{ layout: l, lookups: raw filled(n, NO_LOOKUP), parts: raw filled(is (all > MOST_PARTS) : MOST_PARTS : all, NO_PART) };
+    r.layout = l;
+    r.lookups = raw filled(n, NO_LOOKUP);
+    r.parts = raw filled(is (all > MOST_PARTS) : MOST_PARTS : all, NO_PART);
     drop read_lookups(t, l, positioning, r.lookups[0i64...r.lookups.count], r.parts[0i64...r.parts.count]);
+    pass NIL;
+};
+pub func:table_lookups = TableLookups(fixed uint8[]:t, bool:positioning) never fails {
+    TableLookups:r = raw no_lookups();
+    drop learn_lookups(@r, t, positioning);
     pass r;
 };
 

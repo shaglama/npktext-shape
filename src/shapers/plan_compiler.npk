@@ -23,6 +23,8 @@ use "../layout/gpos_engine.npk".{finish_offsets};
 use "./feature_map.npk".*;
 use "./fallback.npk".*;
 use "./default_hangul_hebrew.npk".*;
+use "./arabic_joining.npk".{arabic_wishes, form_masks, lacks_forms};
+use "./arabic_fallback.npk".{make_own_rules};
 
 fixed uint32:TAG_rvrn = 1920365166u32;
 fixed uint32:TAG_ltra = 1819570785u32;
@@ -114,8 +116,9 @@ func:shaper_for = Shaper(uint32:script, uint32:chosen) never fails {
 
 // Whether a shaper wants more features than all text has
 func:has_wishes = bool(Shaper:how) never fails { pass ((how != Shaper.Default) && (how != Shaper.Hebrew) && (how != Shaper.Thai) && (how != Shaper.Zawgyi)); };
-func:shaper_wishes = NIL(Wishes->:w, Shaper:how) never fails {
+func:shaper_wishes = NIL(Wishes->:w, Shaper:how, uint32:script, bool:rclt) never fails {
     if (how == Shaper.Hangul) { drop hangul_wishes(w); }
+    if (how == Shaper.Arabic) { drop arabic_wishes(w, script == SCRIPT_ARABIC, rclt); }
     pass NIL;
 };
 func:shaper_last_wishes = NIL(Wishes->:w, Shaper:how) never fails {
@@ -125,7 +128,8 @@ func:shaper_last_wishes = NIL(Wishes->:w, Shaper:how) never fails {
 
 pub func:is_whole = bool(Feature:f) pure never fails { pass ((f.byte_lo == 0u32) && (f.byte_hi == WHOLE_RUN)); };
 
-pub func:collect_wishes = NIL(Wishes->:w, Shaper:how, bool:leftwards, fixed Feature[]:asked) never fails {
+// `rclt`: the font has this feature for the script and the language.
+pub func:collect_wishes = NIL(Wishes->:w, Shaper:how, uint32:script, bool:rclt, bool:leftwards, fixed Feature[]:asked) never fails {
     drop enable(w, TAG_rvrn, 0u32);
     drop end_stage(w, Pause.Nothing);
     if (leftwards) { drop enable(w, TAG_rtla, 0u32); drop offer(w, TAG_rtlm, 0u32); }
@@ -136,7 +140,7 @@ pub func:collect_wishes = NIL(Wishes->:w, Shaper:how, bool:leftwards, fixed Feat
     drop wish(w, TAG_rand, ON_EVERYWHERE | PICKS_AT_RANDOM, 255i64);
     drop enable(w, TAG_Harf, 0u32);
     drop enable(w, TAG_HARF_, 0u32);
-    drop shaper_wishes(w, how);
+    drop shaper_wishes(w, how, script, rclt);
     drop enable(w, TAG_Buzz, 0u32);
     drop enable(w, TAG_BUZZ_, 0u32);
     drop enable(w, TAG_abvm, 0u32);
@@ -174,7 +178,7 @@ pub func:flattening = int64(Shaper:how) never fails {
 func:helps_out = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Arabic)); };
 
 // The shapers that there are. For the others the default one steps in.
-func:is_there = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Zawgyi)); };
+func:is_there = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Zawgyi) || (how == Shaper.Arabic)); };
 
 // Whether a lookup of a list can begin with a glyph. It can't do anything else without looking the glyph up first.
 func:begins_with = bool(fixed uint8[]:t, TableLookups->:l, List<LookupUse>->:used, int64:glyph, bool:positioning) never fails {
@@ -226,7 +230,8 @@ func:make_plan = ShapePlan(fixed uint8[]:file, FaceSlot->:f, FaceLayout->:l, Sha
     bool:known = raw is_there(how);
     if (!known) { how = Shaper.Default; }
     Wishes:w = raw wishes_make();
-    drop collect_wishes(@w, how, props.dir == Direction.Rtl, asked);
+    bool:rclt = ((raw find_feature(gsub, subs, sub_language, TAG_rclt)) >= 0i64) || ((raw find_feature(gpos, moves, pos_language, TAG_rclt)) >= 0i64);
+    drop collect_wishes(@w, how, props.script, rclt, props.dir == Direction.Rtl, asked);
     if ((asked.len > 0i64) || (raw has_wishes(how))) { drop merge_wishes(@w); }           // the usual ones are all different
     FeatureMap:m = raw map_make();
     int64:required = raw required_feature(gsub, sub_language);
@@ -237,7 +242,7 @@ func:make_plan = ShapePlan(fixed uint8[]:file, FaceSlot->:f, FaceLayout->:l, Sha
     while (i < asked.len) decreases (asked.len - i) { drop list_push(@kept, asked[i]); i = i + 1i64; }
     ShapePlan:p = ShapePlan{ face: f.id, dir: props.dir, script: props.script, language: props.language, sub_variation: sub_variation, pos_variation: pos_variation, font: font, asked: move(kept),
                              used: 0i64, how: how, known: known, map: move(m), kern_mask: 0u32, marks_placed: false, flat_marks: false, back: false, guess_places: false, guess_kinds: false, moves: false,
-                             kerns: false, masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], simple: false, inert: raw filled(ASCII_COUNT, -1i32) };
+                             kerns: false, masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw filled(ASCII_COUNT, -1i32) };
     FeatureUse:kern = raw use_of(@p.map, TAG_kern);
     p.kern_mask = kern.mask;
     p.guess_kinds = l.gdef.classes == 0i64;
@@ -249,6 +254,18 @@ func:make_plan = ShapePlan(fixed uint8[]:file, FaceSlot->:f, FaceLayout->:l, Sha
     p.marks_placed = p.moves && ((raw one_mask(@p.map, TAG_mark)) != 0u32);
     p.back = !p.moves && !(p.kerns && kinds.crosswise);
     p.guess_places = p.back && (raw helps_out(how));
+    if (how == Shaper.Arabic) {
+        p.masks = raw form_masks(@p.map);
+        if ((props.script == SCRIPT_ARABIC) && (raw lacks_forms(@p.map))) {
+            if (l.own_table.count == 0i64) { drop make_own_rules(@l.own_table, @l.own, @l.own_tags, raw table_in(file, f.t.cmap), @l.chars); }
+            i = 0i64;
+            while (i < l.own_tags.count) decreases (l.own_tags.count - i) {
+                uint32:mask = raw one_mask(@p.map, l.own_tags[i]);
+                if (mask != 0u32) { drop list_push(@p.own, LookupUse{ lookup: i, mask: mask, flags: 0u32 }); }
+                i = i + 1i64;
+            }
+        }
+    }
     p.simple = (how == Shaper.Default) && (props.dir == Direction.Ltr) && ((raw native_leftward(props.script)) <= 0i64) && !p.kerns;
     if (p.simple) { drop find_inert(@p, file, f, l); }
     pass p;
@@ -276,7 +293,8 @@ func:read_layout = FaceLayout(fixed uint8[]:file, FaceSlot->:f) never fails {
     TableLookups:subs = raw table_lookups(gsub, false);
     TableLookups:moves = raw table_lookups(gpos, true);
     bool:varying = (raw has_varying_lookups(gsub, subs.layout)) || (raw has_varying_lookups(gpos, moves.layout));
-    pass FaceLayout{ face: f.id, chars: raw char_map(f.cmap), subs: move(subs), moves: move(moves), varying: varying, gdef: g, sets: raw mark_set_count(gdef, g), used: 0i64 };
+    pass FaceLayout{ face: f.id, chars: raw char_map(f.cmap), subs: move(subs), moves: move(moves), varying: varying, gdef: g, sets: raw mark_set_count(gdef, g),
+                     own_table: raw list_init::<uint8>(1i64), own: raw no_lookups(), own_tags: raw list_init::<uint32>(7i64), used: 0i64 };
 };
 
 fixed int64:MOST_LAYOUTS = 64i64;

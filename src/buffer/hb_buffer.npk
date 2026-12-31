@@ -329,6 +329,12 @@ func:flag_span = NIL(Buffer->:b, uint32:mask, int64:start, int64:stop, bool:inte
 pub func:unsafe_to_break = NIL(Buffer->:b, int64:start, int64:stop) never fails { drop flag_span(b, UNSAFE_BOTH, start, stop, true, false); pass NIL; };
 pub func:unsafe_to_break_from_out = NIL(Buffer->:b, int64:start, int64:stop) never fails { drop flag_span(b, UNSAFE_BOTH, start, stop, true, true); pass NIL; };
 
+// Between two Arabic letters that join
+pub func:safe_to_insert_tatweel = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    drop flag_span(b, is ((b.flags & SHAPE_PRODUCE_SAFE_TO_INSERT_TATWEEL) != 0u32) : GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL : UNSAFE_BOTH, start, stop, true, false);
+    pass NIL;
+};
+
 pub func:unsafe_to_concat = NIL(Buffer->:b, int64:start, int64:stop) never fails {
     if ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) != 0u32) { drop flag_span(b, GLYPH_FLAG_UNSAFE_TO_CONCAT, start, stop, false, false); }
     pass NIL;

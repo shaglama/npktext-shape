@@ -20,7 +20,7 @@ func:usage = NIL() never fails {
     drop say(STDERR, "  --direction=ltr|rtl  --script=Latn  --language=de");
     drop say(STDERR, "  --features=smcp,-liga,aalt=2,kern[3:5]=0  --variations=wght=700,wdth=87.5");
     drop say(STDERR, "  --face-index=N  --font-size=N  --cluster-level=0|1|2|3  --utf8-clusters");
-    drop say(STDERR, "  --preserve-default-ignorables  --remove-default-ignorables  --unsafe-to-concat");
+    drop say(STDERR, "  --preserve-default-ignorables  --remove-default-ignorables  --unsafe-to-concat  --safe-to-insert-tatweel");
     drop say(STDERR, "  --no-positions  --no-advances  --no-clusters  --ned  --show-flags  --show-extents");
     drop say(STDERR, "--batch: each line of the file is FONT;OPTIONS;UNICODES, and has one line in the answer");
     pass NIL;
@@ -273,6 +273,7 @@ func:take_option = NIL(Options->:o, fixed uint8[]:t) never fails {
     else if (raw is_same(name, "--no-advances")) { o.advances = false; }
     else if (raw is_same(name, "--no-clusters")) { o.clusters = false; }
     else if (raw is_same(name, "--ned")) { o.clusters = false; o.advances = false; }
+    else if (raw is_same(name, "--safe-to-insert-tatweel")) { o.flags = o.flags | SHAPE_PRODUCE_SAFE_TO_INSERT_TATWEEL; }
     else if (raw is_same(name, "--show-flags")) { o.show_flags = true; o.flags = o.flags | SHAPE_PRODUCE_UNSAFE_TO_CONCAT; }
     else if (raw is_same(name, "--show-extents")) { o.extents = true; }
     // These change nothing here: glyphs never have names, there is one shaper with one source for what a font has, and a text is one paragraph.

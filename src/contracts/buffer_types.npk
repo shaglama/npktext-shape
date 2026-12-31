@@ -18,7 +18,8 @@ pub func:is_graphemes = bool(ClusterLevel:l) pure never fails { pass ((l == Clus
 
 pub fixed uint32:GLYPH_FLAG_UNSAFE_TO_BREAK  = 1u32;        // shaping the two halves of a line broken here would give other glyphs
 pub fixed uint32:GLYPH_FLAG_UNSAFE_TO_CONCAT = 2u32;        // text that is put here, or taken away, can change the glyphs
-pub fixed uint32:GLYPH_FLAGS = 3u32;
+pub fixed uint32:GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL = 4u32;  // Arabic: the word can be made longer here
+pub fixed uint32:GLYPH_FLAGS = 7u32;
 
 #[derive(Copy)]
 pub struct:GlyphInfo = {
@@ -45,6 +46,7 @@ pub fixed uint32:SHAPE_PRESERVE_DEFAULT_IGNORABLES = 1u32;
 pub fixed uint32:SHAPE_REMOVE_DEFAULT_IGNORABLES   = 2u32;
 pub fixed uint32:SHAPE_PRODUCE_UNSAFE_TO_CONCAT    = 4u32;
 pub fixed uint32:SHAPE_NO_FAST_PATH                = 8u32;
+pub fixed uint32:SHAPE_PRODUCE_SAFE_TO_INSERT_TATWEEL = 16u32;
 
 #[derive(Copy)]
 pub struct:ShapeProps = {

@@ -247,6 +247,52 @@ def windows_31(name: str) -> list[tuple[int, int]]:
     return sorted({int(b, 16): int(a, 16) for a, b, *_ in (line.split("\t") for line in lines if line[:1] != "#")}.items())
 
 
+def arabic_forms() -> tuple[int, list[int], list[list[tuple[int, ...]]]]:
+    """For Arabic fonts without rules: the first letter of the list, for each letter the characters for its first, middle, last and lone form, and ligatures of three
+    of these, of two, and of two marks, as (first, second, third or 0, ligature)"""
+    source = (HARFBUZZ / "hb-ot-shaper-arabic-table.hh").read_text()
+    hexes = lambda text: [int(v, 16) for v in re.findall(r"0x([0-9A-F]+)u", text)]
+    forms = hexes(re.sub(r"/\*.*?\*/", "", re.search(r"shaping_table\[\]\[4\] =(.*?)\n};", source, re.S)[1]))
+    ligatures = []
+    for name in "ligature_3_table", "ligature_table", "ligature_mark_table":
+        ligatures.append([])
+        for first, those in re.findall(r"\{ 0x([0-9A-F]+)u, \{(.*?)\n  \}\}", re.search(name + r"\[\] =(.*?)\n};", source, re.S)[1], re.S):
+            for one in re.findall(r"\{ \{(.*?)\}, (.*?)\}", those):
+                a, b = hexes(one[0]), hexes(one[1])
+                ligatures[-1].append((int(first, 16), a[0], a[1] if len(a) > 1 else 0, b[0]))
+    return hexes(re.search(r"SHAPING_TABLE_FIRST\s+(\w+)", source)[1])[0], forms, ligatures
+
+
+def windows_1256() -> bytes:
+    """A `GSUB` with the lookups for fonts whose glyphs are the characters of that code page: those of `rlig`, `init`, `medi`, `fina` and `rlig` again"""
+    source = (HARFBUZZ / "hb-ot-shaper-arabic-win1256.hh").read_text().split(" * Start of Windows-1256 shaping table.")[1]
+    numbers = lambda text: [int(v) for v in re.findall(r"G\((\d+)\)", text)]
+    words = lambda *v: b"".join(n.to_bytes(2, "big") for n in v)
+
+    def pointed(head: bytes, parts: list[bytes]) -> bytes:
+        places, at = [], len(head) + 2 * len(parts)
+        for p in parts:
+            places.append(at)
+            at += len(p)
+        return head + words(*places) + b"".join(parts)
+    parts = {}
+    for name, body in re.findall(r"^OT_SUBLOOKUP_SINGLE_SUBST_FORMAT2\((\w+),(.*?)^\)", source, re.S | re.M):
+        both = numbers(body)
+        n = len(both) // 2
+        parts[name] = words(2, 6 + 2 * n, n, *both[n:], 1, n, *both[:n])
+    ligature = {name: words(int(to), 2, int(part)) for name, part, to in re.findall(r"^OT_LIGATURE\((\w+), G\((\d+)\), G\((\d+)\)\)", source, re.M)}
+    sets = {name: pointed(words(len(those)), [ligature[one] for one in those])
+            for name, body in re.findall(r"^OT_LIGATURE_SET\((\w+),(.*?)^\)", source, re.S | re.M) if (those := re.findall(r", (\w+)\)", body))}
+    for name, first, which in re.findall(r"^OT_SUBLOOKUP_LIGATURE_SUBST_FORMAT1\((\w+),\s+G\((\d+)\),\s+OT_OFFSET\(\w+, (\w+)\)", source, re.M):
+        parts[name] = words(1, 8 + len(sets[which]), 1, 8) + sets[which] + words(1, 1, int(first))
+    lookups = {name: pointed(words(1 if kind == "SINGLE" else 4, 8 if flag[:2] == "OT" else 0, len(those)), [parts[one] for one in those])
+               for name, kind, flag, body in re.findall(r"^OT_LOOKUP\((\w+), OT_LOOKUP_TYPE_SUBST_(\w+), (\w+),(.*?)^\)", source, re.S | re.M)
+               if (those := re.findall(r"OT_OFFSET\(\w+, (\w+)\)", body))}
+    order = re.findall(r"MANIFEST_LOOKUP\(OT_TAG\((.*?)\), (\w+)\)", source)
+    assert [tag.replace("'", "").replace(",", "") for tag, _ in order] == ["rlig", "init", "medi", "fina", "rlig"]
+    return words(1, 0, 0, 0, 10) + pointed(words(len(order)), [lookups[name] for _, name in order])
+
+
 # --- Writing ---------------------------------------------------------------
 
 def width(values) -> int:
@@ -369,6 +415,8 @@ def script_tables() -> str:
     pairs, blocked = languages()
     circles = vowels(scripts)
     private = [windows_31("Simplified"), windows_31("Traditional")]
+    first_form, forms, ligatures = arabic_forms()
+    page = windows_1256()
     return "\n".join(["mod:script_join_tables_u18;", "", *HEAD,
         *(f"pub fixed uint32:SCRIPT_{long.upper()} = {tag(short)}u32;" for long, short in sorted(names.items(), key=lambda n: n[1]) if short in tags), "",
         array("SCRIPT_TAGS", map(tag, tags), "ISO 15924", 32),
@@ -391,7 +439,14 @@ def script_tables() -> str:
         array("CIRCLE_CHARS", (c for _, f in circles for c in (*f, 0)[:3]), "", 32),
         *(f"pub fixed int64:{name} = {n}i64;" for name, n in (("SIMPLE_ARABIC", len(private[0])), ("OLD_ARABIC", sum(map(len, private))))),
         array("OLD_ARABIC_CHARS", (c for table in private for c, _ in table), "Characters in Arabic fonts for Windows 3.1: first those for Simplified Arabic, then those for Traditional Arabic", 16),
-        array("OLD_ARABIC_CODES", (v for table in private for _, v in table), "Where these fonts have them", 16)])
+        array("OLD_ARABIC_CODES", (v for table in private for _, v in table), "Where these fonts have them", 16),
+        f"pub fixed uint32:ARABIC_FORMS_FROM = {first_form}u32;", f"pub fixed int64:ARABIC_FORMS_COUNT = {len(forms) // 4}i64;",
+        array("ARABIC_FORMS", forms, "The characters for the first, middle, last and lone form of each letter, 0 for none", 16),
+        *(f"pub fixed int64:ARABIC_{name} = {len(l)}i64;" for name, l in zip(("TRIPLES", "PAIRS", "MARK_PAIRS"), ligatures)),
+        array("ARABIC_LIGATURES", (v for table in ligatures for l in table for v in l), "First those of three characters, then those of two, then those of two marks: the characters, the third 0 when there\n"
+              "// are two, and the ligature. In order of the first character.", 16),
+        f"pub fixed int64:WINDOWS_1256_SIZE = {len(page)}i64;",
+        array("WINDOWS_1256_LOOKUPS", page, "A `GSUB` table for Arabic fonts whose glyphs are the characters of this code page. Its lookups are for `rlig`, `init`, `medi`, `fina` and `rlig`.")])
 
 
 def main() -> None:

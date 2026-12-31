@@ -10,15 +10,18 @@ use "../src/contracts/buffer_types.npk".*;
 use "../src/contracts/arrays.npk".{filled};
 use "../src/session/shaping_state.npk".*;
 use "../src/session/scratch.npk".*;
-use "../src/sfnt/metrics_cmap.npk".{HmtxShape};
+use "../src/sfnt/metrics_cmap.npk".{HmtxShape, hmtx_shape};
 use "../src/sfnt/extents.npk".*;
 use "../src/sfnt/outlines_cff.npk".{CffFont};
 use "../src/contracts/outline_paint_sink.npk".{OutlineCmd};
 use "../src/buffer/hb_buffer.npk".*;
 use "../src/layout/gdef_common.npk".*;
-use "../src/layout/lookups.npk".{LookupInfo, PartInfo, TableLookups};
+use "../src/layout/lookups.npk".{LookupInfo, PartInfo, TableLookups, no_lookups};
+use "../src/ucd/script_join_tables_u18.npk".{SCRIPT_ARABIC, SCRIPT_SYRIAC, ARABIC_FORMS_COUNT};
 use "../src/shapers/feature_map.npk".*;
 use "../src/shapers/default_hangul_hebrew.npk".*;
+use "../src/shapers/arabic_joining.npk".*;
+use "../src/shapers/arabic_fallback.npk".*;
 use "../src/shapers/fallback.npk".*;
 use "../src/shapers/fallback_marks.npk".*;
 use "../src/shapers/plan_compiler.npk".*;
@@ -149,7 +152,7 @@ func:features_harness = int32() never fails {
     Wishes:w = raw wishes_make();
     Feature[2]:asked = [Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: raw some_word(), byte_hi: raw some_word() },
                         Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: 0u32, byte_hi: WHOLE_RUN }];
-    drop collect_wishes(@w, is (raw maybe()) : Shaper.Hangul : Shaper.Default, raw maybe(), asked[0i64...2i64]);
+    drop collect_wishes(@w, is (raw maybe()) : Shaper.Hangul : (is (raw maybe()) : Shaper.Arabic : Shaper.Default), is (raw maybe()) : SCRIPT_ARABIC : SCRIPT_SYRIAC, raw maybe(), raw maybe(), asked[0i64...2i64]);
     drop merge_wishes(@w);
     FeatureMap:m = raw map_make();
     LayoutTable:l = raw layout_table(t[0i64...SOME]);
@@ -238,6 +241,43 @@ func:text_harness = int32() never fails {
     pass 0i32;
 };
 
+func:some_around = Around() never fails {
+    pass Around{ before: [raw some_word(), raw some_word(), raw some_word(), raw some_word(), raw some_word()], before_count: raw veil_int(5i64, 0i64, 5i64),
+                 after: [raw some_word(), raw some_word(), raw some_word(), raw some_word(), raw some_word()], after_count: raw veil_int(5i64, 0i64, 5i64) };
+};
+func:joining_harness = int32() never fails {
+    Buffer:b = raw some_buffer();
+    Around:around = raw some_around();
+    drop join_letters(@b, @around);
+    uint32[8]:masks = [raw some_word(), 0u32, 0u32, 0u32, 0u32, 0u32, raw some_word(), 0u32];
+    drop mark_forms(@b, masks);
+    FeatureMap:m = raw map_make();
+    drop note_stretches(@b, @m);
+    pass 0i32;
+};
+func:stretch_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    FaceSlot:f = raw some_face();
+    GlyfWork:w = raw glyf_work();
+    int32[1]:coords = [0i32];
+    drop stretch_marks(@b, @w, t[0i64...SOME], @f, raw hmtx_shape(t[0i64...SOME], t[0i64...SOME], f.glyphs, f.units_per_em), coords[0i64...0i64], raw maybe());
+    pass 0i32;
+};
+// The largest table is less than half of the room for it. This puts any glyphs in it.
+func:own_harness = int32() never fails {
+    buffer:t = raw some_table();
+    CharMap:m = raw char_map(CmapChoice{ at: raw some_place(), kind: CmapKind.Unicode, selectors: 0i64 });
+    List<int64>:keys = raw filled(ARABIC_FORMS_COUNT, 0i64);
+    List<int64>:values = raw filled(ARABIC_FORMS_COUNT, 0i64);
+    List<uint8>:out = raw filled(8192i64, 0u8);
+    int64:at = raw write_forms(out[0i64...8192i64], raw some_place(), t[0i64...SOME], @m, raw veil_int(2i64, 0i64, 3i64), keys[0i64...ARABIC_FORMS_COUNT], values[0i64...ARABIC_FORMS_COUNT]);
+    int64:stop = raw write_ligatures(out[0i64...8192i64], raw some_place(), t[0i64...SOME], @m, raw veil_int(2i64, 0i64, 66i64), raw veil_int(2i64, 0i64, 66i64), 8i64,
+                             keys[0i64...ARABIC_FORMS_COUNT], values[0i64...ARABIC_FORMS_COUNT]);
+    if (at == stop) { pass 1i32; }
+    pass 0i32;
+};
+
 func:step_model = NIL(Buffer->:b) never fails {
     b.len = raw veil_int(9i64, 0i64, 40i64);
     b.ok = raw maybe();
@@ -261,8 +301,9 @@ func:run_harness = int32() never fails {
     int32[1]:coords = [0i32];
     TableLookups:none = TableLookups{ layout: LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 }, lookups: raw filled(1i64, NO_LOOKUP), parts: raw filled(1i64, NO_PART) };
     TableLookups:none2 = TableLookups{ layout: LayoutTable{ scripts: 0i64, features: 0i64, lookups: 0i64, variations: 0i64 }, lookups: raw filled(1i64, NO_LOOKUP), parts: raw filled(1i64, NO_PART) };
+    TableLookups:none3 = raw no_lookups();
     FaceLayout:l = FaceLayout{ face: NO_FACE, chars: raw char_map(CmapChoice{ at: raw some_place(), kind: CmapKind.Unicode, selectors: 0i64 }), subs: move(none), moves: move(none2), varying: false,
-                               gdef: Gdef{ classes: raw some_place(), carets: 0i64, mark_classes: raw some_place(), mark_sets: raw some_place(), store: raw some_place() }, sets: 0i64, used: 0i64 };
+                               gdef: Gdef{ classes: raw some_place(), carets: 0i64, mark_classes: raw some_place(), mark_sets: raw some_place(), store: raw some_place() }, sets: 0i64, own_table: raw list_init::<uint8>(1i64), own: move(none3), own_tags: raw list_init::<uint32>(1i64), used: 0i64 };
     FeatureMap:m = raw map_make();
     m.count = raw veil_int(9i64, 0i64, 640i64);
     m.subs = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
@@ -270,12 +311,13 @@ func:run_harness = int32() never fails {
     m.stages = raw filled(3i64, StageEnd{ last: raw veil_int(3i64, 0i64, 9i64), pause: is (raw maybe()) : Pause.ForgetSubstitutions : Pause.Nothing });
     uint32:script = raw some_word();
     ShapePlan:p = ShapePlan{ face: NO_FACE, dir: Direction.Ltr, script: script, language: 0u32, sub_variation: 0i64, pos_variation: 0i64, font: NO_FONT, asked: raw list_init::<Feature>(1i64), used: 0i64,
-                             how: is (raw maybe()) : Shaper.Hangul : (is (raw maybe()) : Shaper.Default : Shaper.Universal), known: true, map: move(m), kern_mask: raw some_word(), marks_placed: raw maybe(),
+                             how: is (raw maybe()) : Shaper.Hangul : (is (raw maybe()) : Shaper.Default : (is (raw maybe()) : Shaper.Arabic : Shaper.Universal)), known: true, map: move(m), kern_mask: raw some_word(), marks_placed: raw maybe(),
                              flat_marks: raw maybe(), back: raw maybe(), guess_places: raw maybe(), guess_kinds: raw maybe(), moves: raw maybe(), kerns: raw maybe(),
-                             masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], simple: false, inert: raw list_init::<int32>(1i64) };
+                             masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw list_init::<int32>(1i64) };
     ShapeProps:props = ShapeProps{ dir: is (raw maybe()) : Direction.Ltr : Direction.Rtl, script: script, language: 0u32, cluster_level: b.level, flags: b.flags };
+    Around:around = raw some_around();
     Feature[1]:asked = [Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: raw some_word(), byte_hi: raw some_word() }];
-    if ((raw shape_buffer(@a, @b, @w, @c, t[0i64...SOME], @f, coords[0i64...0i64], @l, @p, props, asked[0i64...1i64])) && (b.len == 7i64)) { pass 1i32; }
+    if ((raw shape_buffer(@a, @b, @w, @c, t[0i64...SOME], @f, coords[0i64...0i64], @l, @p, props, @around, asked[0i64...1i64])) && (b.len == 7i64)) { pass 1i32; }
     pass 0i32;
 };
 
@@ -293,7 +335,8 @@ func:fast_harness = int32() never fails {
 
 func:main = int32(cstring[]:argv) {
     if (argv.len == 2i64) {
-        exit ((raw features_harness()) + (raw hangul_harness()) + (raw kern_harness()) + (raw marks_harness()) + (raw box_harness()) + (raw text_harness()) + (raw run_harness()) + (raw fast_harness()));
+        exit ((raw features_harness()) + (raw hangul_harness()) + (raw kern_harness()) + (raw marks_harness()) + (raw box_harness()) + (raw text_harness()) + (raw run_harness()) + (raw fast_harness()) +
+              (raw joining_harness()) + (raw stretch_harness()) + (raw own_harness()));
     }
     if (argv.len < 3i64) { exit 0i32; }
     FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));

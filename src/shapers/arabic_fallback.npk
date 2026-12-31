@@ -1,0 +1,218 @@
+mod:arabic_fallback;
+
+// Arabic for fonts without rules for it that have the characters which Unicode keeps for the forms of letters and for ligatures, or whose glyphs are the
+// characters of the Windows code page 1256: a small `GSUB` table is made for them, and its lookups are applied as those of any font.
+//
+// After HarfBuzz's hb-ot-shaper-arabic-fallback.hh.
+use "../contracts/arrays.npk".{filled};
+use "../ucd/script_join_tables_u18.npk".*;
+use "../buffer/normalize.npk".{glyph_of};
+use "../layout/lookups.npk".{learn_lookups};
+use "./feature_map.npk".*;
+use "./arabic_joining.npk".{FORM_TAGS};
+
+fixed uint32:TAG_rlig = 1919707495u32;
+fixed int64:ROOM = 8192i64;                     // more than all of it can take
+
+func:put16 = NIL(uint8[]:t, int64:at, int64:v) never fails {
+    if ((at >= 0i64) && (at < t.len - 1i64)) { t[at] = ((v >> 8i64) & 255i64) =>! uint8; t[at + 1i64] = (v & 255i64) =>! uint8; }
+    pass NIL;
+};
+
+// Two lists of numbers, in the order of the first ones. What comes later goes behind its like.
+func:insert_pair = NIL(int64[]:keys, int64[]:values, int64:n, int64:key, int64:value) never fails {
+    if ((n < 0i64) || (n >= keys.len) || (n >= values.len)) { pass NIL; }
+    int64:i = n;
+    while (i > 0i64) decreases i {
+        if (keys[i - 1i64] <= key) { break; }
+        keys[i] = keys[i - 1i64];
+        values[i] = values[i - 1i64];
+        i = i - 1i64;
+    }
+    if (i >= 0i64) { keys[i] = key; values[i] = value; }
+    pass NIL;
+};
+
+// A list of the glyphs that a lookup begins with, as ranges when that is shorter. Several letters can have the same glyph, and which of them is found depends on this.
+// Says where it ends.
+func:write_coverage = int64(uint8[]:t, int64:at, fixed int64[]:glyphs) never fails {
+    int64:ranges = 0i64;
+    int64:i = 0i64;
+    while (i < glyphs.len) decreases (glyphs.len - i) {
+        if (i == 0i64) { ranges = 1i64; } else if (glyphs[i] != glyphs[i - 1i64] + 1i64) { ranges = ranges + 1i64; }
+        i = i + 1i64;
+    }
+    int64:p = at + 4i64;
+    if (glyphs.len <= ranges * 3i64) {
+        drop put16(t, at, 1i64);
+        drop put16(t, at + 2i64, glyphs.len);
+        i = 0i64;
+        while (i < glyphs.len) decreases (glyphs.len - i) { drop put16(t, p, glyphs[i]); p = p + 2i64; i = i + 1i64; }
+        pass p;
+    }
+    drop put16(t, at, 2i64);
+    drop put16(t, at + 2i64, ranges);
+    i = 0i64;
+    while (i < glyphs.len) decreases (glyphs.len - i) {
+        int64:first = i;
+        i = i + 1i64;
+        while (i < glyphs.len) decreases (glyphs.len - i) { if (glyphs[i] != glyphs[i - 1i64] + 1i64) { break; } i = i + 1i64; }
+        drop put16(t, p, glyphs[first]);
+        drop put16(t, p + 2i64, glyphs[i - 1i64]);
+        drop put16(t, p + 4i64, first);
+        p = p + 6i64;
+    }
+    pass p;
+};
+
+func:write_head = NIL(uint8[]:t, int64:at, int64:kind, int64:flag) never fails {
+    drop put16(t, at, kind);
+    drop put16(t, at + 2i64, flag);
+    drop put16(t, at + 4i64, 1i64);
+    drop put16(t, at + 6i64, 8i64);
+    pass NIL;
+};
+fixed int64:SKIPS_MARKS = 8i64;
+
+// A lookup that gives letters one of their forms: 0 first, 1 middle, 2 last, 3 lone. Says where it ends, or `at` when the font has none of them.
+pub func:write_forms = int64(uint8[]:t, int64:at, fixed uint8[]:cmap, CharMap->:m, int64:form, int64[]:letters, int64[]:forms) never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < ARABIC_FORMS_COUNT) decreases (ARABIC_FORMS_COUNT - i) {
+        int64:k = i * 4i64 + form;
+        uint32:c = is ((k >= 0i64) && (k < 716i64)) : (ARABIC_FORMS[k] => uint32) : 0u32;
+        if (c != 0u32) {
+            int64:letter = raw glyph_of(cmap, m, ARABIC_FORMS_FROM + (i =>! uint32));
+            int64:one = raw glyph_of(cmap, m, c);
+            if ((letter != 0i64) && (one != 0i64) && (letter != one) && (n < letters.len)) { drop insert_pair(letters, forms, n, letter, one); n = n + 1i64; }
+        }
+        i = i + 1i64;
+    }
+    if ((n == 0i64) || (n > letters.len) || (n > forms.len)) { pass at; }
+    drop write_head(t, at, 1i64, SKIPS_MARKS);
+    drop put16(t, at + 8i64, 2i64);
+    drop put16(t, at + 10i64, 6i64 + 2i64 * n);
+    drop put16(t, at + 12i64, n);
+    i = 0i64;
+    while (i < n) decreases (n - i) { drop put16(t, at + 14i64 + 2i64 * i, forms[i]); i = i + 1i64; }
+    pass (raw write_coverage(t, at + 14i64 + 2i64 * n, letters[0i64...n]));
+};
+
+func:part_of = uint32(int64:row, int64:k) never fails {
+    int64:i = row * 4i64 + k;
+    pass (is ((i >= 0i64) && (i < 264i64)) : (ARABIC_LIGATURES[i] => uint32) : 0u32);
+};
+
+// The ligatures that begin with the character of this row, up to row `stop`. Says where they end.
+func:write_set = int64(uint8[]:t, int64:at, fixed uint8[]:cmap, CharMap->:m, int64:row, int64:stop) never fails {
+    int64:n = 0i64;
+    int64:pass_ = 0i64;
+    int64:p = at;
+    while (pass_ < 2i64) decreases (2i64 - pass_) {             // counts them, and then writes them
+        int64:done = 0i64;
+        int64:i = row;
+        p = at + 2i64 + 2i64 * n;
+        while (i < stop) decreases (stop - i) {
+            if ((raw part_of(i, 0i64)) != (raw part_of(row, 0i64))) { break; }
+            uint32:third = raw part_of(i, 2i64);
+            int64:second_glyph = raw glyph_of(cmap, m, raw part_of(i, 1i64));
+            int64:third_glyph = is (third != 0u32) : (raw glyph_of(cmap, m, third)) : -1i64;
+            int64:ligature = raw glyph_of(cmap, m, raw part_of(i, 3i64));
+            i = i + 1i64;
+            if ((second_glyph == 0i64) || (third_glyph == 0i64) || (ligature == 0i64)) { continue; }
+            if (pass_ == 1i64) {
+                drop put16(t, at + 2i64 + 2i64 * done, p - at);
+                drop put16(t, p, ligature);
+                drop put16(t, p + 2i64, is (third != 0u32) : 3i64 : 2i64);
+                drop put16(t, p + 4i64, second_glyph);
+                p = p + 6i64;
+                if (third != 0u32) { drop put16(t, p, third_glyph); p = p + 2i64; }
+            }
+            done = done + 1i64;
+        }
+        n = done;
+        pass_ = pass_ + 1i64;
+    }
+    drop put16(t, at, n);
+    pass p;
+};
+
+// A lookup for rows `from` to `stop` of the ligatures. Says where it ends, or `at` when the font has none of them.
+pub func:write_ligatures = int64(uint8[]:t, int64:at, fixed uint8[]:cmap, CharMap->:m, int64:from, int64:stop, int64:flag, int64[]:firsts, int64[]:rows) never fails {
+    int64:n = 0i64;
+    int64:i = from;
+    while (i < stop) decreases (stop - i) {
+        if ((i == from) || ((raw part_of(i, 0i64)) != (raw part_of(i - 1i64, 0i64)))) {
+            int64:glyph = raw glyph_of(cmap, m, raw part_of(i, 0i64));
+            if ((glyph != 0i64) && (n < firsts.len)) { drop insert_pair(firsts, rows, n, glyph, i); n = n + 1i64; }
+        }
+        i = i + 1i64;
+    }
+    if ((n > firsts.len) || (n > rows.len)) { pass at; }           // never
+    int64:sub = at + 8i64;
+    int64:p = sub + 6i64 + 2i64 * n;
+    bool:some = false;
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop put16(t, sub + 6i64 + 2i64 * i, p - sub);
+        int64:end_ = raw write_set(t, p, cmap, m, rows[i], stop);
+        if (end_ > p + 2i64) { some = true; }
+        p = end_;
+        i = i + 1i64;
+    }
+    if (!some) { pass at; }
+    drop write_head(t, at, 4i64, flag);
+    drop put16(t, sub, 1i64);
+    drop put16(t, sub + 2i64, p - sub);
+    drop put16(t, sub + 4i64, n);
+    pass (raw write_coverage(t, p, firsts[0i64...n]));
+};
+
+// Which form each of the first four lookups is for, by its place in FORM_TAGS
+fixed int64[4]:FORM_ORDER = [6i64, 4i64, 1i64, 0i64];
+fixed int64:HEAD = 26i64;               // of the table, with room for seven lookups
+
+// Writes lookup `which`: the forms, then ligatures of three characters, of two, and of marks.
+func:write_lookup = int64(uint8[]:t, int64:at, fixed uint8[]:cmap, CharMap->:m, int64:which) never fails {
+    List<int64>:keys = raw filled(ARABIC_FORMS_COUNT, 0i64);
+    List<int64>:values = raw filled(ARABIC_FORMS_COUNT, 0i64);
+    if (which < 4i64) { pass (raw write_forms(t, at, cmap, m, which, keys[0i64...ARABIC_FORMS_COUNT], values[0i64...ARABIC_FORMS_COUNT])); }
+    int64:from = is (which == 4i64) : 0i64 : (is (which == 5i64) : ARABIC_TRIPLES : (ARABIC_TRIPLES + ARABIC_PAIRS));
+    int64:count = is (which == 4i64) : ARABIC_TRIPLES : (is (which == 5i64) : ARABIC_PAIRS : ARABIC_MARK_PAIRS);
+    pass (raw write_ligatures(t, at, cmap, m, from, from + count, is (which == 6i64) : 0i64 : SKIPS_MARKS, keys[0i64...ARABIC_FORMS_COUNT], values[0i64...ARABIC_FORMS_COUNT]));
+};
+
+func:looks_like_1256 = bool(fixed uint8[]:cmap, CharMap->:m) never fails {
+    pass (((raw glyph_of(cmap, m, 1575u32)) == 199i64) && ((raw glyph_of(cmap, m, 1604u32)) == 225i64) && ((raw glyph_of(cmap, m, 1609u32)) == 236i64) &&
+          ((raw glyph_of(cmap, m, 1610u32)) == 237i64) && ((raw glyph_of(cmap, m, 1618u32)) == 250i64));
+};
+
+// Makes the rules for a font without its own: a table, what is known of its lookups, and the tag of the feature that each of them is for.
+pub func:make_own_rules = NIL(List<uint8>->:table, TableLookups->:lookups, List<uint32>->:tags, fixed uint8[]:cmap, CharMap->:m) never fails {
+    <-table = raw filled(ROOM, 0u8);
+    drop put16((<-table)[0i64...ROOM], 0i64, 1i64);
+    drop put16((<-table)[0i64...ROOM], 8i64, 10i64);            // where the lookups are. There are no scripts and no features
+    int64:at = HEAD;
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        int64:stop = raw write_lookup((<-table)[0i64...ROOM], at, cmap, m, i);
+        if (stop > at) {
+            drop put16((<-table)[0i64...ROOM], 12i64 + 2i64 * tags.count, at - 10i64);
+            drop list_push(tags, is (i < 4i64) : FORM_TAGS[FORM_ORDER[i & 3i64]] : TAG_rlig);
+            at = stop;
+        }
+        i = i + 1i64;
+    }
+    drop put16((<-table)[0i64...ROOM], 10i64, tags.count);
+    if ((tags.count == 0i64) && (raw looks_like_1256(cmap, m))) {
+        i = 0i64;
+        while (i < WINDOWS_1256_SIZE) decreases (WINDOWS_1256_SIZE - i) { (<-table)[i] = WINDOWS_1256_LOOKUPS[i]; i = i + 1i64; }
+        i = 0i64;
+        while (i < 5i64) decreases (5i64 - i) {
+            drop list_push(tags, is ((i == 0i64) || (i == 4i64)) : TAG_rlig : FORM_TAGS[FORM_ORDER[(i - 1i64) & 3i64]]);
+            i = i + 1i64;
+        }
+    }
+    drop learn_lookups(lookups, (<-table)[0i64...ROOM], false);
+    pass NIL;
+};

@@ -22,6 +22,7 @@ use "./feature_map.npk".*;
 use "./fallback.npk".*;
 use "./fallback_marks.npk".*;
 use "./default_hangul_hebrew.npk".*;
+use "./arabic_joining.npk".{join_letters, mark_forms, note_stretches, stretch_marks};
 use "./plan_compiler.npk".*;
 
 // --- Characters ------------------------------------------------------------
@@ -277,11 +278,6 @@ func:forget_substitutions = NIL(Buffer->:b) never fails {
     pass NIL;
 };
 
-func:between_stages = NIL(Buffer->:b, Pause:p) never fails {
-    if (p == Pause.ForgetSubstitutions) { drop forget_substitutions(b); }
-    pass NIL;
-};
-
 func:use_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, LookupUse:u) never fails {
     a.mask = u.mask;
     a.auto_zwnj = (u.flags & SEES_ZWNJ) == 0u32;
@@ -292,16 +288,36 @@ func:use_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef
     pass NIL;
 };
 
-func:replace_glyphs_by_plan = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, FeatureMap->:m) never fails {
+// The lookups that were made for a font without rules of its own. Answers that are kept for its tables don't hold for this one.
+func:use_own_rules = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, List<LookupUse>->:uses) never fails {
+    if (uses.count == 0i64) { pass NIL; }
+    drop begin_memo(a, NO_FACE);
+    int64:i = 0i64;
+    while ((i < uses.count) && b.ok) decreases (uses.count - i) {
+        drop use_lookup(a, b, l.own_table[0i64...l.own_table.count], gdef, coords, @l.own, (<-uses)[i]);
+        i = i + 1i64;
+    }
+    drop begin_memo(a, l.face);
+    pass NIL;
+};
+
+func:between_stages = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p, Pause:what) never fails {
+    if (what == Pause.ForgetSubstitutions) { drop forget_substitutions(b); }
+    if (what == Pause.Stretch) { drop note_stretches(b, @p.map); }
+    if (what == Pause.ArabicFallback) { drop use_own_rules(a, b, gdef, coords, l, @p.own); }
+    pass NIL;
+};
+
+func:replace_glyphs_by_plan = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p) never fails {
     a.positioning = false;
     int64:i = 0i64;
     int64:k = 0i64;
-    while (k < m.stages.count) decreases (m.stages.count - k) {
-        while ((i < m.stages[k].last) && (i < m.subs.count) && b.ok) decreases (m.subs.count - i) {
-            drop use_lookup(a, b, gsub, gdef, coords, @l.subs, m.subs[i]);
+    while (k < p.map.stages.count) decreases (p.map.stages.count - k) {
+        while ((i < p.map.stages[k].last) && (i < p.map.subs.count) && b.ok) decreases (p.map.subs.count - i) {
+            drop use_lookup(a, b, gsub, gdef, coords, @l.subs, p.map.subs[i]);
             i = i + 1i64;
         }
-        drop between_stages(b, m.stages[k].pause);
+        drop between_stages(a, b, gdef, coords, l, p, p.map.stages[k].pause);
         k = k + 1i64;
     }
     pass NIL;
@@ -350,7 +366,8 @@ func:hide_ignorables = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m) never fa
 
 // All glyphs of a cluster say the same about breaks, and nothing is left of the masks.
 func:finish_flags = NIL(Buffer->:b) never fails {
-    uint32:kept = is ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) != 0u32) : GLYPH_FLAGS : GLYPH_FLAG_UNSAFE_TO_BREAK;
+    uint32:kept = GLYPH_FLAG_UNSAFE_TO_BREAK | (is ((b.flags & SHAPE_PRODUCE_UNSAFE_TO_CONCAT) != 0u32) : GLYPH_FLAG_UNSAFE_TO_CONCAT : 0u32);
+    bool:tatweel = (b.flags & SHAPE_PRODUCE_SAFE_TO_INSERT_TATWEEL) != 0u32;
     int64:i = 0i64;
     while (i < b.len) decreases (b.len - i) {
         uint32:cluster = (raw info_at(b, i)).cluster_byte_off;
@@ -362,7 +379,11 @@ func:finish_flags = NIL(Buffer->:b) never fails {
             all = all | g.mask_flags;
             stop = stop + 1i64;
         }
-        while (i < stop) decreases (stop - i) { GlyphInfo:g = raw info_at(b, i); g.mask_flags = all & kept; drop put_info(b, i, g); i = i + 1i64; }
+        // A place for a tatweel is none for a break, and where something else is in the way of a break, no tatweel fits.
+        if (tatweel && ((all & (GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL | GLYPH_FLAG_UNSAFE_TO_BREAK)) == GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL)) {
+            all = (kept & UNSAFE_BOTH) | GLYPH_FLAG_SAFE_TO_INSERT_TATWEEL;
+        } else { all = all & kept; }
+        while (i < stop) decreases (stop - i) { GlyphInfo:g = raw info_at(b, i); g.mask_flags = all; drop put_info(b, i, g); i = i + 1i64; }
     }
     pass NIL;
 };
@@ -370,7 +391,7 @@ func:finish_flags = NIL(Buffer->:b) never fails {
 // --- All of it -------------------------------------------------------------
 
 // The buffer has characters, and gets glyphs. False when the font wanted more work or glyphs than allowed: then what comes after `GSUB` had no lookups.
-pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p, ShapeProps:props,
+pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p, ShapeProps:props, Around->:around,
                              fixed Feature[]:asked) never fails {
     fixed uint8[]:cmap = raw table_in(file, f.t.cmap);
     fixed uint8[]:gdef = raw table_in(file, f.t.gdef);
@@ -389,13 +410,14 @@ pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, f
     drop normalize(b, cmap, @l.chars, p.how, p.marks_placed);
     if ((b.scratch & HAS_FRACTION_SLASH) != 0u32) { drop mark_fractions(b, @p.map, a.leftwards); }
     if (p.how == Shaper.Hangul) { drop hangul_masks(b, @p.map); }
+    if (p.how == Shaper.Arabic) { drop join_letters(b, around); drop mark_forms(b, p.masks); }
     drop mark_ranges(b, @p.map, asked);
     if (p.guess_places) { drop find_places(b); }
     drop take_glyphs(b);
     drop begin_kinds(a, b, gdef);
     drop note_glyphs(a, b);
     if (p.guess_kinds) { drop guess_kinds(b); }
-    drop replace_glyphs_by_plan(a, b, raw table_in(file, f.t.gsub), gdef, coords, l, @p.map);
+    drop replace_glyphs_by_plan(a, b, raw table_in(file, f.t.gsub), gdef, coords, l, p);
     bool:fine = b.ok;
     b.ok = true;
     b.have_output = false;
@@ -419,6 +441,7 @@ pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, f
     if (p.guess_places) { drop place_marks(b, w, c, file, f, h, coords, a.leftwards, asked_left, back); }
     if (a.leftwards) { drop reverse(b); }
     drop hide_ignorables(b, cmap, @l.chars);
+    if (p.how == Shaper.Arabic) { drop stretch_marks(b, w, file, f, h, coords, a.leftwards); }
     drop finish_flags(b);
     pass (fine && b.ok);
 };
@@ -494,9 +517,10 @@ pub func:shape = ShapeOutcome(ShapeSession->:s, FontId:font, fixed uint8[]:parag
         }
     }
     drop read_run(@s.texts[0i64].b, paragraph_utf8, run_byte_lo, run_byte_hi);
+    Around:around = raw read_around(paragraph_utf8, run_byte_lo, run_byte_hi);
     // The parts of the session that this needs have nothing in common.
     bool:fine = raw shape_buffer(@s.texts[0i64].a, @s.texts[0i64].b, @s.texts[0i64].w, @s.texts[0i64].c, s.files[n][0i64...s.files[n].len], @f,
-                                 s.fonts[k].coords[0i64...s.fonts[k].coords.count], @s.layouts[l], @s.plans[p], props, features);
+                                 s.fonts[k].coords[0i64...s.fonts[k].coords.count], @s.layouts[l], @s.plans[p], props, @around, features);
     pass ShapeOutcome{ glyph_count: s.texts[0i64].b.len, flags: (is (fine) : 0u32 : SHAPE_BUDGET_EXHAUSTED) | (is (s.plans[p].known) : 0u32 : SHAPE_NO_SHAPER_FOR_SCRIPT) };
 };
 

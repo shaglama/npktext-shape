@@ -1,0 +1,300 @@
+mod:arabic_joining;
+
+// Arabic and Syriac: which form each letter takes from those beside it, also from the last ones before the run and the first ones behind it, and the
+// Syriac abbreviation mark, which is as long as the word that it is above. What letters do is the same for all scripts whose letters join.
+//
+// After HarfBuzz's hb-ot-shaper-arabic.cc.
+use "../session/shape_session.npk".{FaceSlot};
+use "../session/scratch.npk".{GlyfWork};
+use "../sfnt/metrics_cmap.npk".{HmtxShape};
+use "../sfnt/outlines_glyf.npk".{varied_advance};
+use "../ucd/ucd_lookup.npk".*;
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "./feature_map.npk".*;
+
+fixed uint32:TAG_stch = 1937007464u32;
+fixed uint32:TAG_ccmp = 1667460464u32;
+fixed uint32:TAG_locl = 1819239276u32;
+fixed uint32:TAG_rlig = 1919707495u32;
+fixed uint32:TAG_calt = 1667329140u32;
+fixed uint32:TAG_liga = 1818847073u32;
+fixed uint32:TAG_clig = 1668049255u32;
+fixed uint32:TAG_mset = 1836279156u32;
+// The features for the forms: isol, fina, fin2, fin3, medi, med2, init. The second and third ones are Syriac's.
+pub fixed int64:FORMS = 7i64;
+pub fixed uint32[7]:FORM_TAGS = [ 1769172844u32, 1718185569u32, 1718185522u32, 1718185523u32, 1835361385u32, 1835361330u32, 1768843636u32 ];
+fixed int64:NO_FORM = 7i64;
+fixed int64:STRETCH_ONCE = 8i64;                // pieces of a mark that stretches, in the same place as the forms
+fixed int64:STRETCH_AGAIN = 9i64;
+
+func:is_syriac_form = bool(int64:i) pure never fails { pass ((i == 2i64) || (i == 3i64) || (i == 5i64)); };
+
+// `arabic`: the script is Arabic itself, for which there is help when the font has no rules. `rclt`: the font has that feature.
+pub func:arabic_wishes = NIL(Wishes->:w, bool:arabic, bool:rclt) never fails {
+    drop enable(w, TAG_stch, 0u32);
+    drop end_stage(w, Pause.Stretch);
+    drop enable(w, TAG_ccmp, SEES_ZWJ);
+    drop enable(w, TAG_locl, SEES_ZWJ);
+    drop end_stage(w, Pause.Nothing);
+    int64:i = 0i64;
+    while (i < FORMS) decreases (FORMS - i) {
+        drop offer(w, FORM_TAGS[i], SEES_ZWJ | (is (arabic && !(raw is_syriac_form(i))) : HAS_FALLBACK : 0u32));
+        drop end_stage(w, Pause.Nothing);
+        i = i + 1i64;
+    }
+    drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_rlig, SEES_ZWJ | HAS_FALLBACK);
+    if (arabic) { drop end_stage(w, Pause.ArabicFallback); }
+    drop enable(w, TAG_calt, SEES_ZWJ);
+    if (!rclt) { drop end_stage(w, Pause.Nothing); }
+    drop enable(w, TAG_liga, SEES_ZWJ);
+    drop enable(w, TAG_clig, SEES_ZWJ);
+    drop enable(w, TAG_mset, SEES_ZWJ);
+    pass NIL;
+};
+
+// The masks for the forms, in their order, for a plan
+pub func:form_masks = uint32[8](FeatureMap->:m) never fails {
+    pass [raw one_mask(m, FORM_TAGS[0i64]), raw one_mask(m, FORM_TAGS[1i64]), raw one_mask(m, FORM_TAGS[2i64]), raw one_mask(m, FORM_TAGS[3i64]), raw one_mask(m, FORM_TAGS[4i64]),
+          raw one_mask(m, FORM_TAGS[5i64]), raw one_mask(m, FORM_TAGS[6i64]), 0u32];
+};
+// Whether the font has none of the forms, and the text gets those of `arabic_fallback.npk`
+pub func:lacks_forms = bool(FeatureMap->:m) never fails {
+    int64:i = 0i64;
+    while (i < FORMS) decreases (FORMS - i) {
+        if (!(raw is_syriac_form(i))) {
+            FeatureUse:u = raw use_of(m, FORM_TAGS[i]);
+            if ((u.tag == 0u32) || (u.sub >= 0i64) || (u.pos >= 0i64)) { pass false; }
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// --- Joining ---------------------------------------------------------------
+
+// For each state and way to join (JOINS_*): what becomes of the letter before, what this one is for now, and the next state. The states are what was before:
+// 0 nothing that joins, 1 a letter that joins to the right alone or a lone alaph, 2 a lone letter that would join, 3 one in its last form that would join, 4 an alaph
+// in its last form, 5 an alaph in one of its other last forms, 6 a dalath or a rish.
+fixed uint8[126]:STATES = [
+    7u8, 7u8, 0u8, 7u8, 0u8, 2u8, 7u8, 0u8, 1u8, 7u8, 0u8, 2u8, 7u8, 0u8, 1u8, 7u8, 0u8, 6u8,
+    7u8, 7u8, 0u8, 7u8, 0u8, 2u8, 7u8, 0u8, 1u8, 7u8, 0u8, 2u8, 7u8, 2u8, 5u8, 7u8, 0u8, 6u8,
+    7u8, 7u8, 0u8, 7u8, 0u8, 2u8, 6u8, 1u8, 1u8, 6u8, 1u8, 3u8, 6u8, 1u8, 4u8, 6u8, 1u8, 6u8,
+    7u8, 7u8, 0u8, 7u8, 0u8, 2u8, 4u8, 1u8, 1u8, 4u8, 1u8, 3u8, 4u8, 1u8, 4u8, 4u8, 1u8, 6u8,
+    7u8, 7u8, 0u8, 7u8, 0u8, 2u8, 5u8, 0u8, 1u8, 5u8, 0u8, 2u8, 5u8, 2u8, 5u8, 5u8, 0u8, 6u8,
+    7u8, 7u8, 0u8, 7u8, 0u8, 2u8, 0u8, 0u8, 1u8, 0u8, 0u8, 2u8, 0u8, 2u8, 5u8, 0u8, 0u8, 6u8,
+    7u8, 7u8, 0u8, 7u8, 0u8, 2u8, 7u8, 0u8, 1u8, 7u8, 0u8, 2u8, 7u8, 3u8, 5u8, 7u8, 0u8, 6u8 ];
+
+#[derive(Copy)]
+struct:Step = { int64:before; int64:now; int64:next; };
+func:step = Step(int64:state, int64:joining) never fails {
+    int64:i = (state * 6i64 + joining) * 3i64;
+    if ((i < 0i64) || (i > 123i64)) { pass Step{ before: NO_FORM, now: NO_FORM, next: 0i64 }; }          // never
+    pass Step{ before: STATES[i] => int64, now: STATES[i + 1i64] => int64, next: STATES[i + 2i64] => int64 };
+};
+func:can_change = bool(int64:state) pure never fails { pass ((state >= 2i64) && (state <= 5i64)); };         // the letter before
+
+func:joins_of = int64(uint32:c) never fails { pass (raw props_joining(raw char_props(c))); };
+// The way of the first letter in a list of characters that isn't seen through
+func:first_joins = int64(fixed uint32[]:characters) never fails {
+    int64:i = 0i64;
+    while (i < characters.len) decreases (characters.len - i) {
+        int64:joining = raw joins_of(characters[i]);
+        if (joining != JOINS_T) { pass joining; }
+        i = i + 1i64;
+    }
+    pass JOINS_T;
+};
+
+func:form_of = int64(GlyphInfo:g) pure never fails { pass ((g.var2 >> 24u32) => int64); };
+func:put_form = NIL(Buffer->:b, int64:i, int64:form) never fails {
+    GlyphInfo:g = raw info_at(b, i);
+    g.var2 = (g.var2 & 16777215u32) | (((form & 255i64) << 24i64) =>! uint32);
+    drop put_info(b, i, g);
+    pass NIL;
+};
+
+// Every character gets the number of its form, in the uppermost byte of `var2`.
+pub func:join_letters = NIL(Buffer->:b, Around->:around) never fails {
+    int64:state = 0i64;
+    int64:before = raw first_joins(around.before[0i64...(is ((around.before_count >= 0i64) && (around.before_count <= 5i64)) : around.before_count : 0i64)]);
+    if (before != JOINS_T) { state = (raw step(state, before)).next; }
+    int64:last = -1i64;                                 // the last letter that isn't seen through
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:joining = raw joins_of((raw info_at(b, i)).glyph_id);
+        if (joining == JOINS_T) { drop put_form(b, i, NO_FORM); i = i + 1i64; continue; }
+        Step:s = raw step(state, joining);
+        if ((s.before != NO_FORM) && (last >= 0i64)) {
+            drop put_form(b, last, s.before);
+            drop safe_to_insert_tatweel(b, last, i + 1i64);
+        }
+        else if (last < 0i64) { if (joining >= JOINS_R) { drop unsafe_to_concat(b, 0i64, i + 1i64); } }
+        else if ((joining >= JOINS_R) || (raw can_change(state))) { drop unsafe_to_concat(b, last, i + 1i64); }
+        drop put_form(b, i, s.now);
+        last = i;
+        state = s.next;
+        i = i + 1i64;
+    }
+    int64:after = raw first_joins(around.after[0i64...(is ((around.after_count >= 0i64) && (around.after_count <= 5i64)) : around.after_count : 0i64)]);
+    if ((after != JOINS_T) && (last >= 0i64)) {
+        Step:s = raw step(state, after);
+        if (s.before != NO_FORM) {
+            drop put_form(b, last, s.before);
+            drop safe_to_insert_tatweel(b, last, b.len);
+        }
+        else if (raw can_change(state)) { drop unsafe_to_concat(b, last, b.len); }
+    }
+    pass NIL;
+};
+
+// Turns on the feature for the form of each character.
+pub func:mark_forms = NIL(Buffer->:b, uint32[8]:masks) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        int64:form = raw form_of(g);
+        if (form < NO_FORM) { g.mask_flags = g.mask_flags | masks[form]; drop put_info(b, i, g); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Marks that stretch ----------------------------------------------------
+
+// The lookups of `stch` have taken such marks apart. Every second piece may be repeated.
+pub func:note_stretches = NIL(Buffer->:b, FeatureMap->:m) never fails {
+    if ((raw one_mask(m, TAG_stch)) == 0u32) { pass NIL; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        if ((g.var1 & MULTIPLIED) != 0u32) {
+            drop put_form(b, i, is (((raw lig_part(g)) & 1i64) != 0i64) : STRETCH_AGAIN : STRETCH_ONCE);
+            b.scratch = b.scratch | HAS_STRETCH;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:is_piece = bool(Buffer->:b, int64:i) never fails {
+    int64:form = raw form_of(raw info_at(b, i));
+    pass ((i >= 0i64) && ((form == STRETCH_ONCE) || (form == STRETCH_AGAIN)));
+};
+// What a mark can be above: letters, marks, digits and symbols
+func:is_word = bool(Buffer->:b, int64:i) never fails {
+    GlyphInfo:g = raw info_at(b, i);
+    if ((i < 0i64) || (raw is_piece(b, i))) { pass false; }
+    int64:c = raw unicode_category(g);
+    pass ((raw ignorable(g)) || (c == GC_CN) || (c == GC_CO) || (c == GC_LM) || (c == GC_LO) || (c == GC_MC) || (c == GC_ME) || (c == GC_MN) || (c == GC_ND) || (c == GC_NL) || (c == GC_NO) ||
+          (c == GC_SC) || (c == GC_SK) || (c == GC_SM) || (c == GC_SO));
+};
+
+func:cut = int64(int64:v) pure never fails { pass (is (v > 2147483647i64) : 2147483647i64 : (is (v < -2147483648i64) : -2147483648i64 : v)); };
+func:width_of = int64(Buffer->:b, int64:i, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords) never fails {
+    pass (raw cut(raw varied_advance(w, file, f, m, coords, (raw info_at(b, i)).glyph_id => int64)));
+};
+
+// Pieces from `start` to `stop`, above the word from `word` to `start`: how many copies those that repeat get besides themselves, how far the copies overlap, and
+// what is left of the word on both sides.
+#[derive(Copy)]
+struct:Stretch = { int64:word; int64:start; int64:repeating; int64:copies; int64:overlap; int64:rest; };
+fixed int64:MOST_PIECES = 256i64;
+
+func:measure = Stretch(Buffer->:b, int64:stop, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords) never fails {
+    int64:once = 0i64;
+    int64:again = 0i64;
+    int64:pieces = 0i64;
+    int64:repeating = 0i64;
+    int64:i = stop;
+    while (i > 0i64) decreases i {
+        if (!(raw is_piece(b, i - 1i64))) { break; }
+        i = i - 1i64;
+        int64:width = raw width_of(b, i, w, file, f, m, coords);
+        pieces = pieces + 1i64;
+        if ((raw form_of(raw info_at(b, i))) == STRETCH_AGAIN) { again = raw cut(again + width); repeating = repeating + 1i64; } else { once = raw cut(once + width); }
+    }
+    Stretch:s = Stretch{ word: i, start: i, repeating: repeating, copies: 0i64, overlap: 0i64, rest: 0i64 };
+    int64:all = 0i64;
+    while (s.word > 0i64) decreases s.word {
+        if (!(raw is_word(b, s.word - 1i64))) { break; }
+        s.word = s.word - 1i64;
+        all = raw cut(all + ((raw pos_at(b, s.word)).x_advance => int64));
+    }
+    int64:left = all - once;
+    s.rest = raw cut(left);
+    int64:missing = left - again;               // what those that repeat don't fill
+    if ((missing > 0i64) && (again > 0i64)) { s.copies = left / again - 1i64; missing = left % again; }
+    if (missing <= 0i64) { s.rest = raw cut(-missing); }
+    else if (repeating > 0i64) {                // one more, and all a bit closer together
+        s.copies = s.copies + 1i64;
+        int64:excess = again - missing;
+        if (excess > 0i64) {
+            s.rest = 0i64;
+            if ((repeating < MOST_PIECES) && (s.copies > 0i64)) { s.overlap = raw cut(excess / (s.copies * repeating)); }           // of more pieces there are no copies
+        }
+    }
+    int64:most = is ((repeating > 0i64) && (pieces < MOST_PIECES)) : ((MOST_PIECES - pieces) / repeating) : 0i64;
+    if (s.copies > most) { s.copies = most; }
+    pass s;
+};
+
+// Glyph and place `from` go to `to`.
+func:move_glyph = NIL(Buffer->:b, int64:from, int64:to) never fails { drop put_info(b, to, raw info_at(b, from)); drop put_pos(b, to, raw pos_at(b, from)); pass NIL; };
+
+// Writes the pieces and their copies, the last one before `to`, and says where the first one is.
+func:lay_pieces = int64(Buffer->:b, Stretch:s, int64:stop, int64:to, bool:leftwards, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords) never fails {
+    int64:j = to;
+    int64:x = is (leftwards) : (s.rest / 2i64) : (-(s.rest / 2i64));
+    int64:k = stop;
+    while (k > s.start) decreases (k - s.start) {
+        k = k - 1i64;
+        int64:width = raw width_of(b, k, w, file, f, m, coords);
+        GlyphInfo:g = raw info_at(b, k);
+        GlyphPos:p = raw pos_at(b, k);
+        p.x_advance = 0i32;
+        int64:left = is ((raw form_of(g)) == STRETCH_AGAIN) : (s.copies + 1i64) : 1i64;
+        bool:first = true;
+        while (left > 0i64) decreases left {
+            int64:closer = is (first) : 0i64 : s.overlap;
+            if (leftwards) { x = raw cut((raw cut(x - width)) + closer); }
+            p.x_offset = x =>! int32;
+            j = j - 1i64;
+            drop put_info(b, j, g);
+            drop put_pos(b, j, p);
+            if (!leftwards) { x = raw cut((raw cut(x + width)) - closer); }
+            first = false;
+            left = left - 1i64;
+        }
+    }
+    pass j;
+};
+
+// Makes those marks as long as their words, after all else has its place.
+pub func:stretch_marks = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, bool:leftwards) never fails {
+    if ((b.scratch & HAS_STRETCH) == 0u32) { pass NIL; }
+    if (!leftwards) { drop reverse(b); }
+    int64:more = 0i64;
+    int64:i = b.len;
+    while (i > 0i64) decreases i {
+        if (!(raw is_piece(b, i - 1i64))) { i = i - 1i64; continue; }
+        Stretch:s = raw measure(b, i, w, file, f, m, coords);
+        more = more + s.copies * s.repeating;
+        i = is (s.start < i) : s.start : (i - 1i64);
+    }
+    if (raw ensure(b, b.len + more)) {
+        int64:j = b.len + more;
+        i = b.len;
+        while (i > 0i64) decreases i {
+            if (!(raw is_piece(b, i - 1i64))) { i = i - 1i64; j = j - 1i64; drop move_glyph(b, i, j); continue; }
+            Stretch:s = raw measure(b, i, w, file, f, m, coords);
+            drop unsafe_to_break(b, s.word, i);
+            j = raw lay_pieces(b, s, i, j, leftwards, w, file, f, m, coords);
+            i = is (s.start < i) : s.start : (i - 1i64);
+        }
+        b.len = b.len + more;
+    }
+    if (!leftwards) { drop reverse(b); }
+    pass NIL;
+};

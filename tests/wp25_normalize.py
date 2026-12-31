@@ -15,7 +15,7 @@ from reference import Reference, fonts, with_table
 from wp18_tables import joined, pointers, usable
 import numpy as np
 
-SHAPERS = 0, 1, 2, 4, 5, 6, 7, 8, 9             # the numbers of normalize.npk. Arabic marks have an order of their own, which WP-27 brings
+SHAPERS = range(10)             # the numbers of normalize.npk
 program = Program(Path(__file__).with_suffix(".npk"))
 
 POOLS = [

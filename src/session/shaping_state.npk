@@ -56,6 +56,9 @@ pub struct:FaceLayout = {
     bool:varying;               // single lookups depend on the coordinates of a font
     Gdef:gdef;
     int64:sets;                 // of marks
+    List<uint8>:own_table;      // a small `GSUB` that this library makes for a font without rules for Arabic, empty until it is needed
+    TableLookups:own;           // its lookups
+    List<uint32>:own_tags;      // and the features that they are for
     int64:used;                 // when, by a clock that counts calls
 };
 
@@ -173,6 +176,8 @@ pub struct:ShapePlan = {
     bool:moves;                 // `GPOS` is used
     bool:kerns;                 // the table `kern` is
     uint32[8]:masks;            // of the shaper
+    List<LookupUse>:own;        // lookups of the rules that were made for a font without rules for Arabic
+
     bool:simple;                // text can take the fast path
     List<int32>:inert;          // the glyphs of the characters from U+0020 to U+007E that no lookup of the plan can begin with, -1 for the others. Always ASCII_COUNT
 };

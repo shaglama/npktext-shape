@@ -568,7 +568,8 @@ hbx_shape (hb_font_t *font, const uint32_t *in, unsigned words, uint32_t *out, u
     hb_buffer_set_segment_properties (b, &props);
     hb_buffer_set_cluster_level (b, (hb_buffer_cluster_level_t) in[6]);
     hb_buffer_set_flags (b, (hb_buffer_flags_t) ((in[7] & 1 ? HB_BUFFER_FLAG_PRESERVE_DEFAULT_IGNORABLES : 0) | (in[7] & 2 ? HB_BUFFER_FLAG_REMOVE_DEFAULT_IGNORABLES : 0)
-                                               | (in[7] & 4 ? HB_BUFFER_FLAG_PRODUCE_UNSAFE_TO_CONCAT : 0)));
+                                               | (in[7] & 4 ? HB_BUFFER_FLAG_PRODUCE_UNSAFE_TO_CONCAT : 0)
+                                               | (in[7] & 16 ? HB_BUFFER_FLAG_PRODUCE_SAFE_TO_INSERT_TATWEEL : 0)));
     unsigned count = in[8];
     const hb_feature_t *features = (const hb_feature_t *) (in + 10);
     const char *text = (const char *) (in + 10 + 4 * count);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WP-26: whole runs of text (AT-SHP-18). Random runs in the scripts that a font has go through HarfBuzz's hb_shape and through this library: with
+"""WP-26 and later: whole runs of text (AT-SHP-18, AT-SHP-19). Random runs in the scripts that a font has go through HarfBuzz's hb_shape and through this library: with
 features turned on and off, for all of the run or a part, languages, both directions, all cluster levels and flags, and at positions of variable fonts. Glyphs, clusters,
 flags, advances and offsets have to be the same."""
 
@@ -11,7 +11,7 @@ import random
 import re
 import struct
 import sys
-from unicodedata import category
+from unicodedata import category, decomposition
 
 from suite import Program
 from reference import Reference, fonts, library, tag, with_table
@@ -26,12 +26,14 @@ unicode = ctypes.c_void_p(library.hb_unicode_funcs_get_default())
 library.hb_unicode_script.restype = ctypes.c_uint32
 
 # Scripts with a shaper of their own, which later work packages bring
-OTHERS = {"Arab", "Syrc", "Thai", "Laoo", "Khmr", "Mymr", *"Beng Deva Gujr Guru Knda Mlym Orya Taml Telu".split()}
+OTHERS = {"Thai", "Laoo", "Khmr", "Mymr", *"Beng Deva Gujr Guru Knda Mlym Orya Taml Telu".split()}
 APPLE = {b"morx", b"mort", b"kerx", b"trak", b"feat", b"ankr", b"lcar"}         # tables for layout that this library doesn't read
 SPECIAL = [0x200C, 0x200D, 0x34F, 0xFE00, 0xFE0F, 0xAD, 0x2044, 0x301, 0x308, 0x323, 0x20, 0xA0, 0x2003, 0x2009, 0x202F, 0x2011, 0x25CC, 0x28, 0x29, 0xAB, 0x3C, 0x5D, 0x7B,
            0x1F468, 0x1F469, 0x1F3FB, 0x1F3FF, 0x2764, 0x1F1E9, 0x1F1EA, 0xE0067, 0xE007F, 0x302E, 0x302F, 0x1100, 0x1161, 0x11A8, 0xA960, 0xD7B0, 0xD7CB, 0xFF9E]
 WORDS = ("office fjord affluent Tj AV To WAVE f f i ffi ffl fi 1/2 31/64 123 -> => != === www <!-- /* */ :: |> <=> *** 0xFF ... ,, -- --> (a) [b] {c} e\u0301 A\u030A o\u0323\u0302 "
-         "\u05E9\u05B8\u05C1\u05DC\u05D5\u05B9\u05DD \u05D1\u05BC\u05B0 \u05E9\u05BC\u05C2 \u05D9\u05B4 \uD55C\uAE00 \uC548\uB155 \u1112\u1161\u11AB \uAC00\u11A8 \u1100\u1161\u302E").split(" ")
+         "\u05E9\u05B8\u05C1\u05DC\u05D5\u05B9\u05DD \u05D1\u05BC\u05B0 \u05E9\u05BC\u05C2 \u05D9\u05B4 \uD55C\uAE00 \uC548\uB155 \u1112\u1161\u11AB \uAC00\u11A8 \u1100\u1161\u302E "
+         "\u0627\u0644\u0633\u0644\u0627\u0645 \u0639\u0644\u064A\u0643\u0645 \u0644\u0644\u0647 \u0644\u0645\u062D \u0644\u0645\u062C \u0628\u0651\u064E\u0628 \u0634\u0651\u0650\u0670 \u0644\u0622 \u06CC\u06C1 "
+         "\u0628\u0640\u0640\u0628 \u0647\u200D \u0623\u064F\u0655\u0654 \u0628\u0650\u0655\u0654\u064B \u0670\u06DC \u070F\u0710\u0712\u0713\u0715\u0710 \u0715\u0710 \u0710\u0710 \u072B\u0720\u0721\u0710 \u0601\u0661\u0662").split(" ")
 
 
 def by_script(font: Reference) -> dict[str, list[int]]:
@@ -60,8 +62,8 @@ def run(chance: random.Random, have: dict[str, list[int]], script: str, language
         a, b = sorted((chance.randrange(hi + 2), chance.randrange(hi + 2)))
         asked += [chance.choice(features), chance.choice((0, 0, 1, 1, 1, 2, 3)), *((0, 0xFFFFFFFF) if whole else (a, b))]
     whole = b"".join(data)
-    leftwards = chance.random() < (0.9 if script == "Hebr" else 0.15)
-    return [len(whole), lo, hi, leftwards, tag(script), chance.choice(languages), chance.choice((0, 0, 1, 1, 2, 3)), chance.choice((0, 0, 0, 4, 4, 1, 2, 6)), len(asked) // 4, 0, *asked,
+    leftwards = chance.random() < (0.9 if script in ("Hebr", "Arab", "Syrc") else 0.15)
+    return [len(whole), lo, hi, leftwards, tag(script), chance.choice(languages), chance.choice((0, 0, 1, 1, 2, 3)), chance.choice((0, 0, 0, 4, 4, 1, 2, 6, 16, 20)), len(asked) // 4, 0, *asked,
             *np.frombuffer(whole + bytes(-len(whole) % 4), np.uint32).tolist()]
 
 
@@ -134,19 +136,37 @@ def made_font(name: str, data: bytes) -> bytes:
     """With rules at random for the few glyphs that its characters have, for features with well-known names"""
     chance = random.Random(name)
     axes = int.from_bytes(data[tables(data)[b"fvar"][0] + 8:][:2], "big")
-    letters = chance.choice(("abcdef", "abcdef", "a\u05D0\u05D1\u05D2\u05B0\u05BC", "\u1100\u1161\u11A8\uAC00b\u302E", "\u10D0\u10D1ab\u2010-", "\u03B1\u03B9\u0430\u0438\u0308\u0345"))
+    letters = chance.choice(("abcdef", "abcdef", "a\u05D0\u05D1\u05D2\u05B0\u05BC", "\u1100\u1161\u11A8\uAC00b\u302E", "\u10D0\u10D1ab\u2010-", "\u03B1\u03B9\u0430\u0438\u0308\u0345", "\u0628\u0627\u0644\u064E\u0651\u0640", "\u0710\u0712\u0715\u070F\u0730\u0716",
+                            "\u0712\u070F\u0711\u0640\u0715\u0728"))
     characters = sorted((ord(c), 1 + i) for i, c in enumerate(letters + "12\u0301\u0323 \u2044\u05D0"))
     groups = [(c, c, g) for i, (c, g) in enumerate(characters) if not i or characters[i - 1][0] != c]
     cmap = joined(struct.pack(">4HI", 0, 1, 3, 10, 0), [(8, 4, struct.pack(">2H3I", 12, 0, 16 + 12 * len(groups), 0, len(groups)) + b"".join(struct.pack(">3I", *g) for g in groups))])
     data = with_table(with_table(data, b"cmap", cmap), b"GDEF", made_gdef(chance, FEW, axes))
     if chance.random() < 0.1:
         data = with_table(data, b"zzzz", b"", (b"GDEF",))
-    for table, usual, mine in (b"GSUB", b"liga calt ccmp locl rlig clig rclt ss01 salt frac numr dnom rand ltra ltrm rtla rtlm aalt vert ljmo vjmo tjmo", False), \
+    for table, usual, mine in (b"GSUB", b"liga calt ccmp locl rlig clig rclt ss01 salt frac numr dnom rand ltra ltrm rtla rtlm aalt vert ljmo vjmo tjmo stch stch isol fina fin2 fin3 medi med2 init mset", False), \
                               (b"GPOS", b"kern kern mark mkmk dist abvm blwm ss01 cpsp", True):
         maker = Maker(name, mine)
         if chance.random() < 0.9:
             data = with_table(data, table, made_layout(chance, FEW, axes, [maker.lookup(i) for i in range(maker.count)], tuple(usual.split())))
     return data
+
+
+def old_arabic(name: str, data: bytes) -> bytes:
+    """A font without rules, with characters that Unicode has for the forms of Arabic letters and for ligatures; or whose glyphs are the characters of the code page 1256"""
+    chance = random.Random(name)
+    data = with_table(data, b"zzzz", b"", (b"GSUB", b"GPOS", b"GDEF", b"kern"))
+    without, same = chance.choice((0, 0.01, 0.1)), chance.choice((0.01, 0.03, 0.1))
+    letters = [c for c in (*range(0x621, 0x6D4), *range(0x20, 0x40), *range(0xFB50, 0xFE00), *range(0xFE70, 0xFF00), 0xF201, 0xF211, 0xF2EE) if chance.random() >= without]
+    formed = {int(decomposition(chr(c)).split()[1], 16) for c in (*range(0xFB50, 0xFBFF), *range(0xFE80, 0xFEF5)) if decomposition(chr(c))}
+    letters.sort(key=lambda c: c not in formed if chance.random() < 0.97 else True)
+    glyphs = {c: 10 + (chance.randrange(60) if chance.random() < same else i) for i, c in enumerate(letters)}
+    if chance.random() < 0.3:
+        glyphs = {ord(bytes([c]).decode("cp1256")): c for c in range(0x20, 0x100)}
+        glyphs |= {c: chance.randrange(1, 255) for c in list(glyphs)[:200] if c < 0x600 and chance.random() < 0.1}
+    data = with_table(data, b"cmap", joined(struct.pack(">4HI", 0, 1, 3, 10, 0), [
+        (8, 4, struct.pack(">2H3I", 12, 0, 16 + 12 * len(glyphs), 0, len(glyphs)) + b"".join(struct.pack(">3I", c, c, g) for c, g in sorted(glyphs.items())))]))
+    return with_table(data, b"maxp", struct.pack(">IH", 0x00005000, 65535))
 
 
 def damaged(name: str, data: bytes, count: int) -> int:
@@ -194,18 +214,18 @@ if __name__ == "__main__":
     pinned, tests, _ = fonts()
     whole = {n: f for n, f in (pinned | tests).items() if usable(n, f)}
     base = next(f for n, f in tests.items() if usable(n, f) and {b"fvar", b"glyf"} <= set(tables(f)) and len(f) < 9000)
-    made = {f"made {i}": made_font(f"made {i}", base) for i in range(1500)}
+    made = {f"made {i}": made_font(f"made {i}", base) for i in range(1500)} | {f"old Arabic {i}": old_arabic(f"old Arabic {i}", base) for i in range(100)}
     with ProcessPoolExecutor(8) as jobs:
         rows = list(jobs.map(compare, whole | made, (whole | made).values(), [2000 if n in pinned else 400 for n in whole] + [200] * len(made)))
-        small = {n: f for n, f in (whole | made).items() if len(f) < 60_000 and (n not in made or int(n[5:]) < 300)}
+        small = {n: f for n, f in (whole | made).items() if len(f) < 60_000 and (n not in made or int(n.split()[-1]) < 300)}
         errors = sum(jobs.map(damaged, small, small.values(), [60] * len(small), chunksize=9))
     here, room, one = "wp26_shape.", "hb_buffer.ensure=ensure_model", "metrics_cmap.cmap_glyph=glyph_model"
     wide, box = "outlines_glyf.varied_advance=advance_model", "extents.glyph_box=box_model"
     for harness, models in {
             "features": (), "hangul": (room, one), "kern": (room,), "marks": (room, one, wide, box), "box": ("outlines_glyf.load_glyph=load_model", "outlines_cff.cff_outline=drawn_model"), "text": (room,),
             "run": (room, one, wide, "normalize.normalize=normal_model", "default_hangul_hebrew.prepare_hangul=hangul_model", "lookups.apply_lookup=lookup_model", "fallback.kern_run=kern_model",
-                    "gpos_engine.finish_offsets=offsets_model", "fallback_marks.place_marks=place_model"), "fast": (room, one, wide)}.items():
+                    "gpos_engine.finish_offsets=offsets_model", "fallback_marks.place_marks=place_model"), "fast": (room, one, wide), "joining": (room,), "stretch": (room, wide), "own": (room, one)}.items():
         program.prove(f"{harness}_harness", domains="interval", models=tuple(m.replace("=", f"={here}") for m in models))
     places, runs, glyphs, apart = sum(rows)
-    print(f"AT-SHP-18 PASS: {runs:,} runs with {glyphs:,} glyphs are shaped as by HarfBuzz, with {len(rows)} fonts, {len(made)} of them made, at {places} positions; "
+    print(f"AT-SHP-18, AT-SHP-19 PASS: {runs:,} runs with {glyphs:,} glyphs are shaped as by HarfBuzz, with {len(rows)} fonts, {len(made)} of them made, at {places} positions; "
           f"{apart} places are a few units beside its. {errors:,} damaged fonts")

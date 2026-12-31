@@ -5,5 +5,5 @@ Apple's layout tables	table morx mort kerx trak
 Apple's state machine for kerning	table kern-programs
 pixel sizes	--font-ptem|--font-ppem
 synthetic slant and weight	--font-slant|--font-bold
-an option that the tool doesn't have	--safe-to-insert-tatweel|--bot|--eot|--not-found-variation-selector-glyph
+an option that the tool doesn't have	--bot|--eot|--not-found-variation-selector-glyph
 mirrored or uneven sizes	--font-size[= ](-|\d+[ ,]\d)

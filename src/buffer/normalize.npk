@@ -275,6 +275,40 @@ func:order_hebrew = NIL(Buffer->:b, int64:start, int64:stop) never fails {
     pass NIL;
 };
 
+// Arabic marks that change the letter, like the hamza: they stay next to it (Unicode Technical Report 53).
+func:belongs_to_letter = bool(uint32:c) pure never fails {
+    pass ((c == 1620u32) || (c == 1621u32) || (c == 1624u32) || (c == 1756u32) || (c == 1763u32) || (c == 1767u32) || (c == 1768u32) || (c == 2250u32) || (c == 2251u32) ||
+          (c == 2253u32) || (c == 2254u32) || (c == 2255u32) || (c == 2259u32) || (c == 2291u32));
+};
+func:order_arabic = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    int64:front = start;
+    int64:i = start;
+    int64:class = 220i64;
+    while ((class <= 230i64) && (i < stop)) decreases (240i64 - class) {
+        while (i < stop) decreases (stop - i) { if ((raw sort_class(raw info_at(b, i))) >= class) { break; } i = i + 1i64; }
+        int64:j = i;
+        while (j < stop) decreases (stop - j) {
+            GlyphInfo:g = raw info_at(b, j);
+            if (((raw sort_class(g)) != class) || !(raw belongs_to_letter(g.glyph_id))) { break; }
+            j = j + 1i64;
+        }
+        if (j > i) {
+            drop merge_clusters(b, front, j);
+            // Each goes before all others, with a class that keeps the marks in order for what comes next, and that `fallback_marks.npk` understands.
+            while (i < j) decreases (j - i) {
+                GlyphInfo:g = raw info_at(b, i);
+                int64:k = i;
+                while (k > front) decreases k { drop put_info(b, k, raw info_at(b, k - 1i64)); k = k - 1i64; }
+                drop put_info(b, front, raw with_class(g, is (class == 220i64) : 25i64 : 26i64));
+                front = front + 1i64;
+                i = i + 1i64;
+            }
+        }
+        class = class + 10i64;
+    }
+    pass NIL;
+};
+
 func:order = NIL(Buffer->:b, Shaper:how) never fails {
     int64:i = 0i64;
     while (i < b.len) decreases (b.len - i) {
@@ -284,6 +318,7 @@ func:order = NIL(Buffer->:b, Shaper:how) never fails {
             if (stop - i <= MOST_MARKS) {
                 drop sort_marks(b, i, stop);
                 if (how == Shaper.Hebrew) { drop order_hebrew(b, i, stop); }
+                if (how == Shaper.Arabic) { drop order_arabic(b, i, stop); }
             }
             i = stop;
         }
