@@ -53,7 +53,7 @@ pub fixed uint32:SHAPE_NO_DOTTED_CIRCLES           = 32u32;     // for marks wit
 pub struct:ShapeProps = {
     Direction:dir;
     uint32:script;              // the ISO 15924 tag, which the caller's itemizer decides
-    uint32:language;            // the tag of an OpenType language system, or 0
+    uint32[3]:languages;        // tags of OpenType language systems, of which the first that the font has counts, and 0. `language_tags` gives them for "zh-Hant-HK"
     ClusterLevel:cluster_level;
     uint32:flags;
 };
@@ -61,7 +61,6 @@ pub struct:ShapeProps = {
 // For ShapeOutcome.flags
 pub fixed uint32:SHAPE_FAST_PATH            = 1u32;
 pub fixed uint32:SHAPE_BUDGET_EXHAUSTED     = 2u32;
-pub fixed uint32:SHAPE_NO_SHAPER_FOR_SCRIPT = 4u32;
 
 #[derive(Copy)]
 pub struct:ShapeOutcome = { int64:glyph_count; uint32:flags; };

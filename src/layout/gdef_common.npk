@@ -136,11 +136,11 @@ pub func:choose_script = ScriptChoice(fixed uint8[]:t, LayoutTable:l, uint32[3]:
 };
 
 // The features of a script for a language, or those for any other: the place of a LangSys table
-pub func:choose_language = int64(fixed uint8[]:t, int64:script, uint32:language) never fails {
+pub func:choose_language = int64(fixed uint8[]:t, int64:script, uint32[3]:languages) never fails {
     if (script <= 0i64) { pass 0i64; }
-    uint32[2]:tags = [language, TAG_dflt];
+    uint32[4]:tags = [languages[0i64], languages[1i64], languages[2i64], TAG_dflt];
     int64:i = 0i64;
-    while (i < 2i64) decreases (2i64 - i) {
+    while (i < 4i64) decreases (4i64 - i) {
         if (tags[i] != 0u32) {
             int64:k = raw find_tag(t, script + 4i64, raw u16_at(t, script + 2i64), tags[i]);
             if (k >= 0i64) { pass (raw part16(t, script, script + 8i64 + k * 6i64)); }

@@ -127,15 +127,83 @@ pub func:script_tags = uint32[3](uint32:script) never fails {
     pass [new + 1u32, new, plain];
 };
 
-// The tags of a language, given as BCP 47 ("de", "zh-Hant"): only what stands before the first '-' counts. The best is the first. Writes them when there is
-// room for all, and says how many there are.
-pub func:language_tags = int64(fixed uint8[]:code, uint32[]:out) never fails {
+// A name of a language as it is compared: in small letters, with '-' between its parts
+func:name_byte = uint8(fixed uint8[]:code, int64:i) never fails {
+    if ((i < 0i64) || (i >= code.len)) { pass 0u8; }
+    uint8:b = code[i];
+    if (b == 95u8) { pass 45u8; }
+    pass (is ((b >= 65u8) && (b <= 90u8)) : (b | 32u8) : b);
+};
+func:is_there_name = bool(fixed uint8[]:code, int64:i, int64:at, int64:n) never fails {
+    if ((i + n > code.len) || (at + n > LANGUAGE_NAMES_SIZE) || (at < 0i64)) { pass false; }
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { if ((raw name_byte(code, i + k)) != LANGUAGE_NAMES[at + k]) { pass false; } k = k + 1i64; }
+    pass true;
+};
+func:has_part = bool(fixed uint8[]:code, int64:from, int64:at, int64:n) never fails {
+    int64:i = from;
+    while (i + n <= code.len) decreases (code.len - i) {
+        if (raw is_there_name(code, i, at, n)) {
+            uint8:next = raw name_byte(code, i + n);
+            if (((next < 48u8) || (next > 57u8)) && ((next < 97u8) || (next > 122u8))) { pass true; }
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+// The tags of a language with a script, a region or a variant that has its own ("zh-Hant-HK"), like language_tags. `whole`: nothing was cut off. 0 when it is as good as the language alone.
+func:special_tags = int64(fixed uint8[]:code, int64:dash, bool:whole, uint32[]:out) never fails {
+    int64:i = 0i64;
+    while (i < LANGUAGE_RULES) decreases (LANGUAGE_RULES - i) {
+        int64:how = LANGUAGE_RULE_NAMES[i * 4i64] => int64;
+        int64:at = LANGUAGE_RULE_NAMES[i * 4i64 + 1i64] => int64;
+        int64:n = LANGUAGE_RULE_NAMES[i * 4i64 + 2i64] => int64;
+        bool:hit = false;
+        if (how == 0i64) { hit = (code.len >= 7i64) && (raw has_part(code, dash, at, n)); }
+        else if (raw is_there_name(code, 0i64, at, n)) {
+            if (how == 1i64) { hit = (code.len == n) || ((raw name_byte(code, n)) == 45u8); }
+            else if (how == 2i64) { hit = raw has_part(code, 0i64, at + n, LANGUAGE_RULE_NAMES[i * 4i64 + 3i64] => int64); }
+            else { hit = whole && (code.len == n); }
+        }
+        if (hit) {
+            uint32:second = LANGUAGE_RULE_TAGS[i * 2i64 + 1i64];
+            int64:found = is (second != 0u32) : 2i64 : 1i64;
+            if (found <= out.len) { out[0i64] = LANGUAGE_RULE_TAGS[i * 2i64]; if (found == 2i64) { out[1i64] = second; } }
+            pass found;
+        }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// The tags of a language, given as BCP 47 ("de", "zh-Hant-HK"), the best first. Writes them when there is room for all, and says how many there are.
+pub func:language_tags = int64(fixed uint8[]:name, uint32[]:out) never fails {
+    int64:stop = 0i64;                      // before a part of one letter: what follows isn't about the language
+    while (stop < name.len) decreases (name.len - stop) {
+        if (((raw name_byte(name, stop)) == 45u8) && (stop + 2i64 < name.len)) { if ((raw name_byte(name, stop + 2i64)) == 45u8) { break; } }
+        stop = stop + 1i64;
+    }
+    int64:dash = 0i64;
+    while (dash < stop) decreases (stop - dash) { if ((raw name_byte(name, dash)) == 45u8) { break; } dash = dash + 1i64; }
+    int64:from = 0i64;
+    if (dash < stop) {
+        int64:found = raw special_tags(name[0i64...stop], dash, stop == name.len, out);
+        if (found > 0i64) { pass found; }
+        int64:after = dash + 1i64;
+        while (after < stop) decreases (stop - after) { if ((raw name_byte(name, after)) == 45u8) { break; } after = after + 1i64; }
+        uint8:first = raw name_byte(name, dash + 1i64);
+        if ((after - dash == 4i64) && (stop >= 6i64) && (first >= 97u8)) { from = dash + 1i64; }          // "zh-yue" is Cantonese
+    }
+    pass (raw plain_language_tags(name[from...stop], out));
+};
+
+// Only what stands before the first '-' counts.
+func:plain_language_tags = int64(fixed uint8[]:code, uint32[]:out) never fails {
     uint32:key = 0u32;
     int64:n = 0i64;
     while (n < code.len) decreases (code.len - n) {
-        uint8:b = code[n];
-        if (b == 45u8) { break; }
-        uint8:small = b | 32u8;
+        uint8:small = raw name_byte(code, n);
+        if (small == 45u8) { break; }
         if ((n == 3i64) || (small < 97u8) || (small > 122u8)) { pass 0i64; }
         key = (key << 8u32) | (small => uint32);
         n = n + 1i64;

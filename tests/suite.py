@@ -129,12 +129,15 @@ class Program:
 #   A rule with text before or after it whose input doesn't fit leaves no flag that text put here can change the glyphs. The next rule sets it all the same
 #   when there are more than four, and so do rules without text around them.
 #   Characters above U+FFFF lose their upper bits in the search for their place in Mac Roman, and find those of others.
+#   The Universal Shaping Engine passes over characters that aren't drawn before the first syllable. They keep in the place for its number what lookups before have
+#   left there, which decides whether later ones see past them.
 HARFBUZZ_ERRORS = [
     ("hb-ot-cmap-table.hh", "      unsigned c = unicode_to_macroman (codepoint);", "      unsigned c = codepoint > 0xFFFFu ? 0 : unicode_to_macroman (codepoint);"),
     ("hb-ot-layout-gsubgpos.hh", "  if (!(match_input (c,\n\t\t     inputCount, input,\n\t\t     lookup_context.funcs.match[1], lookup_context.match_data[1],\n"
      "\t\t     &match_end) && (end_index = match_end)\n",
      "  if (!((match_input (c,\n\t\t     inputCount, input,\n\t\t     lookup_context.funcs.match[1], lookup_context.match_data[1],\n"
      "\t\t     &match_end) ? (end_index = match_end) : (end_index = hb_max (match_end, end_index), 0u))\n"),
+    ("hb-ot-shaper-use.cc", "  find_syllables_use (buffer);\n", "  for (unsigned int i = 0; i < buffer->len; i++) buffer->info[i].syllable() = 0;\n  find_syllables_use (buffer);\n"),
 ]
 
 

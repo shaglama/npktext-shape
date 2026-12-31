@@ -235,6 +235,28 @@ def languages() -> tuple[list[tuple[int, int]], list[int]]:
     return sorted(pairs, key=lambda p: p[0]), sorted(number(m) for m in re.findall(tag, table("ot_languages3_blocked")))
 
 
+def language_rules() -> list[tuple[int, str, str, list[int]]]:
+    """Languages with a script, a region or a variant that have tags of their own, in the order in which they are tried (hb-ot-tag-table.hh): how to look, two texts, and tags.
+    0: the first text is a part of the name behind the first one, 1: the name begins with it, and a part ends there, 2: the name begins with it, and has the second one
+    as a part, 3: it is the name"""
+    source = (HARFBUZZ / "hb-ot-tag-table.hh").read_text()
+    body = source[source.index("\nhb_ot_tags_from_complex_language"):]
+    out, letter = [], ""
+    for case, test, tags in re.findall(r"case '(.)':|if \((.*?)\)\s*\{(.*?)return true;", body[:body.index("\n}\n")], re.S):
+        if case:
+            letter = case
+            continue
+        texts = re.findall(r'"(.*?)"', test)
+        found = [int.from_bytes("".join(m).encode(), "big") for m in re.findall(r"HB_TAG\('(.)','(.)','(.)','(.)'\)", tags)]
+        how = 3 if "strcmp" in test else 2 if "strncmp" in test else 1 if "lang_matches" in test else 0
+        if not texts:           # the length of the name, around the first ones
+            test = re.search(r'subtag_matches \(p, limit, "(.*?)"', tags)[1]
+            texts, how = [test], 0
+        out.append((how, texts[0] if how == 0 else letter + texts[0], texts[1] if how == 2 else "", found))
+    assert len(out) == body.count("return true;") and all(1 <= len(t) <= 2 for *_, t in out)
+    return out
+
+
 def vowels(scripts: dict[int, str]) -> list[tuple[str, tuple[int, ...]]]:
     """Vowels that look like another one, which a dotted circle keeps apart. A row whose beginning is a row itself says nothing."""
     found = [tuple(int(c, 16) for c in cells[0].split()) for cells in rows(HARFBUZZ / "ms-use/IndicShapingInvalidCluster.txt")]
@@ -413,7 +435,11 @@ def script_tables() -> str:
     kinds = {0 | positions()["END"] << 8: 0}
     indic_values = {c: kinds.setdefault(v, len(kinds)) for c, v in sorted(indic.items())}
     pairs, blocked = languages()
-    circles = vowels(scripts)
+    circles, rules = vowels(scripts), language_rules()
+    pool, places = "", []
+    for how, first, second, _ in rules:
+        places += [how, len(pool), len(first), len(second)]
+        pool += first + second
     private = [windows_31("Simplified"), windows_31("Traditional")]
     first_form, forms, ligatures = arabic_forms()
     page = windows_1256()
@@ -434,6 +460,10 @@ def script_tables() -> str:
         array("LANGUAGE_TAGS", (p[1] for p in pairs), "OpenType", 32),
         f"pub fixed int64:LANGUAGES_BLOCKED = {len(blocked)}i64;",
         array("LANGUAGE_BLOCKED", blocked, "Codes whose capitals are the tag of another language", 32),
+        f"pub fixed int64:LANGUAGE_RULES = {len(rules)}i64;", f"pub fixed int64:LANGUAGE_NAMES_SIZE = {len(pool)}i64;",
+        array("LANGUAGE_NAMES", pool.encode(), "Parts of names like zh-hant-hk, one behind the other"),
+        array("LANGUAGE_RULE_NAMES", places, "For each rule: how to look for its name, where it is in LANGUAGE_NAMES, how long it is, and how long a second one behind it is", 16),
+        array("LANGUAGE_RULE_TAGS", (v for *_, t in rules for v in (*t, 0)[:2]), "One or two for each rule", 32),
         f"pub fixed int64:CIRCLES = {len(circles)}i64;",
         array("CIRCLE_SCRIPT", (tag(names[s]) for s, _ in circles), "Vowels that look like another one: script and two or three characters", 32),
         array("CIRCLE_CHARS", (c for _, f in circles for c in (*f, 0)[:3]), "", 32),

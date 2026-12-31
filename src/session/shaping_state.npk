@@ -176,14 +176,14 @@ pub struct:ShapePlan = {
     FaceId:face;
     Direction:dir;
     uint32:script;
-    uint32:language;
+    uint32[3]:languages;
     int64:sub_variation;        // which features hold at the coordinates of the font, in `GSUB` and `GPOS`
     int64:pos_variation;
     FontId:font;                // when single lookups depend on its coordinates, else NO_FONT
     List<Feature>:asked;        // whether each is for the whole run counts, not where it begins and ends
     int64:used;
     Shaper:how;
-    bool:known;                 // false when the script would need another shaper
+    bool:ruled;                 // `GSUB` has rules for the script
     FeatureMap:map;
     uint32:kern_mask;
     bool:marks_placed;          // by `GPOS`

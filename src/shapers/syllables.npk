@@ -36,6 +36,20 @@ pub func:move_info = NIL(Buffer->:b, int64:from, int64:to) never fails {
     pass NIL;
 };
 
+// Several vowel signs to the left were in the order in which they are spoken; each keeps its marks behind it. `signs` are
+// their categories.
+pub func:turn_signs = NIL(Buffer->:b, int64:first, int64:last, int64:signs) never fails {
+    if (first >= last) { pass NIL; }
+    drop reverse_range(b, first, last + 1i64);
+    int64:i = first;
+    int64:j = first;
+    while (j <= last) decreases (last + 1i64 - j) {
+        if (raw in_set(raw category_at(b, j), signs)) { drop reverse_range(b, i, j + 1i64); i = j + 1i64; }
+        j = j + 1i64;
+    }
+    pass NIL;
+};
+
 // --- Syllables -------------------------------------------------------------
 
 // Each glyph has the kind of its syllable and, above that, a number from 1 to 15 that is another one for the next syllable.

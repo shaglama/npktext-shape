@@ -1,0 +1,305 @@
+mod:southeast_asia;
+
+// Khmer, Myanmar, and Thai and Lao. The first two work by syllables, of which each has its own machine. Thai and Lao are written in the order in which they are drawn,
+// but for one vowel sign, whose upper half goes before the marks above the letter; and old Thai fonts have marks in other places as characters of their own.
+//
+// After HarfBuzz's hb-ot-shaper-khmer.cc, hb-ot-shaper-myanmar.cc and hb-ot-shaper-thai.cc.
+use "../ucd/ucd_lookup.npk".*;
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "../buffer/normalize.npk".{glyph_of};
+use "./feature_map.npk".*;
+use "./syllables.npk".*;
+
+fixed uint32:TAG_locl = 1819239276u32;
+fixed uint32:TAG_ccmp = 1667460464u32;
+fixed uint32:TAG_rphf = 1919969382u32;
+fixed uint32:TAG_pref = 1886545254u32;
+fixed uint32:TAG_blwf = 1651275622u32;
+fixed uint32:TAG_abvf = 1633842790u32;
+fixed uint32:TAG_pstf = 1886614630u32;
+fixed uint32:TAG_cfar = 1667654002u32;
+fixed uint32:TAG_pres = 1886545267u32;
+fixed uint32:TAG_abvs = 1633842803u32;
+fixed uint32:TAG_blws = 1651275635u32;
+fixed uint32:TAG_psts = 1886614643u32;
+fixed uint32:TAG_clig = 1668049255u32;
+fixed uint32:TAG_liga = 1818847073u32;
+
+// The categories of the characters, which Khmer and Myanmar share with the scripts of India
+pub func:note_categories = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop put_category(b, i, (raw indic_kind((raw info_at(b, i)).glyph_id)).category => int64); i = i + 1i64; }
+    pass NIL;
+};
+
+// --- Khmer -----------------------------------------------------------------
+
+pub func:khmer_wishes = NIL(Wishes->:w) never fails {
+    drop end_stage(w, Pause.KhmerSyllables);
+    drop end_stage(w, Pause.KhmerOrder);
+    drop enable(w, TAG_locl, PER_SYLLABLE);
+    drop enable(w, TAG_ccmp, PER_SYLLABLE);
+    drop offer(w, TAG_pref, SEES_JOINERS | PER_SYLLABLE);
+    drop offer(w, TAG_blwf, SEES_JOINERS | PER_SYLLABLE);
+    drop offer(w, TAG_abvf, SEES_JOINERS | PER_SYLLABLE);
+    drop offer(w, TAG_pstf, SEES_JOINERS | PER_SYLLABLE);
+    drop offer(w, TAG_cfar, SEES_JOINERS | PER_SYLLABLE);
+    drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_pres, SEES_JOINERS);
+    drop enable(w, TAG_abvs, SEES_JOINERS);
+    drop enable(w, TAG_blws, SEES_JOINERS);
+    drop enable(w, TAG_psts, SEES_JOINERS);
+    pass NIL;
+};
+pub func:khmer_last_wishes = NIL(Wishes->:w) never fails {
+    drop enable(w, TAG_clig, 0u32);
+    drop wish(w, TAG_liga, ON_EVERYWHERE, 0i64);
+    pass NIL;
+};
+
+fixed int64:PREF = 0i64;
+fixed int64:BEHIND = 1i64;                      // blwf, abvf and pstf together
+fixed int64:CFAR = 2i64;
+pub func:khmer_masks = uint32[8](FeatureMap->:m) never fails {
+    pass [raw one_mask(m, TAG_pref), (raw one_mask(m, TAG_blwf)) | (raw one_mask(m, TAG_abvf)) | (raw one_mask(m, TAG_pstf)), raw one_mask(m, TAG_cfar), 0u32, 0u32, 0u32, 0u32, 0u32];
+};
+
+func:order_khmer_syllable = NIL(Buffer->:b, uint32[8]:masks, int64:start, int64:stop) never fails {
+    int64:i = start + 1i64;
+    while (i < stop) decreases (stop - i) { drop turn_on(b, i, masks[BEHIND]); i = i + 1i64; }
+    int64:coengs = 0i64;                // the sign that puts the next consonant below, of which two count
+    i = start + 1i64;
+    while (i < stop) decreases (stop - i) {
+        int64:category = raw category_at(b, i);
+        if ((category == (OT_H => int64)) && (coengs < 2i64) && (i + 1i64 < stop)) {
+            coengs = coengs + 1i64;
+            if ((raw category_at(b, i + 1i64)) == (OT_RA => int64)) {               // a `ro` below goes to the beginning
+                drop turn_on(b, i, masks[PREF]);
+                drop turn_on(b, i + 1i64, masks[PREF]);
+                drop merge_clusters(b, start, i + 2i64);
+                drop move_info(b, i, start);
+                drop move_info(b, i + 1i64, start + 1i64);
+                if (masks[CFAR] != 0u32) {
+                    int64:j = i + 2i64;
+                    while (j < stop) decreases (stop - j) { drop turn_on(b, j, masks[CFAR]); j = j + 1i64; }
+                }
+                coengs = 2i64;
+            }
+        }
+        else if (category == (OT_VPRE => int64)) {              // a vowel sign to the left
+            drop merge_clusters(b, start, i + 1i64);
+            drop move_info(b, i, start);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:order_khmer = bool(Buffer->:b, uint32[8]:masks, int64:circle) never fails {
+    bool:new = raw insert_circles(b, circle, KHMER_BROKEN_CLUSTER, OT_DOTTEDCIRCLE => int64, 0i64, -1i64);
+    int64:start = 0i64;
+    while (start < b.len) decreases (b.len - start) {
+        int64:stop = raw next_piece(b, start);
+        if ((raw syllable_kind(raw info_at(b, start))) < KHMER_NON_KHMER_CLUSTER) { drop order_khmer_syllable(b, masks, start, stop); }
+        start = stop;
+    }
+    pass new;
+};
+
+// --- Myanmar ---------------------------------------------------------------
+
+pub func:myanmar_wishes = NIL(Wishes->:w) never fails {
+    drop end_stage(w, Pause.MyanmarSyllables);
+    drop enable(w, TAG_locl, PER_SYLLABLE);
+    drop enable(w, TAG_ccmp, PER_SYLLABLE);
+    drop end_stage(w, Pause.MyanmarOrder);
+    drop enable(w, TAG_rphf, SEES_ZWJ | PER_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_pref, SEES_ZWJ | PER_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_blwf, SEES_ZWJ | PER_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_pstf, SEES_ZWJ | PER_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_pres, SEES_ZWJ);
+    drop enable(w, TAG_abvs, SEES_ZWJ);
+    drop enable(w, TAG_blws, SEES_ZWJ);
+    drop enable(w, TAG_psts, SEES_ZWJ);
+    pass NIL;
+};
+
+fixed int64:CONSONANTS = 297990i64;             // C, IV, GB, DOTTEDCIRCLE, RA, CS, as bits of OT_*
+
+func:is_kind = bool(Buffer->:b, int64:i, uint8:category) never fails { pass ((raw category_at(b, i)) == (category => int64)); };
+
+// Where each character of a syllable goes, and then all in that order. What changes places becomes one cluster with what it passes.
+func:order_myanmar_syllable = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    // The syllable may begin with a `nga` that goes above the main consonant.
+    bool:reph = (start + 3i64 <= stop) && (raw is_kind(b, start, OT_RA)) && (raw is_kind(b, start + 1i64, OT_AS)) && (raw is_kind(b, start + 2i64, OT_H));
+    int64:rest = is (reph) : (start + 3i64) : start;
+    int64:main = start;
+    int64:i = rest;
+    while (i < stop) decreases (stop - i) { if (raw is_one(raw info_at(b, i), CONSONANTS)) { main = i; break; } i = i + 1i64; }
+    i = start;
+    while (i < rest) decreases (rest - i) { drop put_place(b, i, POS_AFTER_MAIN); i = i + 1i64; }
+    while (i < main) decreases (main - i) { drop put_place(b, i, POS_PRE_C); i = i + 1i64; }
+    if (i < stop) { drop put_place(b, i, POS_BASE_C); i = i + 1i64; }
+    int64:place = POS_AFTER_MAIN;
+    while (i < stop) decreases (stop - i) {
+        int64:to = place;
+        if (raw is_kind(b, i, OT_MR)) { to = POS_PRE_C; }
+        else if (raw is_kind(b, i, OT_VPRE)) { to = POS_PRE_M; }
+        else if (raw is_kind(b, i, OT_VS)) { to = raw place_in(b, i - 1i64); }
+        else if (raw is_kind(b, i, OT_VBLW)) { if (place == POS_AFTER_MAIN) { place = POS_BELOW_C; to = place; } }
+        else if (place == POS_BELOW_C) { if (raw is_kind(b, i, OT_A)) { to = POS_BEFORE_SUB; } else { place = POS_AFTER_SUB; to = place; } }
+        drop put_place(b, i, to);
+        i = i + 1i64;
+    }
+    i = start + 1i64;
+    while (i < stop) decreases (stop - i) {
+        int64:own = raw place_in(b, i);
+        int64:j = i;
+        while (j > start) decreases j { if ((raw place_in(b, j - 1i64)) <= own) { break; } j = j - 1i64; }
+        if (j < i) { drop merge_clusters(b, j, i + 1i64); drop move_info(b, i, j); }
+        i = i + 1i64;
+    }
+    int64:first = stop;
+    int64:last = stop;
+    i = start;
+    while (i < stop) decreases (stop - i) { if ((raw place_in(b, i)) == POS_PRE_M) { if (first == stop) { first = i; } last = i; } i = i + 1i64; }
+    drop turn_signs(b, first, last, 4194304i64);                // VPRE
+    pass NIL;
+};
+
+pub func:order_myanmar = bool(Buffer->:b, int64:circle) never fails {
+    bool:new = raw insert_circles(b, circle, MYANMAR_BROKEN_CLUSTER, OT_DOTTEDCIRCLE => int64, 0i64, -1i64);
+    int64:start = 0i64;
+    while (start < b.len) decreases (b.len - start) {
+        int64:stop = raw next_piece(b, start);
+        if ((raw syllable_kind(raw info_at(b, start))) < MYANMAR_NON_MYANMAR_CLUSTER) { drop order_myanmar_syllable(b, start, stop); }
+        start = stop;
+    }
+    pass new;
+};
+
+// --- Thai and Lao ----------------------------------------------------------
+
+// Lao has the same characters 128 places further.
+func:as_thai = uint32(uint32:c) pure never fails { pass (c & ~128u32); };
+func:is_above = bool(uint32:c) pure never fails {
+    uint32:t = c & ~128u32;
+    pass (((t >= 3636u32) && (t <= 3639u32)) || ((t >= 3655u32) && (t <= 3662u32)) || (t == 3633u32) || (t == 3643u32));
+};
+
+// SARA AM becomes a circle above the letter, before the marks that are there, and SARA AA.
+func:part_am = NIL(Buffer->:b) never fails {
+    int64:count = b.len;
+    drop clear_output(b);
+    while ((b.idx < count) && b.ok) decreases (count - b.idx) {
+        uint32:c = (raw cur(b)).glyph_id;
+        if ((raw as_thai(c)) != 3635u32) { drop next_glyph(b); continue; }
+        drop output_glyph(b, c + 26u32);
+        if (b.ok) {
+            GlyphInfo:g = raw with_category(raw prev(b), GC_MN);
+            g.var2 = g.var2 | IS_CONTINUATION;
+            b.scratch = b.scratch | HAS_CONTINUATIONS;
+            drop put_out(b, b.out_len - 1i64, g);
+        }
+        drop replace_glyph(b, c - 1u32);
+        if (!b.ok) { break; }
+        int64:stop = b.out_len;
+        int64:start = stop - 2i64;
+        while (start > 0i64) decreases start { if (!(raw is_above((raw out_at(b, start - 1i64)).glyph_id))) { break; } start = start - 1i64; }
+        if (start + 2i64 < stop) {
+            drop merge_out_clusters(b, start, stop);
+            GlyphInfo:g = raw out_at(b, stop - 2i64);
+            int64:i = stop - 2i64;
+            while (i > start) decreases i { drop put_out(b, i, raw out_at(b, i - 1i64)); i = i - 1i64; }
+            drop put_out(b, start, g);
+        }
+        if (start > 0i64) { drop merge_out_grapheme_clusters(b, start - 1i64, stop); }
+    }
+    discard(raw sync(b));
+    pass NIL;
+};
+
+// What to do with a mark: move it down, to the left, or both; or take the lower part of the letter away.
+fixed int64:LEAVE = 0i64;
+fixed int64:LOWER = 1i64;
+fixed int64:LEFT = 2i64;
+fixed int64:LOWER_LEFT = 3i64;
+fixed int64:CUT = 4i64;
+
+#[derive(Copy)]
+struct:Old = { int64:what; uint32:c; uint32:windows; uint32:mac; };          // where fonts for Windows and for the Mac have such a character
+fixed Old[27]:OLD_THAI = [
+    Old{ what: 1i64, c: 3656u32, windows: 63242u32, mac: 63627u32 }, Old{ what: 1i64, c: 3657u32, windows: 63243u32, mac: 63630u32 }, Old{ what: 1i64, c: 3658u32, windows: 63244u32, mac: 63633u32 },
+    Old{ what: 1i64, c: 3659u32, windows: 63245u32, mac: 63636u32 }, Old{ what: 1i64, c: 3660u32, windows: 63246u32, mac: 63639u32 }, Old{ what: 1i64, c: 3640u32, windows: 63256u32, mac: 63643u32 },
+    Old{ what: 1i64, c: 3641u32, windows: 63257u32, mac: 63644u32 }, Old{ what: 1i64, c: 3642u32, windows: 63258u32, mac: 63645u32 },
+    Old{ what: 3i64, c: 3656u32, windows: 63237u32, mac: 63628u32 }, Old{ what: 3i64, c: 3657u32, windows: 63238u32, mac: 63631u32 }, Old{ what: 3i64, c: 3658u32, windows: 63239u32, mac: 63634u32 },
+    Old{ what: 3i64, c: 3659u32, windows: 63240u32, mac: 63637u32 }, Old{ what: 3i64, c: 3660u32, windows: 63241u32, mac: 63640u32 },
+    Old{ what: 2i64, c: 3656u32, windows: 63251u32, mac: 63626u32 }, Old{ what: 2i64, c: 3657u32, windows: 63252u32, mac: 63629u32 }, Old{ what: 2i64, c: 3658u32, windows: 63253u32, mac: 63632u32 },
+    Old{ what: 2i64, c: 3659u32, windows: 63254u32, mac: 63635u32 }, Old{ what: 2i64, c: 3660u32, windows: 63255u32, mac: 63638u32 }, Old{ what: 2i64, c: 3633u32, windows: 63248u32, mac: 63620u32 },
+    Old{ what: 2i64, c: 3636u32, windows: 63233u32, mac: 63621u32 }, Old{ what: 2i64, c: 3637u32, windows: 63234u32, mac: 63622u32 }, Old{ what: 2i64, c: 3638u32, windows: 63235u32, mac: 63623u32 },
+    Old{ what: 2i64, c: 3639u32, windows: 63236u32, mac: 63624u32 }, Old{ what: 2i64, c: 3655u32, windows: 63250u32, mac: 63625u32 }, Old{ what: 2i64, c: 3661u32, windows: 63249u32, mac: 63641u32 },
+    Old{ what: 4i64, c: 3597u32, windows: 63247u32, mac: 63642u32 }, Old{ what: 4i64, c: 3600u32, windows: 63232u32, mac: 63646u32 } ];
+
+func:old_thai = uint32(uint32:c, int64:what, fixed uint8[]:cmap, CharMap->:m) never fails {
+    int64:i = 0i64;
+    while (i < 27i64) decreases (27i64 - i) {
+        Old:o = OLD_THAI[i];
+        if ((o.what == what) && (o.c == c)) {
+            if ((raw glyph_of(cmap, m, o.windows)) != 0i64) { pass o.windows; }
+            if ((raw glyph_of(cmap, m, o.mac)) != 0i64) { pass o.mac; }
+            pass c;
+        }
+        i = i + 1i64;
+    }
+    pass c;
+};
+
+// Marks in fonts without rules for Thai. What is above a letter is in one of four states: 0 nothing, 1 the stem of the letter, 2 that and a mark beside it, 3 a mark or something that
+// is no consonant. Below it there are three: 0 nothing, 1 a part that can be taken away, 2 one that can't, or a mark.
+func:place_old_marks = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m) never fails {
+    int64:above = 3i64;
+    int64:below = 2i64;
+    int64:letter = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        uint32:c = g.glyph_id;
+        bool:upper = (c == 3633u32) || ((c >= 3636u32) && (c <= 3639u32)) || (c == 3655u32) || (c == 3661u32) || (c == 3662u32);
+        bool:lower = (c >= 3640u32) && (c <= 3642u32);
+        bool:tone = (c >= 3656u32) && (c <= 3660u32);
+        if (!upper && !lower && !tone) {
+            bool:consonant = (c >= 3585u32) && (c <= 3630u32);
+            above = is (!consonant) : 3i64 : (is ((c == 3611u32) || (c == 3613u32) || (c == 3615u32)) : 1i64 : 0i64);
+            below = is (!consonant || (c == 3598u32) || (c == 3599u32)) : 2i64 : (is ((c == 3597u32) || (c == 3600u32)) : 1i64 : 0i64);
+            letter = i;
+            i = i + 1i64;
+            continue;
+        }
+        int64:what = LEAVE;
+        if (lower) {
+            if (below == 1i64) { what = CUT; } else if (below == 2i64) { what = LOWER; }
+            below = 2i64;
+        }
+        else if (above == 1i64) { what = is (tone) : LOWER_LEFT : LEFT; above = 2i64; }
+        else {
+            if (tone) { if (above == 0i64) { what = LOWER; } else if (above == 2i64) { what = LEFT; } }
+            above = 3i64;
+        }
+        drop unsafe_to_break(b, letter, i);
+        int64:at = is (what == CUT) : letter : i;
+        g = raw info_at(b, at);
+        g.glyph_id = raw old_thai(g.glyph_id, what, cmap, m);
+        drop put_info(b, at, g);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Before characters become glyphs. `ruled`: the font has rules for the script.
+pub func:prepare_thai = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, uint32:script, bool:ruled) never fails {
+    drop part_am(b);
+    if ((script == SCRIPT_THAI) && !ruled) { drop place_old_marks(b, cmap, m); }
+    pass NIL;
+};

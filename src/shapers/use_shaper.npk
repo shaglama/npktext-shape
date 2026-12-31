@@ -1,0 +1,272 @@
+mod:use_shaper;
+
+// The Universal Shaping Engine: about ninety scripts that need syllables, from Tibetan, Javanese and Sinhala to Egyptian hieroglyphs, and those of the nine scripts of India
+// whose fonts have the newest rules. Every character has a category, one machine finds the syllables for all of them, and few things change their places. Letters that
+// join, as in N'Ko and Mongolian, get their forms like Arabic ones; in the other scripts whole syllables can have a form for the beginning and the end of a word.
+//
+// After HarfBuzz's hb-ot-shaper-use.cc.
+use "../ucd/ucd_lookup.npk".*;
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "./feature_map.npk".*;
+use "./syllables.npk".*;
+use "./arabic_joining.npk".{join_letters, mark_forms, form_masks};
+
+fixed uint32:TAG_locl = 1819239276u32;
+fixed uint32:TAG_ccmp = 1667460464u32;
+fixed uint32:TAG_nukt = 1853188980u32;
+fixed uint32:TAG_akhn = 1634429038u32;
+fixed uint32:TAG_rphf = 1919969382u32;
+fixed uint32:TAG_pref = 1886545254u32;
+fixed uint32[7]:BASIC_TAGS = [ 1919644262u32, 1633842790u32, 1651275622u32, 1751215206u32, 1886614630u32, 1986098293u32, 1667916660u32 ];      // rkrf, abvf, blwf, half, pstf, vatu, cjct
+fixed uint32[4]:FORM_TAGS_OF_SYLLABLES = [ 1769172844u32, 1768843636u32, 1835361385u32, 1718185569u32 ];                                       // isol, init, medi, fina
+fixed uint32[5]:OTHER_TAGS = [ 1633842803u32, 1651275635u32, 1751215214u32, 1886545267u32, 1886614643u32 ];                                    // abvs, blws, haln, pres, psts
+
+pub func:universal_wishes = NIL(Wishes->:w) never fails {
+    drop end_stage(w, Pause.UniversalSyllables);
+    drop enable(w, TAG_locl, PER_SYLLABLE);
+    drop enable(w, TAG_ccmp, PER_SYLLABLE);
+    drop enable(w, TAG_nukt, PER_SYLLABLE);
+    drop enable(w, TAG_akhn, SEES_ZWJ | PER_SYLLABLE);
+    drop end_stage(w, Pause.ForgetSubstitutions);
+    drop offer(w, TAG_rphf, SEES_ZWJ | PER_SYLLABLE);
+    drop end_stage(w, Pause.RememberReph);
+    drop end_stage(w, Pause.ForgetSubstitutions);
+    drop enable(w, TAG_pref, SEES_ZWJ | PER_SYLLABLE);
+    drop end_stage(w, Pause.RememberPref);
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) { drop enable(w, BASIC_TAGS[i], SEES_ZWJ | PER_SYLLABLE); i = i + 1i64; }
+    drop end_stage(w, Pause.UniversalOrder);
+    drop end_stage(w, Pause.Nothing);
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { drop offer(w, FORM_TAGS_OF_SYLLABLES[i], 0u32); i = i + 1i64; }
+    drop end_stage(w, Pause.Nothing);
+    i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) { drop enable(w, OTHER_TAGS[i], SEES_ZWJ); i = i + 1i64; }
+    pass NIL;
+};
+
+fixed uint32[13]:JOINED_SCRIPTS = [ SCRIPT_ADLAM, SCRIPT_ARABIC, SCRIPT_CHORASMIAN, SCRIPT_HANIFI_ROHINGYA, SCRIPT_MANDAIC, SCRIPT_MANICHAEAN, SCRIPT_MONGOLIAN, SCRIPT_NKO,
+                                    SCRIPT_OLD_UYGHUR, SCRIPT_PHAGS_PA, SCRIPT_PSALTER_PAHLAVI, SCRIPT_SOGDIAN, SCRIPT_SYRIAC ];
+pub func:letters_join = bool(uint32:script) never fails {
+    int64:i = 0i64;
+    while (i < 13i64) decreases (13i64 - i) { if (JOINED_SCRIPTS[i] == script) { pass true; } i = i + 1i64; }
+    pass false;
+};
+
+// For letters that join, the masks of their forms as in Arabic; else those of syllables, in the order of the tags above. What is on everywhere needs none.
+pub func:universal_masks = uint32[8](FeatureMap->:m, uint32:script) never fails {
+    if (raw letters_join(script)) { pass (raw form_masks(m)); }
+    uint32[8]:masks = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        uint32:one = raw one_mask(m, FORM_TAGS_OF_SYLLABLES[i]);
+        masks[i] = is (one == m.everywhere) : 0u32 : one;
+        i = i + 1i64;
+    }
+    pass masks;
+};
+
+// --- Before the lookups ----------------------------------------------------
+
+// The characters get their forms, when they have such, and their categories.
+pub func:note_universal_kinds = NIL(Buffer->:b, Around->:around, uint32:script, uint32[8]:masks) never fails {
+    int64:i = 0i64;
+    if (raw letters_join(script)) {
+        drop join_letters(b, around);
+        if (script == SCRIPT_MONGOLIAN) {               // a variation selector has the form of its letter
+            i = 1i64;
+            while (i < b.len) decreases (b.len - i) {
+                uint32:c = (raw info_at(b, i)).glyph_id;
+                if (((c >= 6155u32) && (c <= 6157u32)) || (c == 6159u32)) { drop put_place(b, i, raw place_in(b, i - 1i64)); }
+                i = i + 1i64;
+            }
+        }
+        drop mark_forms(b, masks);
+        i = 0i64;
+    }
+    while (i < b.len) decreases (b.len - i) { drop put_category(b, i, raw use_category((raw info_at(b, i)).glyph_id)); i = i + 1i64; }
+    pass NIL;
+};
+
+// The machine doesn't see characters that aren't drawn, nor a ZWNJ before a mark.
+func:is_unseen = bool(Buffer->:b, int64:i) never fails {
+    int64:category = raw category_at(b, i);
+    if (category == (USE_CGJ => int64)) { pass true; }
+    if (category != (USE_ZWNJ => int64)) { pass false; }
+    int64:k = i + 1i64;
+    while (k < b.len) decreases (b.len - k) {
+        if ((raw category_at(b, k)) != (USE_CGJ => int64)) { pass (raw is_unicode_mark(raw info_at(b, k))); }
+        k = k + 1i64;
+    }
+    pass false;
+};
+func:next_seen = int64(Buffer->:b, int64:from) never fails {
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) { if (!(raw is_unseen(b, i))) { break; } i = i + 1i64; }
+    pass i;
+};
+
+// The longest syllable from `from` on, with the unseen characters behind it
+func:universal_syllable = Syllable(Buffer->:b, int64:from) never fails {
+    int64:i = from;
+    int64:state = 1i64;
+    Syllable:best = Syllable{ stop: from + 1i64, kind: USE_NON_CLUSTER };
+    while (i < b.len) decreases (b.len - i) {
+        MachineStep:s = raw machine_step(Machine.Use, state, raw category_at(b, i));
+        if (s.state == 0i64) { break; }
+        state = s.state;
+        i = raw next_seen(b, i + 1i64);
+        if (s.kind > 0i64) { best = Syllable{ stop: i, kind: s.kind - 1i64 }; }
+    }
+    pass best;
+};
+
+func:mark_reph = NIL(Buffer->:b, uint32:mask) never fails {
+    int64:start = 0i64;
+    while (start < b.len) decreases (b.len - start) {
+        int64:stop = raw next_piece(b, start);
+        int64:n = is ((raw category_at(b, start)) == (USE_R => int64)) : 1i64 : 3i64;
+        int64:i = start;
+        while ((i < stop) && (i < start + n)) decreases (stop - i) { drop turn_on(b, i, mask); i = i + 1i64; }
+        start = stop;
+    }
+    pass NIL;
+};
+
+fixed int64:NO_FORM_YET = 4i64;
+func:give_form = NIL(Buffer->:b, int64:start, int64:stop, uint32:others, uint32:mask) never fails {
+    int64:i = start;
+    while (i < stop) decreases (stop - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        g.mask_flags = (g.mask_flags & others) | mask;
+        drop put_info(b, i, g);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// The forms of syllables: 0 alone, 1 at the beginning of a word, 2 inside of it, 3 at its end
+func:form_syllables = NIL(Buffer->:b, uint32[8]:masks) never fails {
+    uint32:all = masks[0i64] | masks[1i64] | masks[2i64] | masks[3i64];
+    if (all == 0u32) { pass NIL; }
+    int64:before = 0i64;                // where the last syllable began
+    int64:form = NO_FORM_YET;           // and its form
+    int64:start = 0i64;
+    while (start < b.len) decreases (b.len - start) {
+        int64:stop = raw next_piece(b, start);
+        int64:kind = raw syllable_kind(raw info_at(b, start));
+        // What is no letter can have marks too, but doesn't join the words beside it.
+        int64:first = raw category_at(b, start);
+        int64:base = is ((first == (USE_R => int64)) || (first == (USE_CS => int64))) : (start + 1i64) : start;
+        if (base < stop) { if ((raw category_at(b, base)) == (USE_GB => int64)) { kind = USE_NON_CLUSTER; } }
+        if ((kind == USE_HIEROGLYPH_CLUSTER) || (kind == USE_NON_CLUSTER) || (kind == USE_SYMBOL_CLUSTER)) {
+            if (form != NO_FORM_YET) { drop unsafe_to_concat(b, before, stop); }
+            form = NO_FORM_YET;
+        }
+        else if (kind < USE_NON_CLUSTER) {
+            bool:joined = (form == 3i64) || (form == 0i64);
+            drop unsafe_to_concat(b, before, stop);
+            if (joined) {
+                drop unsafe_to_break(b, before, stop);
+                drop give_form(b, before, start, ~all, is (form == 3i64) : masks[2i64] : masks[1i64]);
+            }
+            form = is (joined) : 3i64 : 0i64;
+            drop give_form(b, start, stop, ~all, is (joined) : masks[3i64] : masks[0i64]);
+        }
+        before = start;
+        int64:i = start;
+        while (i < stop) decreases (stop - i) { if ((raw category_at(b, i)) == (USE_ZWNJ => int64)) { form = NO_FORM_YET; break; } i = i + 1i64; }
+        start = stop;
+    }
+    pass NIL;
+};
+
+pub func:universal_syllables = NIL(Buffer->:b, FeatureMap->:m, uint32:script, uint32[8]:masks) never fails {
+    int64:number = 1i64;
+    int64:i = raw next_seen(b, 0i64);
+    while (i < b.len) decreases (b.len - i) {
+        Syllable:s = raw universal_syllable(b, i);
+        if (s.kind == USE_BROKEN_CLUSTER) { b.scratch = b.scratch | HAS_BROKEN_SYLLABLE; }
+        drop mark_syllable(b, i, s.stop, (number << 4i64) | s.kind);
+        number = is (number == 15i64) : 1i64 : (number + 1i64);
+        i = is (s.stop > i) : s.stop : (i + 1i64);
+    }
+    drop keep_syllables(b);
+    uint32:rphf = raw one_mask(m, TAG_rphf);
+    if (rphf != 0u32) { drop mark_reph(b, rphf); }
+    if (!(raw letters_join(script))) { drop form_syllables(b, masks); }
+    pass NIL;
+};
+
+// --- Between them ----------------------------------------------------------
+
+// The first glyph of each syllable that has changed gets a category: what became of `rphf` is a repha, and what became of `pref` goes to the left like a vowel sign.
+func:remember = NIL(Buffer->:b, uint32:mask, uint8:category) never fails {
+    int64:start = 0i64;
+    while (start < b.len) decreases (b.len - start) {
+        int64:stop = raw next_piece(b, start);
+        int64:i = start;
+        while (i < stop) decreases (stop - i) {
+            GlyphInfo:g = raw info_at(b, i);
+            if ((mask != 0u32) && ((g.mask_flags & mask) == 0u32)) { break; }
+            if ((g.var1 & SUBSTITUTED) != 0u32) { drop put_category(b, i, category => int64); break; }
+            i = i + 1i64;
+        }
+        start = stop;
+    }
+    pass NIL;
+};
+pub func:remember_reph = NIL(Buffer->:b, FeatureMap->:m) never fails {
+    uint32:mask = raw one_mask(m, TAG_rphf);
+    if (mask != 0u32) { drop remember(b, mask, USE_R); }
+    pass NIL;
+};
+pub func:remember_pref = NIL(Buffer->:b) never fails { drop remember(b, 0u32, USE_VPRE); pass NIL; };
+
+fixed int64:BEHIND_BASE = 247314950127616i64;             // all signs, medial and final consonants, as bits of USE_*
+fixed int64:TO_THE_LEFT = 12582912i64;                    // VPRE, VMPRE
+fixed int64:VIRAMAS = 9024791440789504i64;                // H, HVM, IS
+
+func:is_virama = bool(Buffer->:b, int64:i) never fails { pass (raw is_one(raw info_at(b, i), VIRAMAS)); };
+
+func:order_syllable = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    int64:kind = raw syllable_kind(raw info_at(b, start));
+    if ((kind != USE_VIRAMA_TERMINATED_CLUSTER) && (kind != USE_SAKOT_TERMINATED_CLUSTER) && (kind != USE_STANDARD_CLUSTER) && (kind != USE_SYMBOL_CLUSTER) && (kind != USE_BROKEN_CLUSTER)) { pass NIL; }
+    int64:i = start + 1i64;
+    if ((raw category_at(b, start)) == (USE_R => int64)) {              // a repha goes before the first sign
+        while (i < stop) decreases (stop - i) {
+            bool:sign = (raw in_set(raw category_at(b, i), BEHIND_BASE)) || (raw is_virama(b, i));
+            if (sign || (i == stop - 1i64)) {
+                int64:to = is (sign) : (i - 1i64) : i;
+                drop merge_clusters(b, start, to + 1i64);
+                drop move_info(b, start, to);
+                break;
+            }
+            i = i + 1i64;
+        }
+    }
+    int64:to = start;                   // signs to the left go to the beginning, or behind the last virama
+    i = start;
+    while (i < stop) decreases (stop - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        if (raw is_virama(b, i)) { to = i + 1i64; }
+        else if ((raw in_set(raw category_of(g), TO_THE_LEFT)) && ((raw lig_part(g)) == 0i64) && (to < i)) {
+            drop merge_clusters(b, to, i + 1i64);
+            drop move_info(b, i, to);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// `circle` is the glyph of a dotted circle. Says whether there are new glyphs.
+pub func:order_universal = bool(Buffer->:b, int64:circle) never fails {
+    bool:new = raw insert_circles(b, circle, USE_BROKEN_CLUSTER, USE_B => int64, 0i64, USE_R => int64);
+    int64:start = 0i64;
+    while (start < b.len) decreases (b.len - start) {
+        int64:stop = raw next_piece(b, start);
+        drop order_syllable(b, start, stop);
+        start = stop;
+    }
+    pass new;
+};

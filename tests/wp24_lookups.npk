@@ -95,7 +95,7 @@ func:about_script = NIL(fixed uint8[]:t, fixed uint8[]:ask, Out->:o) never fails
     ScriptChoice:s = raw choose_script(t, l, [(raw word(ask, 4i64)) =>! uint32, (raw word(ask, 8i64)) =>! uint32, (raw word(ask, 12i64)) =>! uint32]);
     drop put(o, s.tag => int64);
     drop put(o, is (s.own) : 1i64 : 0i64);
-    int64:language = raw choose_language(t, s.at, (raw word(ask, 16i64)) =>! uint32);
+    int64:language = raw choose_language(t, s.at, [(raw word(ask, 16i64)) =>! uint32, 0u32, 0u32]);
     drop put(o, raw or_none(raw required_feature(t, language)));
     int64:n = 0i64;
     while ((raw language_feature(t, language, n)) >= 0i64) decreases (65536i64 - n) { n = n + 1i64; }
@@ -286,7 +286,7 @@ func:tables_harness = int32() never fails {
     int32[4]:c = raw some_coords();
     LayoutTable:l = raw layout_table(t[0i64...SOME]);
     ScriptChoice:s = raw choose_script(t[0i64...SOME], l, [7u32, 0u32, 9u32]);
-    int64:language = raw choose_language(t[0i64...SOME], s.at, 5u32);
+    int64:language = raw choose_language(t[0i64...SOME], s.at, [5u32, 6u32, 7u32]);
     int64:v = raw find_variations(t[0i64...SOME], l, t[0i64...SOME], raw some_place(), c[0i64...4i64]);
     int64:f = raw feature_place(t[0i64...SOME], l, raw language_feature(t[0i64...SOME], language, raw some_place()), v);
     int64:sum = (raw required_feature(t[0i64...SOME], language)) + (raw find_feature(t[0i64...SOME], l, language, 5u32)) + (raw find_any_feature(t[0i64...SOME], l, 5u32)) +

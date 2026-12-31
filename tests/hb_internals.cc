@@ -550,7 +550,8 @@ hbx_normalize (hb_font_t *font, const uint32_t *in, unsigned words, uint32_t *ou
 }
 
 // Shapes texts. A text begins with ten numbers: its bytes, the run in it from one byte to another, whether it runs from right to left, the script, the tag of a language
-// system or 0, the cluster level, the flags as in buffer_types.npk, the features that are asked for, and 0. For each feature there are its tag, its value and from where to
+// system or 0, the cluster level, the flags as in buffer_types.npk, the features that are asked for, and 0 or, instead of the tag, the name of
+// a language like "zh-mo" as its four letters. For each feature there are its tag, its value and from where to
 // where it holds; then come the bytes, up to a multiple of four. Writes for a text whether the buffer is good, its length and for each glyph its number, cluster, flags,
 // advance and both offsets.
 DOOR unsigned
@@ -564,7 +565,8 @@ hbx_shape (hb_font_t *font, const uint32_t *in, unsigned words, uint32_t *out, u
     hb_segment_properties_t props = HB_SEGMENT_PROPERTIES_DEFAULT;
     props.direction = in[3] ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
     props.script = (hb_script_t) in[4];
-    props.language = in[5] ? hb_ot_tag_to_language (in[5]) : HB_LANGUAGE_INVALID;
+    char name[] = {(char) (in[9] >> 24), (char) (in[9] >> 16), (in[9] & 255) == ' ' ? '\0' : '-', (char) (in[9] >> 8), (char) in[9], '\0'};
+    props.language = in[9] ? hb_language_from_string (name, -1) : in[5] ? hb_ot_tag_to_language (in[5]) : HB_LANGUAGE_INVALID;
     hb_buffer_set_segment_properties (b, &props);
     hb_buffer_set_cluster_level (b, (hb_buffer_cluster_level_t) in[6]);
     hb_buffer_set_flags (b, (hb_buffer_flags_t) ((in[7] & 1 ? HB_BUFFER_FLAG_PRESERVE_DEFAULT_IGNORABLES : 0) | (in[7] & 2 ? HB_BUFFER_FLAG_REMOVE_DEFAULT_IGNORABLES : 0)

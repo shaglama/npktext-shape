@@ -23,6 +23,8 @@ use "./fallback.npk".*;
 use "./fallback_marks.npk".*;
 use "./default_hangul_hebrew.npk".*;
 use "./syllables.npk".{find_syllables, keep_syllables, part_vowels, CIRCLE};
+use "./use_shaper.npk".{note_universal_kinds, universal_syllables, remember_reph, remember_pref, order_universal};
+use "./southeast_asia.npk".{note_categories, order_khmer, order_myanmar, prepare_thai};
 use "./indic2_shaper.npk".{note_indic_kinds, indic_first_order, indic_last_order};
 use "./arabic_joining.npk".{join_letters, mark_forms, note_stretches, stretch_marks};
 use "./plan_compiler.npk".*;
@@ -311,6 +313,14 @@ func:between_stages = NIL(Apply->:a, Buffer->:b, fixed uint8[]:cmap, fixed uint8
     if (what == Pause.IndicSyllables) { drop find_syllables(b, Machine.Indic, INDIC_BROKEN_CLUSTER); drop keep_syllables(b); }
     if (what == Pause.IndicFirstOrder) { new = raw indic_first_order(a, b, gsub, @l.subs, @p.map, @p.indic, p.masks, raw glyph_of(cmap, @l.chars, CIRCLE)); }
     if (what == Pause.IndicLastOrder) { drop indic_last_order(b, @p.indic, p.masks, around); }
+    if (what == Pause.UniversalSyllables) { drop universal_syllables(b, @p.map, p.script, p.masks); }
+    if (what == Pause.RememberReph) { drop remember_reph(b, @p.map); }
+    if (what == Pause.RememberPref) { drop remember_pref(b); }
+    if (what == Pause.UniversalOrder) { new = raw order_universal(b, raw glyph_of(cmap, @l.chars, CIRCLE)); }
+    if (what == Pause.KhmerSyllables) { drop find_syllables(b, Machine.Khmer, KHMER_BROKEN_CLUSTER); drop keep_syllables(b); }
+    if (what == Pause.KhmerOrder) { new = raw order_khmer(b, p.masks, raw glyph_of(cmap, @l.chars, CIRCLE)); }
+    if (what == Pause.MyanmarSyllables) { drop find_syllables(b, Machine.Myanmar, MYANMAR_BROKEN_CLUSTER); drop keep_syllables(b); }
+    if (what == Pause.MyanmarOrder) { new = raw order_myanmar(b, raw glyph_of(cmap, @l.chars, CIRCLE)); }
     if (new) { drop note_glyphs(a, b); }
     pass NIL;
 };
@@ -413,13 +423,16 @@ pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, f
     drop form_clusters(b);
     a.leftwards = raw goes_left(b, props.script, asked_left);
     if (a.leftwards != asked_left) { drop reverse_graphemes(b); }
-    if (p.how == Shaper.Indic) { drop part_vowels(b, props.script); }
+    if ((p.how == Shaper.Indic) || (p.how == Shaper.Universal)) { drop part_vowels(b, props.script); }
+    if (p.how == Shaper.Thai) { drop prepare_thai(b, cmap, @l.chars, props.script, p.ruled); }
     if (p.how == Shaper.Hangul) { drop prepare_hangul(b, w, file, f, @l.chars, coords); }
     if (asked_left) { drop mirror(b, cmap, @l.chars, raw one_mask(@p.map, TAG_rtlm)); }
     drop normalize(b, cmap, @l.chars, p.how, p.marks_placed);
     if ((b.scratch & HAS_FRACTION_SLASH) != 0u32) { drop mark_fractions(b, @p.map, a.leftwards); }
     if (p.how == Shaper.Hangul) { drop hangul_masks(b, @p.map); }
     if (p.how == Shaper.Indic) { drop note_indic_kinds(b); }
+    if (p.how == Shaper.Universal) { drop note_universal_kinds(b, around, props.script, p.masks); }
+    if ((p.how == Shaper.Khmer) || (p.how == Shaper.Myanmar)) { drop note_categories(b); }
     if (p.how == Shaper.Arabic) { drop join_letters(b, around); drop mark_forms(b, p.masks); }
     drop mark_ranges(b, @p.map, asked);
     if (p.guess_places) { drop find_places(b); }
@@ -523,7 +536,7 @@ pub func:shape = ShapeOutcome(ShapeSession->:s, FontId:font, fixed uint8[]:parag
             s.fonts[k].advances = move(own);
         }
         if (raw put_inert(@s.texts[0i64].b, paragraph_utf8[run_byte_lo...run_byte_hi], run_byte_lo, @s.plans[p].inert, @s.fonts[k].advances)) {
-            pass ShapeOutcome{ glyph_count: run_byte_hi - run_byte_lo, flags: SHAPE_FAST_PATH | (is (s.plans[p].known) : 0u32 : SHAPE_NO_SHAPER_FOR_SCRIPT) };
+            pass ShapeOutcome{ glyph_count: run_byte_hi - run_byte_lo, flags: SHAPE_FAST_PATH };
         }
     }
     drop read_run(@s.texts[0i64].b, paragraph_utf8, run_byte_lo, run_byte_hi);
@@ -531,7 +544,7 @@ pub func:shape = ShapeOutcome(ShapeSession->:s, FontId:font, fixed uint8[]:parag
     // The parts of the session that this needs have nothing in common.
     bool:fine = raw shape_buffer(@s.texts[0i64].a, @s.texts[0i64].b, @s.texts[0i64].w, @s.texts[0i64].c, s.files[n][0i64...s.files[n].len], @f,
                                  s.fonts[k].coords[0i64...s.fonts[k].coords.count], @s.layouts[l], @s.plans[p], props, @around, features);
-    pass ShapeOutcome{ glyph_count: s.texts[0i64].b.len, flags: (is (fine) : 0u32 : SHAPE_BUDGET_EXHAUSTED) | (is (s.plans[p].known) : 0u32 : SHAPE_NO_SHAPER_FOR_SCRIPT) };
+    pass ShapeOutcome{ glyph_count: s.texts[0i64].b.len, flags: is (fine) : 0u32 : SHAPE_BUDGET_EXHAUSTED };
 };
 
 func:copy_output = int64(Buffer->:b, int64:first, GlyphInfo[]:out_info, GlyphPos[]:out_pos) never fails {

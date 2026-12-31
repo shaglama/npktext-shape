@@ -32,7 +32,7 @@ struct:Options = {
     Direction:dir;
     bool:dir_given;
     uint32:script;
-    uint32:language;
+    uint32[3]:languages;
     List<Feature>:features;     // from one character of the text to another
     List<VariationAxisCoord>:coords;
     int64:face;
@@ -48,7 +48,7 @@ struct:Options = {
 };
 
 func:no_options = Options() never fails {
-    pass Options{ good: true, wrong: "", dir: Direction.Ltr, dir_given: false, script: 0u32, language: 0u32, features: raw list_init::<Feature>(4i64),
+    pass Options{ good: true, wrong: "", dir: Direction.Ltr, dir_given: false, script: 0u32, languages: [0u32, 0u32, 0u32], features: raw list_init::<Feature>(4i64),
                   coords: raw list_init::<VariationAxisCoord>(4i64), face: 0i64, size: 0i64, level: ClusterLevel.MonotoneGraphemes, flags: 0u32, bytes: false, positions: true,
                   advances: true, clusters: true, show_flags: false, extents: false, before: raw list_init::<uint8>(16i64), text: raw list_init::<uint8>(64i64),
                   after: raw list_init::<uint8>(16i64), text_given: false };
@@ -221,18 +221,18 @@ func:read_script = uint32(fixed uint8[]:t) never fails {
     pass (is (v == 0u32) : 0u32 : ((v & 3755991039u32) | 2105376u32));
 };
 
-func:read_language = uint32(fixed uint8[]:t) never fails {
+func:read_language = uint32[3](fixed uint8[]:t) never fails {
     if (raw begins(t, "x-hbot")) {              // the tag itself, as it is or in hexadecimal digits
         fixed uint8[]:own = t[6i64...t.len];
-        if ((raw byte_at(own, 0i64)) != 45u8) { pass (raw read_tag(own)); }
+        if ((raw byte_at(own, 0i64)) != 45u8) { pass [raw read_tag(own), 0u32, 0u32]; }
         uint32:v = 0u32;
         int64:i = 1i64;
         while (i < own.len) decreases (own.len - i) { v = (v << 4u32) | ((raw digit(own[i], 16i64)) =>! uint32); i = i + 1i64; }
-        pass v;
+        pass [v, 0u32, 0u32];
     }
-    uint32[4]:tags = [0u32, 0u32, 0u32, 0u32];
-    discard(raw language_tags(t, tags[0i64...4i64]));
-    pass tags[0i64];
+    uint32[3]:tags = [0u32, 0u32, 0u32];
+    discard(raw language_tags(t, tags[0i64...3i64]));
+    pass tags;
 };
 
 func:wrong_option = NIL(Options->:o, fixed uint8[]:t) never fails { if (o.good) { o.good = false; o.wrong = raw text_of(t); } pass NIL; };
@@ -254,7 +254,7 @@ func:take_option = NIL(Options->:o, fixed uint8[]:t) never fails {
         if ((raw byte_at(v, 0i64)) == 114u8) { o.dir = Direction.Rtl; } else { fine = (raw byte_at(v, 0i64)) == 108u8; }
     }
     else if (raw is_same(name, "--script")) { o.script = raw read_script(v); fine = o.script != 0u32; }
-    else if (raw is_same(name, "--language")) { o.language = raw read_language(v); }
+    else if (raw is_same(name, "--language")) { o.languages = raw read_language(v); }
     else if (raw is_same(name, "--features")) { fine = raw read_list(o, v, true); }
     else if (raw is_same(name, "--variations")) { fine = raw read_list(o, v, false); }
     else if (raw is_same(name, "--face-index")) { o.face = raw read_number(v, 10i64); fine = o.face >= 0i64; }
@@ -361,9 +361,16 @@ func:show = NIL(ShapeSession->:s, FontId:font, Options->:o, fixed uint8[]:t, int
         if (o.show_flags && ((g.mask_flags & 7u32) != 0u32)) { drop list_push(@l.bytes, 35u8); drop put_number(l, (g.mask_flags & 7u32) => int64); }
         if (o.extents) {
             GlyphExtents:e = relay glyph_extents(s, font, g.glyph_id);
+            int64:left = raw scaled_by(e.x_min => int64, o.size, em);
+            int64:top = raw scaled_by(e.y_max => int64, o.size, em);
             drop list_push(@l.bytes, 60u8);
-            drop put_number(l, e.x_min => int64); drop list_push(@l.bytes, 44u8); drop put_number(l, e.y_max => int64); drop list_push(@l.bytes, 44u8);
-            drop put_number(l, (e.x_max => int64) - (e.x_min => int64)); drop list_push(@l.bytes, 44u8); drop put_number(l, (e.y_min => int64) - (e.y_max => int64));
+            drop put_number(l, left);
+            drop list_push(@l.bytes, 44u8);
+            drop put_number(l, top);
+            drop list_push(@l.bytes, 44u8);
+            drop put_number(l, (raw scaled_by(e.x_max => int64, o.size, em)) - left);
+            drop list_push(@l.bytes, 44u8);
+            drop put_number(l, (raw scaled_by(e.y_min => int64, o.size, em)) - top);
             drop list_push(@l.bytes, 62u8);
         }
         i = i + 1i64;
@@ -392,7 +399,7 @@ func:shape_text = NIL(ShapeSession->:s, FaceId:face, Options->:o, Line->:l) {
         }
         i = i + 1i64;
     }
-    ShapeProps:p = ShapeProps{ dir: o.dir, script: o.script, language: o.language, cluster_level: o.level, flags: o.flags };
+    ShapeProps:p = ShapeProps{ dir: o.dir, script: o.script, languages: o.languages, cluster_level: o.level, flags: o.flags };
     ShapeOutcome:r = relay shape(s, font, t[0i64...t.count], lo, hi, p, o.features[0i64...o.features.count]);
     relay show(s, font, o, t[0i64...t.count], lo, r.glyph_count, l);
     drop font_close(s, font);

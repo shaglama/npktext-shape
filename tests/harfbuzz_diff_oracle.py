@@ -23,16 +23,16 @@ GLYPH = re.compile(r"(?<=[\[|])\d+(?=[=@+|\]#<])")
 
 class Fonts:
     def __init__(self):
-        self.kept: dict[Path, tuple[set[bytes], Reference | None]] = {}
+        self.kept: dict[tuple[Path, int], tuple[set[bytes], Reference | None]] = {}
 
-    def __getitem__(self, path: Path) -> tuple[set[bytes], Reference | None]:
-        if path not in self.kept:
+    def get(self, path: Path, number: int) -> tuple[set[bytes], Reference | None]:
+        if (path, number) not in self.kept:
             data = path.read_bytes()
             if data[:4] in (b"ttcf", b"wOFF", b"wOF2"):
-                self.kept[path] = set(), None
+                self.kept[path, number] = set(), Reference(data, number) if data[:4] == b"ttcf" else None
             else:
-                self.kept[path] = set(tables(data)) | ({b"kern-programs"} if kern_programs(data) else set()), Reference(data)
-        return self.kept[path]
+                self.kept[path, number] = set(tables(data)) | ({b"kern-programs"} if kern_programs(data) else set()), Reference(data)
+        return self.kept[path, number]
 
 
 def allows(directive: tuple[bool, list[str]] | None, what: str) -> bool:
@@ -40,9 +40,11 @@ def allows(directive: tuple[bool, list[str]] | None, what: str) -> bool:
 
 
 def lines(folder: Path) -> list[tuple[Path, str]]:
-    """The lines that are for HarfBuzz's own shaper and its own way to read fonts, with their file. A directive holds for all that follows it."""
+    """The lines that are for HarfBuzz's own shaper and its own way to read fonts, with their file. A directive holds for all that follows it. Some files HarfBuzz doesn't
+    pass itself, and has them on a list."""
     out = []
-    for path in sorted(folder.rglob("*.tests")):
+    failing = {(path.parent / line).resolve() for path in folder.rglob("DISABLED") for line in path.read_text().splitlines() if line and line[0] != "#"}
+    for path in sorted(set(folder.rglob("*.tests")) - failing):
         directives: dict[str, tuple[bool, list[str]]] = {}
         for line in path.read_text().splitlines():
             if line.startswith("@"):
@@ -58,10 +60,13 @@ def rules() -> list[tuple[str, str]]:
     return [tuple(line.split("\t")) for line in text.splitlines() if line and line[0] != "#"]
 
 
-def excluded(path: Path, options: str, font: Path, have: set[bytes]) -> str | None:
+def excluded(options: str, font: Path, have: set[bytes]) -> str | None:
     for reason, rule in rules():
         kind, _, rest = rule.partition(" ")
-        if (any(t.encode() in have for t in rest.split()) if kind == "table" else re.search(rest, f"{path.parent.parent.name}/{path.name}") if kind == "file" else re.search(rule, options)):
+        rest, _, also = rest.partition(" & ")
+        if also and not re.search(also, options):
+            continue
+        if (any(t.encode() in have for t in rest.split()) if kind == "table" else re.search(rest, font.name) if kind == "font" else re.search(rule, options)):
             return reason
     return None
 
@@ -79,7 +84,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--show", type=int, default=0)
     parser.add_argument("--only", default="", help="a part of the names of the .tests files")
-    parser.add_argument("--least", type=float, default=85, help="percent of the lines that have to be right; 99.5 when all shapers are there")
+    parser.add_argument("--least", type=float, default=99.5, help="percent of the lines that have to be right")
     args = parser.parse_args()
     program, fonts = Program(ROOT / "src/bin/npk_hb_shape.npk"), Fonts()
     asked, out = [], Counter()
@@ -91,8 +96,9 @@ def main() -> None:
         if not file.is_file():
             out["a font of an operating system"] += 1
             continue
-        have, reference = fonts[file]
-        reason = excluded(path, options, file, have)
+        number = re.search(r"--face-index[= ](\d+)", options)
+        have, reference = fonts.get(file, int(number[1]) if number else 0)
+        reason = excluded(options, file, have)
         if reason:
             out[reason] += 1
         else:

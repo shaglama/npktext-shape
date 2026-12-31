@@ -17,12 +17,14 @@ use "../src/contracts/outline_paint_sink.npk".{OutlineCmd};
 use "../src/buffer/hb_buffer.npk".*;
 use "../src/layout/gdef_common.npk".*;
 use "../src/layout/lookups.npk".{LookupInfo, PartInfo, TableLookups, no_lookups, would_replace};
-use "../src/ucd/script_join_tables_u18.npk".{SCRIPT_ARABIC, SCRIPT_SYRIAC, ARABIC_FORMS_COUNT};
+use "../src/ucd/script_join_tables_u18.npk".{SCRIPT_ARABIC, SCRIPT_SYRIAC, SCRIPT_MONGOLIAN, SCRIPT_THAI, ARABIC_FORMS_COUNT};
 use "../src/shapers/feature_map.npk".*;
 use "../src/shapers/default_hangul_hebrew.npk".*;
-use "../src/ucd/ucd_lookup.npk".{Machine};
+use "../src/ucd/ucd_lookup.npk".{Machine, language_tags};
 use "../src/shapers/syllables.npk".*;
 use "../src/shapers/indic2_shaper.npk".*;
+use "../src/shapers/use_shaper.npk".*;
+use "../src/shapers/southeast_asia.npk".*;
 use "../src/shapers/arabic_joining.npk".*;
 use "../src/shapers/arabic_fallback.npk".*;
 use "../src/shapers/fallback.npk".*;
@@ -33,6 +35,15 @@ use "./veil.npk".*;
 use "./batch.npk".*;
 use "./words.npk".*;
 
+// A tag, or a name like "zh-mo" as its four letters, of which the last two can be spaces
+func:languages_of = uint32[3](int64:tag, int64:name) never fails {
+    uint32[3]:tags = [tag =>! uint32, 0u32, 0u32];
+    if (name == 0i64) { pass tags; }
+    uint8[5]:letters = [((name >> 24i64) & 255i64) =>! uint8, ((name >> 16i64) & 255i64) =>! uint8, 45u8, ((name >> 8i64) & 255i64) =>! uint8, (name & 255i64) =>! uint8];
+    discard(raw language_tags(letters[0i64...(is (letters[4i64] == 32u8) : 2i64 : 5i64)], tags[0i64...3i64]));
+    pass tags;
+};
+
 func:runs = NIL(ShapeSession->:s, FontId:font, fixed uint8[]:in_, bool:quiet, bool:path, Out->:o) {
     List<GlyphInfo>:infos = raw filled(64i64, NO_GLYPH);
     List<GlyphPos>:places = raw filled(64i64, NO_POSITION);
@@ -40,7 +51,7 @@ func:runs = NIL(ShapeSession->:s, FontId:font, fixed uint8[]:in_, bool:quiet, bo
     while (at < in_.len) decreases (in_.len - at) {
         int64:bytes = raw word(in_, at);
         ShapeProps:p = ShapeProps{ dir: is ((raw word(in_, at + 12i64)) != 0i64) : Direction.Rtl : Direction.Ltr, script: (raw word(in_, at + 16i64)) =>! uint32,
-                                   language: (raw word(in_, at + 20i64)) =>! uint32, cluster_level: raw level_of(raw word(in_, at + 24i64)), flags: (raw word(in_, at + 28i64)) =>! uint32 };
+                                   languages: raw languages_of(raw word(in_, at + 20i64), raw word(in_, at + 36i64)), cluster_level: raw level_of(raw word(in_, at + 24i64)), flags: (raw word(in_, at + 28i64)) =>! uint32 };
         int64:count = raw word(in_, at + 32i64);
         List<Feature>:asked = raw list_init::<Feature>(count + 1i64);
         int64:i = 0i64;
@@ -298,6 +309,31 @@ func:syllables_harness = int32() never fails {
     if (raw insert_circles(@b, raw some_place(), raw veil_int(4i64, 0i64, 9i64), raw veil_int(4i64, 0i64, 63i64), raw veil_int(4i64, 0i64, 14i64), raw veil_int(4i64, -1i64, 63i64))) { pass 1i32; }
     pass 0i32;
 };
+func:universal_harness = int32() never fails {
+    Buffer:b = raw some_buffer();
+    FeatureMap:m = raw map_make();
+    m.uses = raw filled(1i64, FeatureUse{ tag: raw some_word(), flags: 0u32, sub: 0i64, pos: 0i64, stage: 0i64, shift: 0i64, mask: raw some_word(), one: raw some_word() });
+    m.count = raw veil_int(1i64, 0i64, 1i64);
+    Around:around = raw some_around();
+    uint32:script = is (raw maybe()) : SCRIPT_MONGOLIAN : raw some_word();
+    uint32[8]:masks = raw universal_masks(@m, script);
+    drop note_universal_kinds(@b, @around, script, masks);
+    drop universal_syllables(@b, @m, script, masks);
+    drop remember_reph(@b, @m);
+    drop remember_pref(@b);
+    if (raw order_universal(@b, raw some_place())) { pass 1i32; }
+    pass 0i32;
+};
+func:southeast_harness = int32() never fails {
+    buffer:t = raw some_table();
+    CharMap:m = raw char_map(CmapChoice{ at: raw some_place(), kind: CmapKind.Unicode, selectors: 0i64 });
+    Buffer:b = raw some_buffer();
+    drop prepare_thai(@b, t[0i64...SOME], @m, is (raw maybe()) : SCRIPT_THAI : 0u32, raw maybe());
+    drop note_categories(@b);
+    bool:new = raw order_khmer(@b, raw some_masks(), raw some_place());
+    if ((raw order_myanmar(@b, raw some_place())) && new) { pass 1i32; }
+    pass 0i32;
+};
 pub func:asked_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, TableLookups->:l, int64:lookup, int64[3]:glyphs, int64:n, bool:alone) never fails { b.ok = raw maybe(); pass (raw maybe()); };
 func:indic_harness = int32() never fails {
     buffer:t = raw some_table();
@@ -339,10 +375,29 @@ pub func:first_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLook
     drop step_model(b);
     pass (raw maybe());
 };
+pub func:kinds_model = NIL(Buffer->:b, Around->:around, uint32:script, uint32[8]:masks) never fails { pass NIL; };
+pub func:cut_model = NIL(Buffer->:b, FeatureMap->:m, uint32:script, uint32[8]:masks) never fails { drop step_model(b); pass NIL; };
+pub func:order_model = bool(Buffer->:b, int64:circle) never fails { drop step_model(b); pass (raw maybe()); };
+pub func:khmer_model = bool(Buffer->:b, uint32[8]:masks, int64:circle) never fails { drop step_model(b); pass (raw maybe()); };
+pub func:thai_model = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, uint32:script, bool:ruled) never fails { drop step_model(b); pass NIL; };
 pub func:kern_model = NIL(Apply->:a, Buffer->:b, fixed uint8[]:kern, uint32:mask, bool:alone) never fails { b.ok = raw maybe(); pass NIL; };
 pub func:offsets_model = NIL(Apply->:a, Buffer->:b) never fails { b.ok = raw maybe(); pass NIL; };
 pub func:place_model = NIL(Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, bool:leftwards, bool:asked_left, bool:back) never fails { pass NIL; };
 
+func:some_shaper = Shaper() never fails {
+    pick (raw veil_int(4i64, 0i64, 9i64)) {
+        (0i64) { pass Shaper.Default; }, (1i64) { pass Shaper.Hangul; }, (2i64) { pass Shaper.Hebrew; }, (3i64) { pass Shaper.Arabic; }, (4i64) { pass Shaper.Indic; },
+        (5i64) { pass Shaper.Khmer; }, (6i64) { pass Shaper.Myanmar; }, (7i64) { pass Shaper.Zawgyi; }, (8i64) { pass Shaper.Thai; }, (*) { pass Shaper.Universal; }
+    }
+};
+func:some_pause = Pause() never fails {
+    pick (raw veil_int(4i64, 0i64, 14i64)) {
+        (0i64) { pass Pause.ForgetSubstitutions; }, (1i64) { pass Pause.Stretch; }, (2i64) { pass Pause.ArabicFallback; }, (3i64) { pass Pause.IndicSyllables; },
+        (4i64) { pass Pause.IndicFirstOrder; }, (5i64) { pass Pause.IndicLastOrder; }, (6i64) { pass Pause.KhmerSyllables; }, (7i64) { pass Pause.KhmerOrder; },
+        (8i64) { pass Pause.MyanmarSyllables; }, (9i64) { pass Pause.MyanmarOrder; }, (10i64) { pass Pause.UniversalSyllables; }, (11i64) { pass Pause.RememberReph; },
+        (12i64) { pass Pause.RememberPref; }, (13i64) { pass Pause.UniversalOrder; }, (*) { pass Pause.Nothing; }
+    }
+};
 func:run_harness = int32() never fails {
     buffer:t = raw some_table();
     Buffer:b = raw some_buffer();
@@ -360,13 +415,13 @@ func:run_harness = int32() never fails {
     m.count = raw veil_int(9i64, 0i64, 640i64);
     m.subs = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
     m.moves = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
-    m.stages = raw filled(3i64, StageEnd{ last: raw veil_int(3i64, 0i64, 9i64), pause: is (raw maybe()) : Pause.IndicFirstOrder : (is (raw maybe()) : Pause.IndicSyllables : Pause.IndicLastOrder) });
+    m.stages = raw filled(3i64, StageEnd{ last: raw veil_int(3i64, 0i64, 9i64), pause: raw some_pause() });
     uint32:script = raw some_word();
-    ShapePlan:p = ShapePlan{ face: NO_FACE, dir: Direction.Ltr, script: script, language: 0u32, sub_variation: 0i64, pos_variation: 0i64, font: NO_FONT, asked: raw list_init::<Feature>(1i64), used: 0i64,
-                             how: is (raw maybe()) : Shaper.Hangul : (is (raw maybe()) : Shaper.Default : (is (raw maybe()) : Shaper.Arabic : (is (raw maybe()) : Shaper.Indic : Shaper.Universal))), known: true, map: move(m), kern_mask: raw some_word(), marks_placed: raw maybe(),
+    ShapePlan:p = ShapePlan{ face: NO_FACE, dir: Direction.Ltr, script: script, languages: [0u32, 0u32, 0u32], sub_variation: 0i64, pos_variation: 0i64, font: NO_FONT, asked: raw list_init::<Feature>(1i64), used: 0i64,
+                             how: raw some_shaper(), ruled: raw maybe(), map: move(m), kern_mask: raw some_word(), marks_placed: raw maybe(),
                              flat_marks: raw maybe(), back: raw maybe(), guess_places: raw maybe(), guess_kinds: raw maybe(), moves: raw maybe(), kerns: raw maybe(),
                              masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], indic: raw some_rules(), own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw list_init::<int32>(1i64) };
-    ShapeProps:props = ShapeProps{ dir: is (raw maybe()) : Direction.Ltr : Direction.Rtl, script: script, language: 0u32, cluster_level: b.level, flags: b.flags };
+    ShapeProps:props = ShapeProps{ dir: is (raw maybe()) : Direction.Ltr : Direction.Rtl, script: script, languages: [0u32, 0u32, 0u32], cluster_level: b.level, flags: b.flags };
     Around:around = raw some_around();
     Feature[1]:asked = [Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: raw some_word(), byte_hi: raw some_word() }];
     if ((raw shape_buffer(@a, @b, @w, @c, t[0i64...SOME], @f, coords[0i64...0i64], @l, @p, props, @around, asked[0i64...1i64])) && (b.len == 7i64)) { pass 1i32; }
@@ -388,7 +443,8 @@ func:fast_harness = int32() never fails {
 func:main = int32(cstring[]:argv) {
     if (argv.len == 2i64) {
         exit ((raw features_harness()) + (raw hangul_harness()) + (raw kern_harness()) + (raw marks_harness()) + (raw box_harness()) + (raw text_harness()) + (raw run_harness()) + (raw fast_harness()) +
-              (raw joining_harness()) + (raw stretch_harness()) + (raw own_harness()) + (raw syllables_harness()) + (raw indic_harness()) + (raw ask_harness()));
+              (raw joining_harness()) + (raw stretch_harness()) + (raw own_harness()) + (raw syllables_harness()) + (raw indic_harness()) + (raw ask_harness()) +
+              (raw universal_harness()) + (raw southeast_harness()));
     }
     if (argv.len < 3i64) { exit 0i32; }
     FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));

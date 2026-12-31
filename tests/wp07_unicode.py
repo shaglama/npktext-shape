@@ -6,6 +6,8 @@ machines cut every text of up to four categories, and 1,000,000 longer ones, whe
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import itertools
+import random
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -15,7 +17,7 @@ from suite import ROOT, Program, harfbuzz
 import numpy as np
 sys.path.append(str(ROOT / "tools"))
 from gen_syllable_dfas import MACHINES, Grammar, Machine
-from gen_unicode_shaping_tables import CATEGORIES, UCD, rows, span, tag
+from gen_unicode_shaping_tables import CATEGORIES, UCD, language_rules, rows, span, tag
 
 LAST = 0x110000
 program = Program(Path(__file__).with_suffix(".npk"))
@@ -79,7 +81,7 @@ def extensions() -> None:
 
 
 def tags() -> int:
-    """Of scripts, and of all languages with two or three letters"""
+    """Of scripts, of all languages with two or three letters, and of names with more parts"""
     def theirs(script: int, language: bytes | None) -> list[int]:
         counts, found = [ctypes.c_uint(3), ctypes.c_uint(3)], [numbers([0] * 3), numbers([0] * 3)]
         spoken = library.hb_language_from_string(language, -1) if language else None
@@ -90,8 +92,14 @@ def tags() -> int:
     scripts = sorted({short for kind, short, *_ in rows(UCD / "PropertyValueAliases.txt") if kind == "sc"} - {"Hrkt"} | {"Zmth"})
     letters = "abcdefghijklmnopqrstuvwxyz"
     codes = ["".join(x) for n in (2, 3) for x in itertools.product(letters, repeat=n)] + ["DE", "Zh", "sr-Latn", "deu-AT", "e", "x1", "abcd", "de1"]
+    chance, rules = random.Random(7), language_rules()
+    firsts = sorted({r[1].split("-")[0] for r in rules if r[0]} | {r[1] for r in rules if r[0]} | {"zh", "el", "hy", "oc", "ka", "syr", "und", "de", "xyz"})
+    parts = sorted({p for r in rules for p in (r[1] + r[2]).split("-") if p} | {"cn", "sg", "at", "latn", "1901", "yue", "x", "u", "co", "a1b2c"})
+    names = [r[1] if r[0] != 2 else r[1] + "xx" + r[2] for r in rules if r[0]]
+    names += ["-".join((chance.choice(firsts), *chance.choices(parts, k=chance.randrange(1, 4)))) for _ in range(20_000)]
+    codes += [n if chance.random() < 0.8 else n.upper() if chance.random() < 0.5 else n.replace("-", "_") for n in names if len(n.split("-")[0]) in (2, 3) or n[:2] == "i-"]
     cases = [(0, tag(s), b"") for s in scripts] + [(1, 0, c.encode()) for c in codes]
-    wants = [theirs(tag(s), None) for s in scripts] + [theirs(0, c.encode()) if len(c.partition("-")[0]) in (2, 3) and c.partition("-")[0].isalpha() else [] for c in codes]
+    wants = [theirs(tag(s), None) for s in scripts] + [theirs(0, c.encode()) if c[:2].lower() in ("i-", "i_") or re.fullmatch("[A-Za-z]{2,3}([-_].*)?", c) else [] for c in codes]
     for case, want, (n, *found, _) in zip(cases, wants, program.batch("tags", cases, True)):
         assert n < 4 and found[:n] == want, (case, n, found, want)
     return len(cases)

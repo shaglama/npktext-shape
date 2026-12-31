@@ -287,19 +287,6 @@ func:sort_places = NIL(Buffer->:b, int64:start, int64:stop) never fails {
     pass NIL;
 };
 
-// Several vowel signs to the left were in the order in which they are spoken; each keeps its marks behind it.
-func:turn_signs = NIL(Buffer->:b, int64:first, int64:last) never fails {
-    if (first >= last) { pass NIL; }
-    drop reverse_range(b, first, last + 1i64);
-    int64:i = first;
-    int64:j = first;
-    while (j <= last) decreases (last + 1i64 - j) {
-        if (raw in_set(raw category_at(b, j), SIGNS)) { drop reverse_range(b, i, j + 1i64); i = j + 1i64; }
-        j = j + 1i64;
-    }
-    pass NIL;
-};
-
 // Behind the main consonant, what has changed places becomes one cluster: the places before are in the syllable bytes. Before it the last order does that.
 func:merge_moved = NIL(Buffer->:b, int64:start, int64:main, int64:stop) never fails {
     int64:i = main;
@@ -360,7 +347,7 @@ func:order_first = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->
         if (place == POS_PRE_M) { if (first == stop) { first = i; } last = i; }
         i = i + 1i64;
     }
-    drop turn_signs(b, first, last);
+    drop turn_signs(b, first, last, SIGNS);
     if (r.older || (stop - start > 127i64)) { drop merge_clusters(b, main, stop); } else { drop merge_moved(b, start, main, stop); }
     drop mark_syllable(b, start, stop, syllable);
     i = start;
