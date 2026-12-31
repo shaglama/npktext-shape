@@ -1,0 +1,228 @@
+mod:syllables;
+
+// What the shapers share that work by syllables: finding these in the text, the categories of their characters, and dotted circles for marks that have no letter.
+// After HarfBuzz's hb-ot-shaper-syllabic.cc and hb-ot-shaper-vowel-constraints.cc.
+use "../contracts/buffer_types.npk".*;
+use "../ucd/ucd_lookup.npk".*;
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+
+// The category of a character and its position in the syllable, or whatever the shaper has in this place, are in the upper half of `var2`.
+pub func:category_of = int64(GlyphInfo:g) pure never fails { pass (((g.var2 >> 16u32) & 255u32) => int64); };
+pub func:place_of = int64(GlyphInfo:g) pure never fails { pass ((g.var2 >> 24u32) => int64); };
+pub func:with_kind = GlyphInfo(GlyphInfo:g, int64:category, int64:place) pure never fails {
+    GlyphInfo:r = g;
+    r.var2 = (g.var2 & 65535u32) | ((((category & 255i64) << 16i64) | ((place & 255i64) << 24i64)) =>! uint32);
+    pass r;
+};
+pub func:category_at = int64(Buffer->:b, int64:i) never fails { pass (raw category_of(raw info_at(b, i))); };
+pub func:place_in = int64(Buffer->:b, int64:i) never fails { pass (raw place_of(raw info_at(b, i))); };
+pub func:put_category = NIL(Buffer->:b, int64:i, int64:category) never fails { GlyphInfo:g = raw info_at(b, i); drop put_info(b, i, raw with_kind(g, category, raw place_of(g))); pass NIL; };
+pub func:put_place = NIL(Buffer->:b, int64:i, int64:place) never fails { GlyphInfo:g = raw info_at(b, i); drop put_info(b, i, raw with_kind(g, raw category_of(g), place)); pass NIL; };
+
+// Whether a glyph has one of the categories in a set of bits. Of ligatures nobody knows what they are.
+pub func:is_one = bool(GlyphInfo:g, int64:set) never fails { pass (((g.var1 & LIGATED) == 0u32) && (((set >> ((raw category_of(g)) & 63i64)) & 1i64) != 0i64)); };
+pub func:in_set = bool(int64:category, int64:set) pure never fails { pass (((set >> (category & 63i64)) & 1i64) != 0i64); };
+
+pub func:turn_on = NIL(Buffer->:b, int64:i, uint32:mask) never fails { GlyphInfo:g = raw info_at(b, i); g.mask_flags = g.mask_flags | mask; drop put_info(b, i, g); pass NIL; };
+
+// Takes a glyph out and puts it in at another place.
+pub func:move_info = NIL(Buffer->:b, int64:from, int64:to) never fails {
+    GlyphInfo:g = raw info_at(b, from);
+    int64:i = from;
+    while (i < to) decreases (to - i) { drop put_info(b, i, raw info_at(b, i + 1i64)); i = i + 1i64; }
+    while (i > to) decreases (i - to) { drop put_info(b, i, raw info_at(b, i - 1i64)); i = i - 1i64; }
+    drop put_info(b, to, g);
+    pass NIL;
+};
+
+// --- Syllables -------------------------------------------------------------
+
+// Each glyph has the kind of its syllable and, above that, a number from 1 to 15 that is another one for the next syllable.
+pub func:syllable_kind = int64(GlyphInfo:g) never fails { pass (((raw syllable_of(g)) & 15u32) => int64); };
+pub func:put_syllable = NIL(Buffer->:b, int64:i, int64:syllable) never fails {
+    GlyphInfo:g = raw info_at(b, i);
+    g.var1 = (g.var1 & 16777215u32) | (((syllable & 255i64) << 24i64) =>! uint32);
+    drop put_info(b, i, g);
+    pass NIL;
+};
+pub func:mark_syllable = NIL(Buffer->:b, int64:start, int64:stop, int64:syllable) never fails {
+    int64:i = start;
+    while (i < stop) decreases (stop - i) { drop put_syllable(b, i, syllable); i = i + 1i64; }
+    pass NIL;
+};
+
+pub fixed int64:LONGEST_SYLLABLE = 64i64;           // what is longer is worked on in pieces
+
+// Where the syllable that begins at `start` ends, or a piece of it. Always behind `start`
+pub func:next_piece = int64(Buffer->:b, int64:start) never fails {
+    int64:most = is (b.len - start > LONGEST_SYLLABLE) : (start + LONGEST_SYLLABLE) : b.len;
+    uint32:syllable = raw syllable_of(raw info_at(b, start));
+    int64:i = start + 1i64;
+    while (i < most) decreases (most - i) { if ((raw syllable_of(raw info_at(b, i))) != syllable) { break; } i = i + 1i64; }
+    pass i;
+};
+
+// The first piece of a long syllable goes from `start` to `stop`: all its pieces get numbers of their own, so that they stay the same when lookups change what is in them.
+// They stay in one cluster.
+pub func:note_pieces = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    if ((stop - start < LONGEST_SYLLABLE) || (stop >= b.len)) { pass NIL; }
+    uint32:syllable = raw syllable_of(raw info_at(b, start));
+    int64:last = stop;
+    while (last < b.len) decreases (b.len - last) { if ((raw syllable_of(raw info_at(b, last))) != syllable) { break; } last = last + 1i64; }
+    if (last == stop) { pass NIL; }
+    drop merge_clusters(b, start, last);
+    int64:own = (syllable >> 4u32) => int64;
+    int64:before = is (start > 0i64) : ((raw syllable_of(raw info_at(b, start - 1i64))) >> 4u32) => int64 : 0i64;
+    int64:one = 1i64;
+    while ((one < 4i64) && ((one == before) || (one == own))) decreases (4i64 - one) { one = one + 1i64; }
+    int64:other = one + 1i64;
+    while ((other < 6i64) && ((other == before) || (other == own))) decreases (6i64 - other) { other = other + 1i64; }
+    int64:kind = (syllable & 15u32) => int64;
+    int64:at = start;
+    while (last - at > LONGEST_SYLLABLE) decreases (last - at) {
+        drop mark_syllable(b, at, at + LONGEST_SYLLABLE, (one << 4i64) | kind);
+        int64:t = one;
+        one = other;
+        other = t;
+        at = at + LONGEST_SYLLABLE;
+    }
+    pass NIL;
+};
+
+// The longest syllable from `from` on
+pub func:syllable_from = Syllable(Buffer->:b, Machine:m, int64:from) never fails {
+    Syllable:best = Syllable{ stop: from + 1i64, kind: 0i64 };
+    int64:state = 1i64;
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) {
+        MachineStep:s = raw machine_step(m, state, raw category_at(b, i));
+        if (s.state == 0i64) { break; }
+        state = s.state;
+        i = i + 1i64;
+        if (s.kind > 0i64) { best = Syllable{ stop: i, kind: s.kind - 1i64 }; }
+    }
+    pass best;
+};
+
+// Marks the syllables of a text whose characters have their categories. `broken` is the kind of those that begin with a mark.
+pub func:find_syllables = NIL(Buffer->:b, Machine:m, int64:broken) never fails {
+    int64:number = 1i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        Syllable:s = raw syllable_from(b, m, i);
+        if (s.kind == broken) { b.scratch = b.scratch | HAS_BROKEN_SYLLABLE; }
+        drop mark_syllable(b, i, s.stop, (number << 4i64) | s.kind);
+        number = is (number == 15i64) : 1i64 : (number + 1i64);
+        i = is (s.stop > i) : s.stop : (i + 1i64);
+    }
+    pass NIL;
+};
+// No line may break in them.
+pub func:keep_syllables = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:stop = raw next_piece(b, i);
+        drop note_pieces(b, i, stop);
+        drop unsafe_to_break(b, i, stop);
+        i = stop;
+    }
+    pass NIL;
+};
+
+// --- Dotted circles --------------------------------------------------------
+
+pub fixed uint32:CIRCLE = 9676u32;
+
+// Broken syllables get the glyph of a dotted circle, behind characters of the category `behind`, which is -1 for none. Says whether there are new glyphs.
+pub func:insert_circles = bool(Buffer->:b, int64:glyph, int64:broken, int64:category, int64:place, int64:behind) never fails {
+    if (((b.flags & SHAPE_NO_DOTTED_CIRCLES) != 0u32) || ((b.scratch & HAS_BROKEN_SYLLABLE) == 0u32) || (glyph == 0i64)) { pass false; }
+    drop clear_output(b);
+    uint32:last = 0u32;
+    while ((b.idx < b.len) && b.ok) decreases (b.len - b.idx) {
+        GlyphInfo:g = raw cur(b);
+        uint32:syllable = raw syllable_of(g);
+        if ((syllable != last) && ((raw syllable_kind(g)) == broken)) {
+            last = syllable;
+            g.glyph_id = (glyph & 4294967295i64) =>! uint32;
+            g.var1 = syllable << 24u32;
+            g.var2 = 0u32;
+            while ((b.idx < b.len) && b.ok) decreases (b.len - b.idx) {
+                GlyphInfo:first = raw cur(b);
+                if (((raw syllable_of(first)) != syllable) || ((raw category_of(first)) != behind)) { break; }
+                drop next_glyph(b);
+            }
+            drop output_info(b, raw with_kind(g, category, place));
+            // The rest of the syllable, whose first glyph wouldn't make this loop come to an end
+            if ((b.idx < b.len) && b.ok) { if ((raw syllable_of(raw cur(b))) == syllable) { drop next_glyph(b); } }
+        } else { drop next_glyph(b); }
+    }
+    discard(raw sync(b));
+    pass true;
+};
+
+// --- Vowels that look like others ------------------------------------------
+
+// Character `n` from the current one on. Those that aren't drawn don't count.
+func:drawn_ahead = uint32(Buffer->:b, int64:n) never fails {
+    int64:i = b.idx;
+    int64:left = n;
+    while ((left > 0i64) && (i < b.len)) decreases left {
+        i = i + 1i64;
+        while (i < b.len) decreases (b.len - i) { if (!(raw ignorable(raw info_at(b, i)))) { break; } i = i + 1i64; }
+        left = left - 1i64;
+    }
+    pass (is (i < b.len) : (raw info_at(b, i)).glyph_id : 0u32);
+};
+func:next_drawn = NIL(Buffer->:b) never fails {
+    if (!b.ok) { pass NIL; }
+    drop next_glyph(b);
+    while ((b.idx < b.len) && b.ok) decreases (b.len - b.idx) { if (!(raw ignorable(raw cur(b)))) { break; } drop next_glyph(b); }
+    pass NIL;
+};
+
+// How many characters from the current one on are one of those vowels, 0 for none
+func:lookalike = int64(Buffer->:b, int64:from, int64:stop, int64:count) never fails {
+    uint32:first = (raw cur(b)).glyph_id;
+    int64:i = from;
+    while (i < stop) decreases (stop - i) {
+        int64:k = i * 3i64;
+        if ((k >= 0i64) && (k < 298i64)) {
+            if ((CIRCLE_CHARS[k] == first) && (CIRCLE_CHARS[k + 1i64] == (raw drawn_ahead(b, 1i64)))) {
+                if (CIRCLE_CHARS[k + 2i64] == 0u32) { pass 2i64; }
+                if ((b.idx + 2i64 < count) && (CIRCLE_CHARS[k + 2i64] == (raw drawn_ahead(b, 2i64)))) { pass 3i64; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// A vowel and a sign that together look like another vowel get a dotted circle between them, for the scripts that have such (Unicode has a character for the other one).
+pub func:part_vowels = NIL(Buffer->:b, uint32:script) never fails {
+    if ((b.flags & SHAPE_NO_DOTTED_CIRCLES) != 0u32) { pass NIL; }
+    int64:from = 0i64;
+    while (from < CIRCLES) decreases (CIRCLES - from) { if (CIRCLE_SCRIPT[from] == script) { break; } from = from + 1i64; }
+    int64:stop = from;
+    while (stop < CIRCLES) decreases (CIRCLES - stop) { if (CIRCLE_SCRIPT[stop] != script) { break; } stop = stop + 1i64; }
+    if (stop == from) { pass NIL; }
+    int64:count = b.len;
+    drop clear_output(b);
+    while ((b.idx + 1i64 < count) && b.ok) decreases (count - b.idx) {
+        int64:start = b.out_len;
+        int64:n = raw lookalike(b, from, stop, count);
+        if (n == 3i64) { drop next_drawn(b); }
+        drop next_drawn(b);
+        if (n != 0i64) {
+            drop output_glyph(b, CIRCLE);
+            if (b.ok) {
+                GlyphInfo:g = raw prev(b);
+                drop put_out(b, b.out_len - 1i64, raw with_character(g, raw character_props(b, CIRCLE)));
+            }
+            drop next_drawn(b);
+            drop unsafe_to_break_in_out(b, start, b.out_len);
+        }
+    }
+    discard(raw sync(b));
+    pass NIL;
+};

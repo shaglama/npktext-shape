@@ -187,23 +187,34 @@ pub enum:Machine = { Indic; Use; Myanmar; Khmer; };
 #[derive(Copy)]
 pub struct:Syllable = { int64:stop; int64:kind; };
 
+// One category further in a machine: the state, 0 when no syllable goes on like this, and the kind of the syllable that could end here plus 1, or 0. A syllable begins in
+// state 1.
+#[derive(Copy)]
+pub struct:MachineStep = { int64:state; int64:kind; };
+pub func:machine_step = MachineStep(Machine:m, int64:state, int64:category) never fails {
+    int64:c = category & 63i64;
+    int64:next = 0i64;
+    int64:kind = 0i64;
+    pick (m) {
+        (Machine.Indic)   { next = INDIC_NEXT[state * INDIC_CLASSES + (INDIC_CLASS[c] => int64)] => int64; kind = INDIC_KIND[next] => int64; },
+        (Machine.Use)     { next = USE_NEXT[state * USE_CLASSES + (USE_CLASS[c] => int64)] => int64; kind = USE_KIND[next] => int64; },
+        (Machine.Myanmar) { next = MYANMAR_NEXT[state * MYANMAR_CLASSES + (MYANMAR_CLASS[c] => int64)] => int64; kind = MYANMAR_KIND[next] => int64; },
+        (Machine.Khmer)   { next = KHMER_NEXT[state * KHMER_CLASSES + (KHMER_CLASS[c] => int64)] => int64; kind = KHMER_KIND[next] => int64; }
+    }
+    pass MachineStep{ state: next, kind: kind };
+};
+
 // The longest syllable that begins at `from`, which has to be inside of `categories`: numbers of OT_* or USE_*.
 pub func:next_syllable = Syllable(Machine:m, fixed uint8[]:categories, int64:from) never fails {
     Syllable:best = Syllable{ stop: from + 1i64, kind: 0i64 };
     int64:state = 1i64;
     int64:i = from;
     while ((i >= 0i64) && (i < categories.len)) decreases (categories.len - i) {
-        int64:c = (categories[i] => int64) & 63i64;
-        int64:kind = 0i64;
-        pick (m) {
-            (Machine.Indic)   { state = INDIC_NEXT[state * INDIC_CLASSES + (INDIC_CLASS[c] => int64)] => int64; kind = INDIC_KIND[state] => int64; },
-            (Machine.Use)     { state = USE_NEXT[state * USE_CLASSES + (USE_CLASS[c] => int64)] => int64; kind = USE_KIND[state] => int64; },
-            (Machine.Myanmar) { state = MYANMAR_NEXT[state * MYANMAR_CLASSES + (MYANMAR_CLASS[c] => int64)] => int64; kind = MYANMAR_KIND[state] => int64; },
-            (Machine.Khmer)   { state = KHMER_NEXT[state * KHMER_CLASSES + (KHMER_CLASS[c] => int64)] => int64; kind = KHMER_KIND[state] => int64; }
-        }
-        if (state == 0i64) { break; }
+        MachineStep:s = raw machine_step(m, state, categories[i] => int64);
+        if (s.state == 0i64) { break; }
+        state = s.state;
         i = i + 1i64;
-        if (kind > 0i64) { best = Syllable{ stop: i, kind: kind - 1i64 }; }
+        if (s.kind > 0i64) { best = Syllable{ stop: i, kind: s.kind - 1i64 }; }
     }
     pass best;
 };

@@ -47,6 +47,7 @@ pub fixed uint32:SHAPE_REMOVE_DEFAULT_IGNORABLES   = 2u32;
 pub fixed uint32:SHAPE_PRODUCE_UNSAFE_TO_CONCAT    = 4u32;
 pub fixed uint32:SHAPE_NO_FAST_PATH                = 8u32;
 pub fixed uint32:SHAPE_PRODUCE_SAFE_TO_INSERT_TATWEEL = 16u32;
+pub fixed uint32:SHAPE_NO_DOTTED_CIRCLES           = 32u32;     // for marks without a letter
 
 #[derive(Copy)]
 pub struct:ShapeProps = {

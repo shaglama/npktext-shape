@@ -22,9 +22,11 @@ use "../layout/lookups.npk".*;
 use "../layout/gpos_engine.npk".{finish_offsets};
 use "./feature_map.npk".*;
 use "./fallback.npk".*;
+use "../buffer/normalize.npk".{glyph_of};
 use "./default_hangul_hebrew.npk".*;
 use "./arabic_joining.npk".{arabic_wishes, form_masks, lacks_forms};
 use "./arabic_fallback.npk".{make_own_rules};
+use "./indic2_shaper.npk".{indic_wishes, indic_last_wishes, indic_masks, indic_rules, virama_of};
 
 fixed uint32:TAG_rvrn = 1920365166u32;
 fixed uint32:TAG_ltra = 1819570785u32;
@@ -119,10 +121,12 @@ func:has_wishes = bool(Shaper:how) never fails { pass ((how != Shaper.Default) &
 func:shaper_wishes = NIL(Wishes->:w, Shaper:how, uint32:script, bool:rclt) never fails {
     if (how == Shaper.Hangul) { drop hangul_wishes(w); }
     if (how == Shaper.Arabic) { drop arabic_wishes(w, script == SCRIPT_ARABIC, rclt); }
+    if (how == Shaper.Indic) { drop indic_wishes(w); }
     pass NIL;
 };
 func:shaper_last_wishes = NIL(Wishes->:w, Shaper:how) never fails {
     if (how == Shaper.Hangul) { drop hangul_last_wishes(w); }
+    if (how == Shaper.Indic) { drop indic_last_wishes(w); }
     pass NIL;
 };
 
@@ -178,7 +182,8 @@ pub func:flattening = int64(Shaper:how) never fails {
 func:helps_out = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Arabic)); };
 
 // The shapers that there are. For the others the default one steps in.
-func:is_there = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Zawgyi) || (how == Shaper.Arabic)); };
+func:is_there = bool(Shaper:how) never fails { pass ((how == Shaper.Default) || (how == Shaper.Hangul) || (how == Shaper.Hebrew) || (how == Shaper.Zawgyi) || (how == Shaper.Arabic) ||
+                                                              (how == Shaper.Indic)); };
 
 // Whether a lookup of a list can begin with a glyph. It can't do anything else without looking the glyph up first.
 func:begins_with = bool(fixed uint8[]:t, TableLookups->:l, List<LookupUse>->:used, int64:glyph, bool:positioning) never fails {
@@ -242,7 +247,7 @@ func:make_plan = ShapePlan(fixed uint8[]:file, FaceSlot->:f, FaceLayout->:l, Sha
     while (i < asked.len) decreases (asked.len - i) { drop list_push(@kept, asked[i]); i = i + 1i64; }
     ShapePlan:p = ShapePlan{ face: f.id, dir: props.dir, script: props.script, language: props.language, sub_variation: sub_variation, pos_variation: pos_variation, font: font, asked: move(kept),
                              used: 0i64, how: how, known: known, map: move(m), kern_mask: 0u32, marks_placed: false, flat_marks: false, back: false, guess_places: false, guess_kinds: false, moves: false,
-                             kerns: false, masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw filled(ASCII_COUNT, -1i32) };
+                             kerns: false, masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], indic: NO_INDIC, own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw filled(ASCII_COUNT, -1i32) };
     FeatureUse:kern = raw use_of(@p.map, TAG_kern);
     p.kern_mask = kern.mask;
     p.guess_kinds = l.gdef.classes == 0i64;
@@ -265,6 +270,11 @@ func:make_plan = ShapePlan(fixed uint8[]:file, FaceSlot->:f, FaceLayout->:l, Sha
                 i = i + 1i64;
             }
         }
+    }
+    if (how == Shaper.Indic) {
+        p.masks = raw indic_masks(@p.map);
+        uint32:virama = raw virama_of(props.script);
+        p.indic = raw indic_rules(@p.map, props.script, sub_script.tag, is (virama != 0u32) : (raw glyph_of(raw table_in(file, f.t.cmap), @l.chars, virama)) : 0i64);
     }
     p.simple = (how == Shaper.Default) && (props.dir == Direction.Ltr) && ((raw native_leftward(props.script)) <= 0i64) && !p.kerns;
     if (p.simple) { drop find_inert(@p, file, f, l); }

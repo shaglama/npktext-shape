@@ -63,7 +63,7 @@ step "WP-15, WP-16 glyphs with colours (AT-SHP-11)" python3 -B tests/wp16_color.
 step "WP-17, WP-18 what the tables for layout say, next to HarfBuzz (AT-SHP-12)" python3 -B tests/wp18_tables.py
 step "WP-19 to WP-24 the lookups of GSUB and GPOS, next to HarfBuzz's (AT-SHP-13 to 16)" python3 -B tests/wp24_lookups.py
 step "WP-25 composing, decomposing and ordering of marks, next to HarfBuzz's (AT-SHP-17)" python3 -B tests/wp25_normalize.py
-step "WP-26, WP-27 whole runs of text, next to HarfBuzz's (AT-SHP-18, AT-SHP-19)" python3 -B tests/wp26_shape.py
+step "WP-26 to WP-28 whole runs of text, next to HarfBuzz's (AT-SHP-18 to 20)" python3 -B tests/wp26_shape.py
 step "WP-26 the fast path for plain text, and how long shaping takes (AT-SHP-25)" python3 -B tests/wp26_fast.py
 step "WP-26 the lines of HarfBuzz's own tests, as far as there are shapers for them (AT-SHP-23)" python3 -B tests/harfbuzz_diff_oracle.py
 

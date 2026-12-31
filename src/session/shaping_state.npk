@@ -150,6 +150,24 @@ pub func:map_make = FeatureMap() never fails {
                      stages: raw list_init::<StageEnd>(8i64), moves: raw list_init::<LookupUse>(16i64) };
 };
 
+// For the scripts of India: the lookups of a feature, as places in FeatureMap.subs, and what the shaper has to know of the script and the font
+#[derive(Copy)]
+pub struct:Span = { int64:from; int64:stop; };
+pub fixed Span:NO_SPAN = Span{ from: 0i64, stop: 0i64 };
+#[derive(Copy)]
+pub struct:IndicRules = {
+    uint32:script;
+    bool:older;                   // the font has its rules in the older way, with viramas behind the consonants
+    int64:virama;               // the glyph, 0 when there is none
+    int64:reph_place;           // where a first `ra` goes: POS_*
+    int64:reph_how;             // and how it is written
+    bool:blwf_behind;           // that feature is only for what is behind the main consonant
+    bool:alone;                 // rules that look around don't say whether there is a form
+    Span:rphf; Span:pref; Span:blwf; Span:pstf; Span:vatu;
+};
+pub fixed IndicRules:NO_INDIC = IndicRules{ script: 0u32, older: false, virama: 0i64, reph_place: 0i64, reph_how: 0i64, blwf_behind: false, alone: false,
+                                            rphf: NO_SPAN, pref: NO_SPAN, blwf: NO_SPAN, pstf: NO_SPAN, vatu: NO_SPAN };
+
 pub fixed int64:ASCII_FIRST = 32i64;
 pub fixed int64:ASCII_COUNT = 95i64;
 
@@ -176,6 +194,7 @@ pub struct:ShapePlan = {
     bool:moves;                 // `GPOS` is used
     bool:kerns;                 // the table `kern` is
     uint32[8]:masks;            // of the shaper
+    IndicRules:indic;
     List<LookupUse>:own;        // lookups of the rules that were made for a font without rules for Arabic
 
     bool:simple;                // text can take the fast path

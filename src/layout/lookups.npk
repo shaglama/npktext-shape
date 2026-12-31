@@ -393,7 +393,7 @@ pub func:apply_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[
             if ((raw may_have(info.digest, g.glyph_id)) && ((g.mask_flags & a.mask) != 0u32) && (raw is_seen(a, gdef, g))) { discard(raw apply_here(a, b, t, gdef, coords, l, lookup)); }
             b.idx = b.idx - 1i64;
         }
-        b.idx = 0i64;
+        b.idx = b.len;                          // so that merging clusters between lookups goes as far as in HarfBuzz
         pass NIL;
     }
     if (!a.positioning) { drop clear_output(b); }
@@ -407,4 +407,83 @@ pub func:apply_lookup = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[
     }
     if (!a.positioning) { discard(raw sync(b)); }
     pass NIL;
+};
+
+// --- Asking a lookup -------------------------------------------------------
+
+// Whether a rule of a set is for exactly these glyphs. `alone`: it must not look at others before or behind them.
+func:rule_is_for = bool(Apply->:a, fixed uint8[]:t, Chain:c, bool:alone, Want:input, int64[3]:glyphs, int64:n) never fails {
+    if ((c.input != n) || (alone && ((c.before != 0i64) || (c.after != 0i64)))) { pass false; }
+    int64:i = 1i64;
+    while ((i < n) && (i < 3i64)) decreases (3i64 - i) {
+        if (!(raw fits(a, t, input, raw u16_at(t, c.input_at + (i - 1i64) * 2i64), glyphs[i]))) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+func:set_is_for = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, int64:set, bool:plain, bool:alone, Want:input, int64[3]:glyphs, int64:n) never fails {
+    int64:count = is (set > 0i64) : (raw records_there(t, set + 2i64, raw u16_at(t, set), 2i64)) : 0i64;
+    if (!(raw charge_ops(b, count))) { pass false; }
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        int64:rule = raw part16(t, set, set + 2i64 + i * 2i64);
+        if ((rule > 0i64) && (raw rule_is_for(a, t, raw chain_at(t, rule, plain), alone && !plain, input, glyphs, n))) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+// As HarfBuzz does it: with rules by classes or by sets of glyphs the first glyph has to pass the filter of the lookup, and no more.
+func:around_is_for = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, int64:at, bool:plain, bool:alone, int64[3]:glyphs, int64:n) never fails {
+    int64:format = raw u16_at(t, at);
+    if (format == 3i64) {
+        Want:w = Want{ kind: Wanted.Covered, at: at };
+        if (plain) { pass (raw rule_is_for(a, t, Chain{ before: 0i64, before_at: 0i64, input: raw u16_at(t, at + 2i64), input_at: at + 8i64, after: 0i64, after_at: 0i64, records: 0i64, records_at: 0i64 }, false, w, glyphs, n)); }
+        int64:before = raw u16_at(t, at + 2i64);
+        int64:p = at + 4i64 + before * 2i64;
+        int64:input = raw u16_at(t, p);
+        pass (raw rule_is_for(a, t, Chain{ before: before, before_at: 0i64, input: input, input_at: p + 4i64, after: raw u16_at(t, p + 2i64 + input * 2i64), after_at: 0i64, records: 0i64, records_at: 0i64 },
+                              alone, w, glyphs, n));
+    }
+    if (format == 1i64) {
+        int64:i = raw number_in(a, t, raw part16(t, at, at + 2i64), glyphs[0i64]);
+        int64:set = is ((i >= 0i64) && (i < (raw u16_at(t, at + 4i64)))) : (raw part16(t, at, at + 6i64 + i * 2i64)) : 0i64;
+        pass (raw set_is_for(a, b, t, set, plain, alone, WANT_GLYPH, glyphs, n));
+    }
+    if (format != 2i64) { pass false; }
+    Want:w = Want{ kind: Wanted.Class, at: raw part16(t, at, is (plain) : (at + 4i64) : (at + 6i64)) };
+    int64:c = raw class_in(a, t, w.at, glyphs[0i64]);
+    int64:counted = is (plain) : (at + 6i64) : (at + 10i64);
+    pass (raw set_is_for(a, b, t, is (c < (raw u16_at(t, counted))) : (raw part16(t, at, counted + 2i64 + c * 2i64)) : 0i64, plain, alone, w, glyphs, n));
+};
+
+// Whether a lookup of `GSUB` has something for a text that is these glyphs, of which there are up to three, and nothing else. `alone`: rules that want more text around them
+// don't count.
+pub func:would_replace = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, TableLookups->:l, int64:lookup, int64[3]:glyphs, int64:n, bool:alone) never fails {
+    LookupInfo:info = raw lookup_info(l, lookup);
+    if (!(raw may_have(info.digest, (glyphs[0i64] & 4294967295i64) =>! uint32)) || !(raw charge_ops(b, 1i64 + info.count))) { pass false; }
+    int64:i = 0i64;
+    while (i < info.count) decreases (info.count - i) {
+        PartInfo:p = is (info.first + i < l.parts.count) : l.parts[info.first + i] : NO_PART;
+        i = i + 1i64;
+        if ((p.kind == 5i64) || (p.kind == 6i64)) {
+            if (raw around_is_for(a, b, t, p.at, p.kind == 5i64, alone, glyphs, n)) { pass true; }
+            continue;
+        }
+        if ((p.kind != 4i64) && (n != 1i64)) { continue; }
+        int64:k = raw number_in(a, t, raw part16(t, p.at, p.at + 2i64), glyphs[0i64]);
+        if (k < 0i64) { continue; }
+        if (p.kind != 4i64) { pass true; }
+        int64:set = is (k < (raw u16_at(t, p.at + 4i64))) : (raw part16(t, p.at, p.at + 6i64 + k * 2i64)) : 0i64;
+        int64:count = is (set > 0i64) : (raw records_there(t, set + 2i64, raw u16_at(t, set), 2i64)) : 0i64;
+        if (!(raw charge_ops(b, count))) { pass false; }
+        int64:j = 0i64;
+        while (j < count) decreases (count - j) {
+            int64:lig = raw part16(t, set, set + 2i64 + j * 2i64);
+            // Its parts follow like the input of a rule.
+            Chain:c = Chain{ before: 0i64, before_at: 0i64, input: raw u16_at(t, lig + 2i64), input_at: lig + 4i64, after: 0i64, after_at: 0i64, records: 0i64, records_at: 0i64 };
+            if ((lig > 0i64) && (raw rule_is_for(a, t, c, false, WANT_GLYPH, glyphs, n))) { pass true; }
+            j = j + 1i64;
+        }
+    }
+    pass false;
 };

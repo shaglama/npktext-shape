@@ -79,7 +79,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--show", type=int, default=0)
     parser.add_argument("--only", default="", help="a part of the names of the .tests files")
-    parser.add_argument("--least", type=float, default=81, help="percent of the lines that have to be right; 99.5 when all shapers are there")
+    parser.add_argument("--least", type=float, default=85, help="percent of the lines that have to be right; 99.5 when all shapers are there")
     args = parser.parse_args()
     program, fonts = Program(ROOT / "src/bin/npk_hb_shape.npk"), Fonts()
     asked, out = [], Counter()

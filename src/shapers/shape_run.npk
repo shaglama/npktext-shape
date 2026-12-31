@@ -22,6 +22,8 @@ use "./feature_map.npk".*;
 use "./fallback.npk".*;
 use "./fallback_marks.npk".*;
 use "./default_hangul_hebrew.npk".*;
+use "./syllables.npk".{find_syllables, keep_syllables, part_vowels, CIRCLE};
+use "./indic2_shaper.npk".{note_indic_kinds, indic_first_order, indic_last_order};
 use "./arabic_joining.npk".{join_letters, mark_forms, note_stretches, stretch_marks};
 use "./plan_compiler.npk".*;
 
@@ -301,14 +303,20 @@ func:use_own_rules = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, fixed int32[
     pass NIL;
 };
 
-func:between_stages = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p, Pause:what) never fails {
+func:between_stages = NIL(Apply->:a, Buffer->:b, fixed uint8[]:cmap, fixed uint8[]:gsub, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p, Around->:around, Pause:what) never fails {
+    bool:new = false;
     if (what == Pause.ForgetSubstitutions) { drop forget_substitutions(b); }
     if (what == Pause.Stretch) { drop note_stretches(b, @p.map); }
     if (what == Pause.ArabicFallback) { drop use_own_rules(a, b, gdef, coords, l, @p.own); }
+    if (what == Pause.IndicSyllables) { drop find_syllables(b, Machine.Indic, INDIC_BROKEN_CLUSTER); drop keep_syllables(b); }
+    if (what == Pause.IndicFirstOrder) { new = raw indic_first_order(a, b, gsub, @l.subs, @p.map, @p.indic, p.masks, raw glyph_of(cmap, @l.chars, CIRCLE)); }
+    if (what == Pause.IndicLastOrder) { drop indic_last_order(b, @p.indic, p.masks, around); }
+    if (new) { drop note_glyphs(a, b); }
     pass NIL;
 };
 
-func:replace_glyphs_by_plan = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p) never fails {
+func:replace_glyphs_by_plan = NIL(Apply->:a, Buffer->:b, fixed uint8[]:cmap, fixed uint8[]:gsub, fixed uint8[]:gdef, fixed int32[]:coords, FaceLayout->:l, ShapePlan->:p,
+                                  Around->:around) never fails {
     a.positioning = false;
     int64:i = 0i64;
     int64:k = 0i64;
@@ -317,7 +325,7 @@ func:replace_glyphs_by_plan = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, fix
             drop use_lookup(a, b, gsub, gdef, coords, @l.subs, p.map.subs[i]);
             i = i + 1i64;
         }
-        drop between_stages(a, b, gdef, coords, l, p, p.map.stages[k].pause);
+        drop between_stages(a, b, cmap, gsub, gdef, coords, l, p, around, p.map.stages[k].pause);
         k = k + 1i64;
     }
     pass NIL;
@@ -405,11 +413,13 @@ pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, f
     drop form_clusters(b);
     a.leftwards = raw goes_left(b, props.script, asked_left);
     if (a.leftwards != asked_left) { drop reverse_graphemes(b); }
+    if (p.how == Shaper.Indic) { drop part_vowels(b, props.script); }
     if (p.how == Shaper.Hangul) { drop prepare_hangul(b, w, file, f, @l.chars, coords); }
     if (asked_left) { drop mirror(b, cmap, @l.chars, raw one_mask(@p.map, TAG_rtlm)); }
     drop normalize(b, cmap, @l.chars, p.how, p.marks_placed);
     if ((b.scratch & HAS_FRACTION_SLASH) != 0u32) { drop mark_fractions(b, @p.map, a.leftwards); }
     if (p.how == Shaper.Hangul) { drop hangul_masks(b, @p.map); }
+    if (p.how == Shaper.Indic) { drop note_indic_kinds(b); }
     if (p.how == Shaper.Arabic) { drop join_letters(b, around); drop mark_forms(b, p.masks); }
     drop mark_ranges(b, @p.map, asked);
     if (p.guess_places) { drop find_places(b); }
@@ -417,7 +427,7 @@ pub func:shape_buffer = bool(Apply->:a, Buffer->:b, GlyfWork->:w, CffWork->:c, f
     drop begin_kinds(a, b, gdef);
     drop note_glyphs(a, b);
     if (p.guess_kinds) { drop guess_kinds(b); }
-    drop replace_glyphs_by_plan(a, b, raw table_in(file, f.t.gsub), gdef, coords, l, p);
+    drop replace_glyphs_by_plan(a, b, cmap, raw table_in(file, f.t.gsub), gdef, coords, l, p, around);
     bool:fine = b.ok;
     b.ok = true;
     b.have_output = false;

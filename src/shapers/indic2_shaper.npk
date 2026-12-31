@@ -1,0 +1,609 @@
+mod:indic2_shaper;
+
+// The nine scripts of India with rules of their own: Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada and Malayalam. A syllable is written in the
+// order in which it is spoken and drawn in another one: vowel signs go before the consonants that they follow, a first `ra` goes to the end and above. This is done
+// twice, before the font makes its half and joined forms and after it, because the places depend on which ones it has.
+//
+// After HarfBuzz's hb-ot-shaper-indic.cc. Where the specification and other shapers differ it says why it does what it does; this library follows it in everything.
+use "../ucd/ucd_lookup.npk".*;
+use "../buffer/hb_buffer.npk".*;
+use "../buffer/glyph_props.npk".*;
+use "../buffer/normalize.npk".{swap_infos};
+use "../layout/gdef_common.npk".{LayoutTable};
+use "../layout/lookups.npk".{TableLookups, would_replace};
+use "./feature_map.npk".*;
+use "./syllables.npk".*;
+
+fixed uint32:TAG_nukt = 1853188980u32;
+fixed uint32:TAG_akhn = 1634429038u32;
+fixed uint32:TAG_rphf = 1919969382u32;
+fixed uint32:TAG_rkrf = 1919644262u32;
+fixed uint32:TAG_pref = 1886545254u32;
+fixed uint32:TAG_blwf = 1651275622u32;
+fixed uint32:TAG_abvf = 1633842790u32;
+fixed uint32:TAG_half = 1751215206u32;
+fixed uint32:TAG_pstf = 1886614630u32;
+fixed uint32:TAG_vatu = 1986098293u32;
+fixed uint32:TAG_cjct = 1667916660u32;
+fixed uint32:TAG_init = 1768843636u32;
+fixed uint32:TAG_pres = 1886545267u32;
+fixed uint32:TAG_abvs = 1633842803u32;
+fixed uint32:TAG_blws = 1651275635u32;
+fixed uint32:TAG_psts = 1886614643u32;
+fixed uint32:TAG_haln = 1751215214u32;
+fixed uint32:TAG_locl = 1819239276u32;
+fixed uint32:TAG_ccmp = 1667460464u32;
+fixed uint32:TAG_liga = 1818847073u32;
+
+fixed uint32:IN_SYLLABLE = 76u32;               // PER_SYLLABLE | SEES_JOINERS
+
+// First one feature after the other, then the rest together, when the order is the last one
+pub func:indic_wishes = NIL(Wishes->:w) never fails {
+    drop end_stage(w, Pause.IndicSyllables);
+    drop enable(w, TAG_locl, PER_SYLLABLE);
+    drop enable(w, TAG_ccmp, PER_SYLLABLE);
+    drop end_stage(w, Pause.IndicFirstOrder);
+    drop enable(w, TAG_nukt, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_akhn, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop offer(w, TAG_rphf, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_rkrf, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop offer(w, TAG_pref, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop offer(w, TAG_blwf, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop offer(w, TAG_abvf, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop offer(w, TAG_half, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop offer(w, TAG_pstf, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_vatu, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop enable(w, TAG_cjct, IN_SYLLABLE); drop end_stage(w, Pause.Nothing);
+    drop end_stage(w, Pause.IndicLastOrder);
+    drop offer(w, TAG_init, IN_SYLLABLE);
+    drop enable(w, TAG_pres, IN_SYLLABLE);
+    drop enable(w, TAG_abvs, IN_SYLLABLE);
+    drop enable(w, TAG_blws, IN_SYLLABLE);
+    drop enable(w, TAG_psts, IN_SYLLABLE);
+    drop enable(w, TAG_haln, IN_SYLLABLE);
+    pass NIL;
+};
+pub func:indic_last_wishes = NIL(Wishes->:w) never fails {
+    drop wish(w, TAG_liga, ON_EVERYWHERE, 0i64);
+    drop end_stage(w, Pause.Nothing);
+    pass NIL;
+};
+
+// The place of each mask in ShapePlan.masks
+fixed int64:RPHF = 0i64;
+fixed int64:PREF = 1i64;
+fixed int64:BLWF = 2i64;
+fixed int64:ABVF = 3i64;
+fixed int64:HALF = 4i64;
+fixed int64:PSTF = 5i64;
+fixed int64:INIT = 6i64;
+pub func:indic_masks = uint32[8](FeatureMap->:m) never fails {
+    pass [raw one_mask(m, TAG_rphf), raw one_mask(m, TAG_pref), raw one_mask(m, TAG_blwf), raw one_mask(m, TAG_abvf), raw one_mask(m, TAG_half), raw one_mask(m, TAG_pstf),
+          raw one_mask(m, TAG_init), 0u32];
+};
+
+fixed int64:REPH_BY_ORDER = 0i64;               // `ra` and a virama
+fixed int64:REPH_BY_JOINER = 1i64;              // and a joiner behind them
+fixed int64:REPH_ITSELF = 2i64;                 // a character of its own
+
+fixed uint32[9]:INDIC_SCRIPTS = [ SCRIPT_DEVANAGARI, SCRIPT_BENGALI, SCRIPT_GURMUKHI, SCRIPT_GUJARATI, SCRIPT_ORIYA, SCRIPT_TAMIL, SCRIPT_TELUGU, SCRIPT_KANNADA, SCRIPT_MALAYALAM ];
+fixed uint32[9]:VIRAMAS = [ 2381u32, 2509u32, 2637u32, 2765u32, 2893u32, 3021u32, 3149u32, 3277u32, 3405u32 ];
+fixed int64[9]:REPH_PLACES = [ POS_BEFORE_POST, POS_AFTER_SUB, POS_BEFORE_SUB, POS_BEFORE_POST, POS_AFTER_MAIN, POS_AFTER_POST, POS_AFTER_POST, POS_AFTER_POST, POS_AFTER_MAIN ];
+
+func:span_of = Span(FeatureMap->:m, uint32:tag) never fails {
+    FeatureUse:u = raw use_of(m, tag);
+    if ((u.tag == 0u32) || (u.stage < 0i64)) { pass NO_SPAN; }
+    int64:from = is ((u.stage > 0i64) && (u.stage <= m.stages.count)) : m.stages[u.stage - 1i64].last : 0i64;
+    pass Span{ from: from, stop: is (u.stage < m.stages.count) : m.stages[u.stage].last : m.subs.count };
+};
+
+pub func:indic_script = int64(uint32:script) never fails {
+    int64:i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) { if (INDIC_SCRIPTS[i] == script) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+pub func:virama_of = uint32(uint32:script) never fails {
+    int64:i = raw indic_script(script);
+    pass (is ((i >= 0i64) && (i < 9i64)) : VIRAMAS[i] : 0u32);
+};
+// What the first order wants to know of the font. `chosen` is the tag under which it has the rules of the script, `virama` the glyph for it.
+pub func:indic_rules = IndicRules(FeatureMap->:m, uint32:script, uint32:chosen, int64:virama) never fails {
+    int64:i = raw indic_script(script);
+    bool:older = (i >= 0i64) && ((chosen & 255u32) != 50u32);             // the new tags have a 2 at the end
+    int64:how = REPH_BY_ORDER;
+    if (script == SCRIPT_TELUGU) { how = REPH_BY_JOINER; }
+    if (script == SCRIPT_MALAYALAM) { how = REPH_ITSELF; }
+    pass IndicRules{ script: script, older: older, virama: virama, reph_place: is ((i >= 0i64) && (i < 9i64)) : REPH_PLACES[i] : POS_BEFORE_POST, reph_how: how,
+                     blwf_behind: (script == SCRIPT_TELUGU) || (script == SCRIPT_KANNADA), alone: !older && (script != SCRIPT_MALAYALAM),
+                     rphf: raw span_of(m, TAG_rphf), pref: raw span_of(m, TAG_pref), blwf: raw span_of(m, TAG_blwf), pstf: raw span_of(m, TAG_pstf), vatu: raw span_of(m, TAG_vatu) };
+};
+
+// Whether the lookups of a feature do something with these glyphs alone
+func:has_form = bool(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->:l, FeatureMap->:m, Span:s, int64[3]:glyphs, int64:n, bool:alone) never fails {
+    int64:i = s.from;
+    while ((i < s.stop) && (i < m.subs.count) && b.ok) decreases (s.stop - i) {
+        if (i < 0i64) { pass false; }
+        if (raw would_replace(a, b, gsub, l, m.subs[i].lookup, glyphs, n, alone)) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+// --- Categories ------------------------------------------------------------
+
+fixed int64:JOINERS = 96i64;                    // ZWNJ and ZWJ, as bits of OT_*
+fixed int64:HALANT = 16i64;
+fixed int64:ZWJ_ONLY = 64i64;
+fixed int64:RA_ONLY = 32768i64;
+fixed int64:CONSONANTS = 363526i64;             // C, V, PLACEHOLDER, DOTTEDCIRCLE, RA, CM, CS
+fixed int64:SIGNS = 8320i64;                    // M, MPST: vowel signs
+fixed int64:FOLLOWERS = 69752i64;               // N, H, RS, CM and the joiners: they stay with what is before them
+
+pub func:note_indic_kinds = NIL(Buffer->:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        GlyphInfo:g = raw info_at(b, i);
+        IndicKind:k = raw indic_kind(g.glyph_id);
+        drop put_info(b, i, raw with_kind(g, k.category => int64, k.position => int64));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:is_at = bool(Buffer->:b, int64:i, int64:set) never fails { pass (raw is_one(raw info_at(b, i), set)); };
+func:is_kind = bool(Buffer->:b, int64:i, uint8:category) never fails { pass ((raw category_at(b, i)) == (category => int64)); };        // even when it is a ligature
+
+// Where a consonant goes when it isn't the main one depends on what forms the font has for it.
+func:consonant_place = int64(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->:l, FeatureMap->:m, IndicRules->:r, int64:glyph) never fails {
+    // Newer fonts have the virama first, older ones last, and some have it wrong.
+    int64[3]:one = [r.virama, glyph, 0i64];
+    int64[3]:two = [glyph, r.virama, 0i64];
+    if ((raw has_form(a, b, gsub, l, m, r.blwf, one, 2i64, r.alone)) || (raw has_form(a, b, gsub, l, m, r.blwf, two, 2i64, r.alone)) ||
+        (raw has_form(a, b, gsub, l, m, r.vatu, one, 2i64, r.alone)) || (raw has_form(a, b, gsub, l, m, r.vatu, two, 2i64, r.alone))) { pass POS_BELOW_C; }
+    if ((raw has_form(a, b, gsub, l, m, r.pstf, one, 2i64, r.alone)) || (raw has_form(a, b, gsub, l, m, r.pstf, two, 2i64, r.alone))) { pass POS_POST_C; }
+    if ((raw has_form(a, b, gsub, l, m, r.pref, one, 2i64, r.alone)) || (raw has_form(a, b, gsub, l, m, r.pref, two, 2i64, r.alone))) { pass POS_POST_C; }
+    pass POS_BASE_C;
+};
+func:place_consonants = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->:l, FeatureMap->:m, IndicRules->:r) never fails {
+    if (r.virama == 0i64) { pass NIL; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((raw place_in(b, i)) == POS_BASE_C) { drop put_place(b, i, raw consonant_place(a, b, gsub, l, m, r, (raw info_at(b, i)).glyph_id => int64)); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- The first order -------------------------------------------------------
+
+#[derive(Copy)]
+struct:Main = { int64:at; bool:reph; };         // the main consonant, and whether the syllable begins with a `ra` that goes above
+
+func:past_joiners = int64(Buffer->:b, int64:from, int64:stop) never fails {
+    int64:i = from;
+    while (i < stop) decreases (stop - i) { if (!(raw is_at(b, i, JOINERS))) { break; } i = i + 1i64; }
+    pass i;
+};
+
+// The main consonant is the last one that has no form below or behind another one.
+func:find_main = Main(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->:l, FeatureMap->:m, IndicRules->:r, uint32:rphf, int64:start, int64:stop) never fails {
+    Main:o = Main{ at: stop, reph: false };
+    int64:least = start;
+    if ((rphf != 0u32) && (start + 3i64 <= stop) && (((r.reph_how == REPH_BY_ORDER) && !(raw is_at(b, start + 2i64, JOINERS))) ||
+                                                    ((r.reph_how == REPH_BY_JOINER) && (raw is_kind(b, start + 2i64, OT_ZWJ))))) {
+        bool:three = r.reph_how == REPH_BY_JOINER;
+        int64[3]:glyphs = [(raw info_at(b, start)).glyph_id => int64, (raw info_at(b, start + 1i64)).glyph_id => int64, is (three) : (raw info_at(b, start + 2i64)).glyph_id => int64 : 0i64];
+        if ((raw has_form(a, b, gsub, l, m, r.rphf, glyphs, 2i64, r.alone)) || (three && (raw has_form(a, b, gsub, l, m, r.rphf, glyphs, 3i64, r.alone)))) {
+            least = raw past_joiners(b, start + 2i64, stop);
+            o = Main{ at: start, reph: true };
+        }
+    }
+    else if ((r.reph_how == REPH_ITSELF) && (raw is_kind(b, start, OT_REPHA))) {
+        least = raw past_joiners(b, start + 1i64, stop);
+        o = Main{ at: start, reph: true };
+    }
+    bool:below = false;
+    int64:i = stop;
+    while (i > start) decreases i {
+        i = i - 1i64;
+        if (raw is_at(b, i, CONSONANTS)) {
+            int64:place = raw place_in(b, i);
+            o.at = i;
+            if ((place != POS_BELOW_C) && ((place != POS_POST_C) || below)) { break; }
+            if (place == POS_BELOW_C) { below = true; }
+        }
+        // A joiner behind a virama asks for a half form, so that nothing before it is the main consonant.
+        else if ((start < i) && (raw is_kind(b, i, OT_ZWJ)) && (raw is_kind(b, i - 1i64, OT_H))) { break; }
+        if (i <= least) { break; }
+    }
+    if (o.reph && (o.at == start) && (least - o.at <= 2i64)) { o.reph = false; }          // it is the only consonant
+    pass o;
+};
+
+// Older rules want the first virama behind the main consonant after the last consonant.
+func:move_virama = NIL(Buffer->:b, bool:only_one, int64:main, int64:stop) never fails {
+    int64:i = main + 1i64;
+    while (i < stop) decreases (stop - i) {
+        if (raw is_kind(b, i, OT_H)) {
+            int64:j = stop - 1i64;
+            while (j > i) decreases j { if ((raw is_at(b, j, CONSONANTS)) || (only_one && (raw is_kind(b, j, OT_H)))) { break; } j = j - 1i64; }
+            if ((j > i) && !(raw is_kind(b, j, OT_H))) { drop move_info(b, i, j); }
+            pass NIL;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Marks go where the character goes that they are on.
+func:attach_marks = NIL(Buffer->:b, int64:start, int64:main, int64:stop) never fails {
+    int64:last = POS_START;
+    int64:i = start;
+    while (i < stop) decreases (stop - i) {
+        int64:category = raw category_at(b, i);
+        if (raw in_set(category, FOLLOWERS)) {
+            drop put_place(b, i, last);
+            if ((category == (OT_H => int64)) && (last == POS_PRE_M)) {              // but a virama doesn't go to the left with a vowel sign
+                int64:j = i;
+                while (j > start) decreases j {
+                    int64:place = raw place_in(b, j - 1i64);
+                    if (place != POS_PRE_M) { drop put_place(b, i, place); break; }
+                    j = j - 1i64;
+                }
+            }
+        }
+        else if ((raw place_in(b, i)) != POS_SMVD) {
+            last = raw place_in(b, i);
+            if ((category == (OT_MPST => int64)) && (i > start) && (raw is_kind(b, i - 1i64, OT_SM))) { drop put_place(b, i - 1i64, last); }
+        }
+        i = i + 1i64;
+    }
+    // Consonants behind the main one have with them all since the last consonant or vowel sign.
+    int64:from = main;
+    i = main + 1i64;
+    while (i < stop) decreases (stop - i) {
+        if (raw is_at(b, i, CONSONANTS)) {
+            int64:place = raw place_in(b, i);
+            int64:j = from + 1i64;
+            while (j < i) decreases (i - j) { if ((raw place_in(b, j)) < POS_SMVD) { drop put_place(b, j, place); } j = j + 1i64; }
+            from = i;
+        }
+        else if (raw in_set(raw category_at(b, i), SIGNS)) { from = i; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// By their places. What is equal keeps its order.
+func:sort_places = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+    int64:i = start + 1i64;
+    while (i < stop) decreases (stop - i) {
+        int64:place = raw place_in(b, i);
+        int64:j = i;
+        while (j > start) decreases j { if ((raw place_in(b, j - 1i64)) <= place) { break; } j = j - 1i64; }
+        if (j < i) { drop move_info(b, i, j); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Several vowel signs to the left were in the order in which they are spoken; each keeps its marks behind it.
+func:turn_signs = NIL(Buffer->:b, int64:first, int64:last) never fails {
+    if (first >= last) { pass NIL; }
+    drop reverse_range(b, first, last + 1i64);
+    int64:i = first;
+    int64:j = first;
+    while (j <= last) decreases (last + 1i64 - j) {
+        if (raw in_set(raw category_at(b, j), SIGNS)) { drop reverse_range(b, i, j + 1i64); i = j + 1i64; }
+        j = j + 1i64;
+    }
+    pass NIL;
+};
+
+// Behind the main consonant, what has changed places becomes one cluster: the places before are in the syllable bytes. Before it the last order does that.
+func:merge_moved = NIL(Buffer->:b, int64:start, int64:main, int64:stop) never fails {
+    int64:i = main;
+    while (i < stop) decreases (stop - i) {
+        int64:from = (raw syllable_of(raw info_at(b, i))) => int64;
+        if (from != 255i64) {
+            int64:least = i;
+            int64:most = i;
+            int64:j = start + from;
+            int64:left = stop - start;
+            while ((j != i) && (left > 0i64)) decreases left {
+                if (j < least) { least = j; }
+                if (j > most) { most = j; }
+                int64:next = start + ((raw syllable_of(raw info_at(b, j))) => int64);
+                drop put_syllable(b, j, 255i64);
+                j = next;
+                left = left - 1i64;
+            }
+            drop merge_clusters(b, is (least > main) : least : main, most + 1i64);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:mask_all = NIL(Buffer->:b, int64:from, int64:stop, uint32:mask) never fails {
+    int64:i = from;
+    while (i < stop) decreases (stop - i) { drop turn_on(b, i, mask); i = i + 1i64; }
+    pass NIL;
+};
+
+func:order_first = NIL(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->:l, FeatureMap->:m, IndicRules->:r, uint32[8]:masks, int64:start, int64:stop) never fails {
+    bool:kannada = r.script == SCRIPT_KANNADA;
+    // An old way to write Kannada
+    if (kannada && (start + 3i64 <= stop) && (raw is_at(b, start, RA_ONLY)) && (raw is_at(b, start + 1i64, HALANT)) && (raw is_at(b, start + 2i64, ZWJ_ONLY))) {
+        drop merge_clusters(b, start + 1i64, start + 3i64);
+        drop swap_infos(b, start + 1i64, start + 2i64);
+    }
+    Main:o = raw find_main(a, b, gsub, l, m, r, masks[RPHF], start, stop);
+    int64:main = o.at;
+    int64:i = start;
+    while (i < main) decreases (main - i) { if ((raw place_in(b, i)) > POS_PRE_C) { drop put_place(b, i, POS_PRE_C); } i = i + 1i64; }
+    if (main < stop) { drop put_place(b, main, POS_BASE_C); }
+    if (o.reph) { drop put_place(b, start, POS_RA_TO_BECOME_REPH); }
+    if (r.older) { drop move_virama(b, kannada, main, stop); }
+    drop attach_marks(b, start, main, stop);
+    int64:syllable = (raw syllable_of(raw info_at(b, start))) => int64;
+    i = start;
+    while (i < stop) decreases (stop - i) { drop put_syllable(b, i, i - start); i = i + 1i64; }
+    drop sort_places(b, start, stop);
+    int64:first = stop;
+    int64:last = stop;
+    main = stop;
+    i = start;
+    while (i < stop) decreases (stop - i) {
+        int64:place = raw place_in(b, i);
+        if (place == POS_BASE_C) { main = i; break; }
+        if (place == POS_PRE_M) { if (first == stop) { first = i; } last = i; }
+        i = i + 1i64;
+    }
+    drop turn_signs(b, first, last);
+    if (r.older || (stop - start > 127i64)) { drop merge_clusters(b, main, stop); } else { drop merge_moved(b, start, main, stop); }
+    drop mark_syllable(b, start, stop, syllable);
+    i = start;
+    while (i < stop) decreases (stop - i) { if ((raw place_in(b, i)) != POS_RA_TO_BECOME_REPH) { break; } drop turn_on(b, i, masks[RPHF]); i = i + 1i64; }
+    drop mask_all(b, start, main, masks[HALF] | (is (!r.older && !r.blwf_behind) : masks[BLWF] : 0u32));
+    drop mask_all(b, main + 1i64, stop, masks[BLWF] | masks[ABVF] | masks[PSTF]);
+    if (r.older && (r.script == SCRIPT_DEVANAGARI)) {               // a `ra` below a half form
+        i = start;
+        while (i + 1i64 < main) decreases (main - i) {
+            if ((raw is_kind(b, i, OT_RA)) && (raw is_kind(b, i + 1i64, OT_H)) && ((i + 2i64 == main) || !(raw is_kind(b, i + 2i64, OT_ZWJ)))) {
+                drop turn_on(b, i, masks[BLWF]);
+                drop turn_on(b, i + 1i64, masks[BLWF]);
+            }
+            i = i + 1i64;
+        }
+    }
+    if ((masks[PREF] != 0u32) && (main + 2i64 < stop)) {           // a `ra` that will go before the main consonant
+        i = main + 1i64;
+        while (i + 1i64 < stop) decreases (stop - i) {
+            int64[3]:glyphs = [(raw info_at(b, i)).glyph_id => int64, (raw info_at(b, i + 1i64)).glyph_id => int64, 0i64];
+            if (raw has_form(a, b, gsub, l, m, r.pref, glyphs, 2i64, r.alone)) { drop turn_on(b, i, masks[PREF]); drop turn_on(b, i + 1i64, masks[PREF]); break; }
+            i = i + 1i64;
+        }
+    }
+    // Before a ZWNJ there are no half forms.
+    i = start + 1i64;
+    while (i < stop) decreases (stop - i) {
+        if ((raw is_at(b, i, JOINERS)) && (raw is_kind(b, i, OT_ZWNJ))) {
+            int64:j = i;
+            while (j > start) decreases j {
+                j = j - 1i64;
+                GlyphInfo:g = raw info_at(b, j);
+                g.mask_flags = g.mask_flags & ~masks[HALF];
+                drop put_info(b, j, g);
+                if (raw is_one(g, CONSONANTS)) { break; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Before the lookups that make half and joined forms. `circle` is the glyph of a dotted circle. Says whether there are new glyphs.
+pub func:indic_first_order = bool(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->:l, FeatureMap->:m, IndicRules->:r, uint32[8]:masks, int64:circle) never fails {
+    drop place_consonants(a, b, gsub, l, m, r);
+    bool:new = raw insert_circles(b, circle, INDIC_BROKEN_CLUSTER, OT_DOTTEDCIRCLE => int64, POS_END, OT_REPHA => int64);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:stop = raw next_piece(b, i);
+        drop note_pieces(b, i, stop);
+        int64:kind = raw syllable_kind(raw info_at(b, i));
+        if ((kind != INDIC_SYMBOL_CLUSTER) && (kind != INDIC_NON_INDIC_CLUSTER) && (kind <= INDIC_NON_INDIC_CLUSTER)) { drop order_first(a, b, gsub, l, m, r, masks, i, stop); }
+        i = stop;
+    }
+    pass new;
+};
+
+// --- The last order --------------------------------------------------------
+
+func:made_one = bool(GlyphInfo:g) pure never fails { pass ((g.var1 & (LIGATED | MULTIPLIED)) == LIGATED); };
+
+#[derive(Copy)]
+struct:Found = { int64:main; bool:pref; };      // the main consonant again, and whether a `ra` may still have to go before it
+
+func:find_main_again = Found(Buffer->:b, IndicRules->:r, uint32:pref_mask, int64:start, int64:stop) never fails {
+    Found:o = Found{ main: start, pref: pref_mask != 0u32 };
+    while (o.main < stop) decreases (stop - o.main) { if ((raw place_in(b, o.main)) >= POS_BASE_C) { break; } o.main = o.main + 1i64; }
+    if (o.main < stop) {
+        if (o.pref && (o.main + 1i64 < stop)) {
+            int64:i = o.main + 1i64;
+            while (i < stop) decreases (stop - i) {
+                GlyphInfo:g = raw info_at(b, i);
+                if ((g.mask_flags & pref_mask) != 0u32) {
+                    if (((g.var1 & SUBSTITUTED) == 0u32) || !(raw made_one(g))) {             // it didn't get that form
+                        o.main = i;
+                        while (o.main < stop) decreases (stop - o.main) { if (!(raw is_at(b, o.main, HALANT))) { break; } o.main = o.main + 1i64; }
+                        if (o.main < stop) { drop put_place(b, o.main, POS_BASE_C); }
+                        o.pref = false;
+                    }
+                    break;
+                }
+                i = i + 1i64;
+            }
+        }
+        if ((o.main < stop) && (r.script == SCRIPT_MALAYALAM)) {            // forms below that the font didn't make
+            int64:i = o.main + 1i64;
+            while (i < stop) decreases (stop - i) {
+                i = raw past_joiners(b, i, stop);
+                if (i >= stop) { break; }
+                if (!(raw is_at(b, i, HALANT))) { break; }
+                i = raw past_joiners(b, i + 1i64, stop);
+                if (i < stop) { if ((raw is_at(b, i, CONSONANTS)) && ((raw place_in(b, i)) == POS_BELOW_C)) { o.main = i; drop put_place(b, i, POS_BASE_C); } }
+                i = i + 1i64;
+            }
+        }
+        if ((o.main < stop) && (start < o.main)) { if ((raw place_in(b, o.main)) > POS_BASE_C) { o.main = o.main - 1i64; } }
+    }
+    if ((o.main == stop) && (start < o.main)) { if (raw is_at(b, o.main - 1i64, ZWJ_ONLY)) { o.main = o.main - 1i64; } }
+    if (o.main < stop) {
+        while (start < o.main) decreases o.main { if (!(raw is_at(b, o.main, 24i64))) { break; } o.main = o.main - 1i64; }          // N and H
+    }
+    pass o;
+};
+
+func:has_no_halves = bool(IndicRules->:r) never fails { pass ((r.script == SCRIPT_MALAYALAM) || (r.script == SCRIPT_TAMIL)); };
+
+// Vowel signs to the left go behind the last half form that is left with its virama. Gives the main consonant.
+func:place_signs = int64(Buffer->:b, IndicRules->:r, int64:start, int64:main_, int64:stop) never fails {
+    int64:main = main_;
+    if ((start + 1i64 >= stop) || (start >= main)) { pass main; }
+    int64:to = is (main == stop) : (main - 2i64) : (main - 1i64);
+    if (!(raw has_no_halves(r))) {
+        while (to > start) decreases to {
+            if (!(raw is_at(b, to, SIGNS | HALANT))) { to = to - 1i64; continue; }
+            // Not behind the virama of the sign itself, and not between a virama and a joiner.
+            if (!(raw is_at(b, to, HALANT)) || ((raw place_in(b, to)) == POS_PRE_M)) { to = start; break; }
+            bool:joined = false;
+            if (to + 1i64 < stop) { joined = raw is_kind(b, to + 1i64, OT_ZWJ); }
+            if (!joined) { break; }
+            to = to - 1i64;
+        }
+    }
+    if ((start < to) && ((raw place_in(b, to)) != POS_PRE_M)) {
+        int64:i = to;
+        while (i > start) decreases i {
+            if ((raw place_in(b, i - 1i64)) == POS_PRE_M) {
+                if ((i - 1i64 < main) && (main <= to)) { main = main - 1i64; }
+                drop move_info(b, i - 1i64, to);
+                drop merge_clusters(b, to, is (stop < main + 1i64) : stop : (main + 1i64));
+                to = to - 1i64;
+            }
+            i = i - 1i64;
+        }
+        pass main;
+    }
+    int64:i = start;
+    while (i < main) decreases (main - i) {
+        if ((raw place_in(b, i)) == POS_PRE_M) { drop merge_clusters(b, i, is (stop < main + 1i64) : stop : (main + 1i64)); break; }
+        i = i + 1i64;
+    }
+    pass main;
+};
+
+// Behind the first virama that is still there before the main consonant, or -1
+func:behind_virama = int64(Buffer->:b, int64:start, int64:main) never fails {
+    int64:i = start + 1i64;
+    while (i < main) decreases (main - i) {
+        if (raw is_at(b, i, HALANT)) {
+            if (i + 1i64 < main) { if (raw is_at(b, i + 1i64, JOINERS)) { i = i + 1i64; } }
+            pass i;
+        }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+func:reph_target = int64(Buffer->:b, IndicRules->:r, int64:start, int64:main, int64:stop) never fails {
+    int64:to = raw behind_virama(b, start, main);
+    if (to >= 0i64) { pass to; }
+    if ((r.reph_place == POS_AFTER_MAIN) && (main < stop)) {
+        to = main;
+        while (to + 1i64 < stop) decreases (stop - to) { if ((raw place_in(b, to + 1i64)) > POS_AFTER_MAIN) { break; } to = to + 1i64; }
+        pass to;
+    }
+    if ((r.reph_place == POS_AFTER_SUB) && (main < stop)) {
+        to = main;
+        while (to + 1i64 < stop) decreases (stop - to) {
+            int64:place = raw place_in(b, to + 1i64);
+            if ((place == POS_POST_C) || (place == POS_AFTER_POST) || (place == POS_SMVD)) { break; }
+            to = to + 1i64;
+        }
+        pass to;
+    }
+    // At the end, but before other marks, and before a virama that follows a vowel sign
+    to = stop - 1i64;
+    while (to > start) decreases to { if ((raw place_in(b, to)) != POS_SMVD) { break; } to = to - 1i64; }
+    if (raw is_at(b, to, HALANT)) {
+        int64:i = main + 1i64;
+        while (i < to) decreases (to - i) { if (raw in_set(raw category_at(b, i), SIGNS)) { to = to - 1i64; } i = i + 1i64; }
+    }
+    pass to;
+};
+
+func:is_in_word = bool(int64:category) pure never fails { pass ((category >= GC_CF) && (category <= GC_MN)); };
+
+func:order_last = NIL(Buffer->:b, IndicRules->:r, uint32[8]:masks, Around->:around, int64:start, int64:stop) never fails {
+    int64:i = start;
+    if (r.virama != 0i64) {             // a virama that was joined to something and taken apart again is still one
+        while (i < stop) decreases (stop - i) {
+            GlyphInfo:g = raw info_at(b, i);
+            if (((g.glyph_id => int64) == r.virama) && ((g.var1 & (LIGATED | MULTIPLIED)) == (LIGATED | MULTIPLIED))) {
+                g.var1 = g.var1 & ~(LIGATED | MULTIPLIED);
+                drop put_info(b, i, raw with_kind(g, OT_H => int64, raw place_of(g)));
+            }
+            i = i + 1i64;
+        }
+    }
+    Found:o = raw find_main_again(b, r, masks[PREF], start, stop);
+    int64:main = raw place_signs(b, r, start, o.main, stop);
+    // The `ra` above: a sequence that the font has made one glyph, or a character that it left alone
+    if (start + 1i64 < stop) {
+        GlyphInfo:g = raw info_at(b, start);
+        if (((raw place_of(g)) == POS_RA_TO_BECOME_REPH) && (((raw category_of(g)) == (OT_REPHA => int64)) != (raw made_one(g)))) {
+            int64:to = raw reph_target(b, r, start, main, stop);
+            drop merge_clusters(b, start, to + 1i64);
+            drop move_info(b, start, to);
+            if ((start < main) && (main <= to)) { main = main - 1i64; }
+        }
+    }
+    if (o.pref && (main + 1i64 < stop)) {               // one that goes before the main consonant
+        i = main + 1i64;
+        while (i < stop) decreases (stop - i) {
+            GlyphInfo:g = raw info_at(b, i);
+            if ((g.mask_flags & masks[PREF]) != 0u32) {
+                if (raw made_one(g)) {
+                    int64:to = main;
+                    if (!(raw has_no_halves(r))) { while (to > start) decreases to { if (raw is_at(b, to - 1i64, SIGNS | HALANT)) { break; } to = to - 1i64; } }
+                    if ((to > start) && (to < stop)) { if ((raw is_at(b, to - 1i64, HALANT)) && (raw is_at(b, to, JOINERS))) { to = to + 1i64; } }
+                    drop merge_clusters(b, to, i + 1i64);
+                    drop move_info(b, i, to);
+                }
+                break;
+            }
+            i = i + 1i64;
+        }
+    }
+    // A vowel sign at the beginning of a word has a form of its own.
+    if ((raw place_in(b, start)) == POS_PRE_M) {
+        int64:category = GC_ZS;
+        if (start > 0i64) { category = raw unicode_category(raw info_at(b, start - 1i64)); }
+        else if (around.before_count > 0i64) { category = raw props_category(raw char_props(around.before[0i64])); }
+        if (!(raw is_in_word(category))) { drop turn_on(b, start, masks[INIT]); }
+        else if (start > 0i64) { drop unsafe_to_break(b, start - 1i64, start + 1i64); }
+    }
+    pass NIL;
+};
+
+// After them
+pub func:indic_last_order = NIL(Buffer->:b, IndicRules->:r, uint32[8]:masks, Around->:around) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int64:stop = raw next_piece(b, i);
+        drop order_last(b, r, masks, around, i, stop);
+        i = stop;
+    }
+    pass NIL;
+};

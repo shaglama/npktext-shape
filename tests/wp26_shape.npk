@@ -16,10 +16,13 @@ use "../src/sfnt/outlines_cff.npk".{CffFont};
 use "../src/contracts/outline_paint_sink.npk".{OutlineCmd};
 use "../src/buffer/hb_buffer.npk".*;
 use "../src/layout/gdef_common.npk".*;
-use "../src/layout/lookups.npk".{LookupInfo, PartInfo, TableLookups, no_lookups};
+use "../src/layout/lookups.npk".{LookupInfo, PartInfo, TableLookups, no_lookups, would_replace};
 use "../src/ucd/script_join_tables_u18.npk".{SCRIPT_ARABIC, SCRIPT_SYRIAC, ARABIC_FORMS_COUNT};
 use "../src/shapers/feature_map.npk".*;
 use "../src/shapers/default_hangul_hebrew.npk".*;
+use "../src/ucd/ucd_lookup.npk".{Machine};
+use "../src/shapers/syllables.npk".*;
+use "../src/shapers/indic2_shaper.npk".*;
 use "../src/shapers/arabic_joining.npk".*;
 use "../src/shapers/arabic_fallback.npk".*;
 use "../src/shapers/fallback.npk".*;
@@ -278,6 +281,51 @@ func:own_harness = int32() never fails {
     pass 0i32;
 };
 
+func:some_masks = uint32[8]() never fails {
+    pass [raw some_word(), raw some_word(), raw some_word(), raw some_word(), raw some_word(), raw some_word(), raw some_word(), raw some_word()];
+};
+func:some_span = Span() never fails { pass Span{ from: raw veil_int(5i64, 0i64, 9i64), stop: raw veil_int(5i64, 0i64, 9i64) }; };
+func:some_rules = IndicRules() never fails {
+    pass IndicRules{ script: raw some_word(), older: raw maybe(), virama: raw some_place(), reph_place: raw veil_int(5i64, 0i64, 14i64), reph_how: raw veil_int(1i64, 0i64, 2i64),
+                     blwf_behind: raw maybe(), alone: raw maybe(), rphf: raw some_span(), pref: raw some_span(), blwf: raw some_span(), pstf: raw some_span(), vatu: raw some_span() };
+};
+func:syllables_harness = int32() never fails {
+    Buffer:b = raw some_buffer();
+    drop part_vowels(@b, raw some_word());
+    drop note_indic_kinds(@b);
+    drop find_syllables(@b, Machine.Indic, raw veil_int(4i64, 0i64, 9i64));
+    drop keep_syllables(@b);
+    if (raw insert_circles(@b, raw some_place(), raw veil_int(4i64, 0i64, 9i64), raw veil_int(4i64, 0i64, 63i64), raw veil_int(4i64, 0i64, 14i64), raw veil_int(4i64, -1i64, 63i64))) { pass 1i32; }
+    pass 0i32;
+};
+pub func:asked_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:t, TableLookups->:l, int64:lookup, int64[3]:glyphs, int64:n, bool:alone) never fails { b.ok = raw maybe(); pass (raw maybe()); };
+func:indic_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    Apply:a = raw apply_make();
+    TableLookups:none = raw no_lookups();
+    FeatureMap:m = raw map_make();
+    m.subs = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
+    IndicRules:r = raw some_rules();
+    Around:around = raw some_around();
+    uint32[8]:masks = raw some_masks();
+    bool:new = raw indic_first_order(@a, @b, t[0i64...SOME], @none, @m, @r, masks, raw some_place());
+    drop indic_last_order(@b, @r, masks, @around);
+    if (new && (b.len == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+func:ask_harness = int32() never fails {
+    buffer:t = raw some_table();
+    Buffer:b = raw some_buffer();
+    Apply:a = raw apply_make();
+    TableLookups:l = raw no_lookups();
+    l.lookups = raw filled(2i64, LookupInfo{ flag: 0i64, first: raw veil_int(1i64, 0i64, 9i64), count: raw veil_int(9i64, 0i64, 65535i64), reverse: false, digest: FULL_DIGEST });
+    l.parts = raw filled(9i64, PartInfo{ at: raw some_place(), kind: raw veil_int(4i64, 1i64, 8i64), digest: FULL_DIGEST });
+    int64[3]:glyphs = [raw some_place(), raw some_place(), raw some_place()];
+    if (raw would_replace(@a, @b, t[0i64...SOME], @l, raw veil_int(1i64, 0i64, 1i64), glyphs, raw veil_int(2i64, 1i64, 3i64), raw maybe())) { pass 1i32; }
+    pass 0i32;
+};
+
 func:step_model = NIL(Buffer->:b) never fails {
     b.len = raw veil_int(9i64, 0i64, 40i64);
     b.ok = raw maybe();
@@ -287,6 +335,10 @@ func:step_model = NIL(Buffer->:b) never fails {
 pub func:normal_model = NIL(Buffer->:b, fixed uint8[]:cmap, CharMap->:m, Shaper:how, bool:marks_placed) never fails { drop step_model(b); pass NIL; };
 pub func:hangul_model = NIL(Buffer->:b, GlyfWork->:w, fixed uint8[]:file, FaceSlot->:f, CharMap->:m, fixed int32[]:coords) never fails { drop step_model(b); pass NIL; };
 pub func:lookup_model = NIL(Apply->:a, Buffer->:b, fixed uint8[]:t, fixed uint8[]:gdef, fixed int32[]:coords, TableLookups->:l, int64:lookup) never fails { drop step_model(b); pass NIL; };
+pub func:first_model = bool(Apply->:a, Buffer->:b, fixed uint8[]:gsub, TableLookups->:l, FeatureMap->:m, IndicRules->:r, uint32[8]:masks, int64:circle) never fails {
+    drop step_model(b);
+    pass (raw maybe());
+};
 pub func:kern_model = NIL(Apply->:a, Buffer->:b, fixed uint8[]:kern, uint32:mask, bool:alone) never fails { b.ok = raw maybe(); pass NIL; };
 pub func:offsets_model = NIL(Apply->:a, Buffer->:b) never fails { b.ok = raw maybe(); pass NIL; };
 pub func:place_model = NIL(Buffer->:b, GlyfWork->:w, CffWork->:c, fixed uint8[]:file, FaceSlot->:f, HmtxShape:m, fixed int32[]:coords, bool:leftwards, bool:asked_left, bool:back) never fails { pass NIL; };
@@ -308,12 +360,12 @@ func:run_harness = int32() never fails {
     m.count = raw veil_int(9i64, 0i64, 640i64);
     m.subs = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
     m.moves = raw filled(9i64, LookupUse{ lookup: raw some_place(), mask: raw some_word(), flags: raw some_word() });
-    m.stages = raw filled(3i64, StageEnd{ last: raw veil_int(3i64, 0i64, 9i64), pause: is (raw maybe()) : Pause.ForgetSubstitutions : Pause.Nothing });
+    m.stages = raw filled(3i64, StageEnd{ last: raw veil_int(3i64, 0i64, 9i64), pause: is (raw maybe()) : Pause.IndicFirstOrder : (is (raw maybe()) : Pause.IndicSyllables : Pause.IndicLastOrder) });
     uint32:script = raw some_word();
     ShapePlan:p = ShapePlan{ face: NO_FACE, dir: Direction.Ltr, script: script, language: 0u32, sub_variation: 0i64, pos_variation: 0i64, font: NO_FONT, asked: raw list_init::<Feature>(1i64), used: 0i64,
-                             how: is (raw maybe()) : Shaper.Hangul : (is (raw maybe()) : Shaper.Default : (is (raw maybe()) : Shaper.Arabic : Shaper.Universal)), known: true, map: move(m), kern_mask: raw some_word(), marks_placed: raw maybe(),
+                             how: is (raw maybe()) : Shaper.Hangul : (is (raw maybe()) : Shaper.Default : (is (raw maybe()) : Shaper.Arabic : (is (raw maybe()) : Shaper.Indic : Shaper.Universal))), known: true, map: move(m), kern_mask: raw some_word(), marks_placed: raw maybe(),
                              flat_marks: raw maybe(), back: raw maybe(), guess_places: raw maybe(), guess_kinds: raw maybe(), moves: raw maybe(), kerns: raw maybe(),
-                             masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw list_init::<int32>(1i64) };
+                             masks: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32], indic: raw some_rules(), own: raw list_init::<LookupUse>(7i64), simple: false, inert: raw list_init::<int32>(1i64) };
     ShapeProps:props = ShapeProps{ dir: is (raw maybe()) : Direction.Ltr : Direction.Rtl, script: script, language: 0u32, cluster_level: b.level, flags: b.flags };
     Around:around = raw some_around();
     Feature[1]:asked = [Feature{ tag: raw some_word(), value: raw some_word(), byte_lo: raw some_word(), byte_hi: raw some_word() }];
@@ -336,7 +388,7 @@ func:fast_harness = int32() never fails {
 func:main = int32(cstring[]:argv) {
     if (argv.len == 2i64) {
         exit ((raw features_harness()) + (raw hangul_harness()) + (raw kern_harness()) + (raw marks_harness()) + (raw box_harness()) + (raw text_harness()) + (raw run_harness()) + (raw fast_harness()) +
-              (raw joining_harness()) + (raw stretch_harness()) + (raw own_harness()));
+              (raw joining_harness()) + (raw stretch_harness()) + (raw own_harness()) + (raw syllables_harness()) + (raw indic_harness()) + (raw ask_harness()));
     }
     if (argv.len < 3i64) { exit 0i32; }
     FileBytes:file = raw load_file(raw arg(argv, argv.len - 1i64));

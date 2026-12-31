@@ -157,7 +157,8 @@ def made_condition(chance: random.Random, axes: int, deep: int) -> bytes:
     return pointers(struct.pack(">H", 5) if kind == 5 else struct.pack(">HB", kind, len(parts)), 3, parts)
 
 
-def made_layout(chance: random.Random, glyphs: int, axes: int, own: list[bytes] = (), known: tuple[bytes, ...] = (b"liga", b"kern", b"ss01", b"calt", b"aalt", b"locl")) -> bytes:
+def made_layout(chance: random.Random, glyphs: int, axes: int, own: list[bytes] = (), known: tuple[bytes, ...] = (b"liga", b"kern", b"ss01", b"calt", b"aalt", b"locl"),
+                scripts: tuple[bytes, ...] = (b"DFLT", b"dflt", b"latn", b"deva", b"dev2", b"arab")) -> bytes:
     """A `GSUB` or `GPOS` with scripts, features and lookups at random, or these lookups of the caller's, and features that depend on the position"""
     features, lookups = chance.randrange(1, 12), len(own) or chance.randrange(1, 9)
     tags = sorted(chance.choices(known, k=features))
@@ -176,7 +177,7 @@ def made_layout(chance: random.Random, glyphs: int, axes: int, own: list[bytes] 
         far, flag, parts = chance.random() < 0.4, chance.choice((0, 2, 8, 16, 0x300, 14)), chance.randrange(1, 4)
         return joined(struct.pack(">3H", 7 if far else 1, flag, parts) + bytes(2 * parts) + (struct.pack(">H", chance.randrange(9)) if flag & 16 else b""), [
             (6 + 2 * i, 2, joined(struct.pack(">2HI", 1, 1, 0), [(4, 4, single())]) if far else single()) for i in range(parts)])
-    names = sorted(chance.sample((b"DFLT", b"dflt", b"latn", b"deva", b"dev2", b"arab"), chance.randrange(1, 6)))
+    names = sorted(chance.sample(scripts, chance.randrange(1, len(scripts))))
     count = chance.randrange(1, 6)
     conditions = [pointers(struct.pack(">H", n), 4, [made_condition(chance, axes, 3) for _ in range(n)]) for n in (chance.randrange(1, 4) for _ in range(count))]
     changed = [sorted(chance.sample(range(features), chance.randrange(1, features + 1))) for _ in range(count)]

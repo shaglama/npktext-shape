@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WP-26 and later: whole runs of text (AT-SHP-18, AT-SHP-19). Random runs in the scripts that a font has go through HarfBuzz's hb_shape and through this library: with
+"""WP-26 and later: whole runs of text (AT-SHP-18, AT-SHP-19, AT-SHP-20). Random runs in the scripts that a font has go through HarfBuzz's hb_shape and through this library: with
 features turned on and off, for all of the run or a part, languages, both directions, all cluster levels and flags, and at positions of variable fonts. Glyphs, clusters,
 flags, advances and offsets have to be the same."""
 
@@ -26,7 +26,13 @@ unicode = ctypes.c_void_p(library.hb_unicode_funcs_get_default())
 library.hb_unicode_script.restype = ctypes.c_uint32
 
 # Scripts with a shaper of their own, which later work packages bring
-OTHERS = {"Thai", "Laoo", "Khmr", "Mymr", *"Beng Deva Gujr Guru Knda Mlym Orya Taml Telu".split()}
+OTHERS = {"Thai", "Laoo", "Khmr", "Mymr"}
+SCRIPTS = b"DFLT", b"dflt", b"latn", b"deva", b"dev2", b"arab"
+INDIA = [(0x900 + 0x80 * i, tuple(t.split())) for i, t in enumerate((b"deva dev2", b"beng bng2", b"guru gur2", b"gujr gjr2", b"orya ory2", b"taml tml2", b"telu tel2", b"knda knd2", b"mlym mlm2"))]
+# Syllables, for each of these scripts at the same places of its block: conjuncts, a first ra, signs on all sides, joiners, and what makes no sense. Those above FF are characters
+SYLLABLES = [[int(c, 16) for c in w.split()] for w in """15 4D 30/30 4D 15/30 4D 15 4B 4D/15 4D 200D 30/1F 4D 200C 2F 3F/1F 4D 200D 2F 3F/2B 3F 4D/1A 4D 1A 4D/38 4D 31 4D 31 4D/24 4D 30 4D 15
+24 4D 30 4D 200D 15/30 4D 200D 15/30 200D 4D 15/15 3C 3F 02/15 46 3E/15 47 3E 02/15 4D 2F 3F/30 4D 07/05 3E/15 4D 15 4D 15 3F 02/30 4D/4D 15/3F/02/4E 15/15 4E/15 4D 24 4D 30 3F/30 4D 15 4D 24 40 02
+15 41 4D/15 4D 2F 4D 30 47 02/30 4D 15 4D 30 3E/15 48 02/15 46 57/2F 3C 4D 15/32 4D 32 46/30 4D 05/15 4D 32 4D 35 3F 951/15 951 3F/4E 15 4D 15 46/16 4D 200C 4D 15/25CC 3F/30 4D 25CC 4B/15 4D 2F 4D 32/15 4D 32 4D 2F/15 4D 35 4D 32 41""".replace("\n", "/").split("/")]
 APPLE = {b"morx", b"mort", b"kerx", b"trak", b"feat", b"ankr", b"lcar"}         # tables for layout that this library doesn't read
 SPECIAL = [0x200C, 0x200D, 0x34F, 0xFE00, 0xFE0F, 0xAD, 0x2044, 0x301, 0x308, 0x323, 0x20, 0xA0, 0x2003, 0x2009, 0x202F, 0x2011, 0x25CC, 0x28, 0x29, 0xAB, 0x3C, 0x5D, 0x7B,
            0x1F468, 0x1F469, 0x1F3FB, 0x1F3FF, 0x2764, 0x1F1E9, 0x1F1EA, 0xE0067, 0xE007F, 0x302E, 0x302F, 0x1100, 0x1161, 0x11A8, 0xA960, 0xD7B0, 0xD7CB, 0xFF9E]
@@ -43,12 +49,19 @@ def by_script(font: Reference) -> dict[str, list[int]]:
     return out
 
 
+def word(chance: random.Random, script: str) -> str:
+    block = next((b for b, t in INDIA if t[0].decode().capitalize() == script), 0)
+    if not block or chance.random() < 0.2:
+        return chance.choice(WORDS)
+    return "".join(chr(c if c > 0xFF else block + c) for _ in range(chance.randrange(1, 4)) for c in chance.choice(SYLLABLES))
+
+
 def run(chance: random.Random, have: dict[str, list[int]], script: str, languages: list[int], features: list[int], no_marks: bool) -> list[int]:
     pools = [have.get(script, [0x61])] * 14 + [have.get("Zyyy", [0x20])] * 3 + [have.get("Zinh", [0x301]), [c for p in have.values() for c in p[:200]] or [0x61], SPECIAL]
     pools = [p for p in pools if p]
     text = ""
     for _ in range(chance.choice((1, 1, 2, 3, 5))):
-        text += chance.choice(WORDS) if chance.random() < 0.2 else "".join(chr(chance.choice(chance.choice(pools))) for _ in range(chance.choice((1, 2, 4, 8, 15))))
+        text += word(chance, script) if chance.random() < 0.25 else "".join(chr(chance.choice(chance.choice(pools))) for _ in range(chance.choice((1, 2, 4, 8, 15))))
     around = ["".join(chr(chance.choice(chance.choice(pools))) for _ in range(chance.randrange(4))) if chance.random() < 0.2 else "" for _ in range(2)]
     if no_marks:
         text = "".join(c for c in text if category(c)[0] != "M")
@@ -115,10 +128,12 @@ def compare(name: str, data: bytes, count: int, chosen: tuple[str, ...] = ()) ->
     pictures = {b"CBDT", b"sbix", b"COLR"} & set(tables(data)) and b"GPOS" not in tables(data)
     have = by_script(plain)
     known = {script_tag(t) for table in (b"GSUB", b"GPOS") for t, _ in scripts(data, table)}
+    # Tags that end in 3 ask for the Universal Shaping Engine, which WP-29 brings.
+    third = {b[0].decode().capitalize() for _, b in INDIA if b[1].decode()[:3] + "3" in known}
     if chosen:
         usable_scripts = [s for s in chosen if s in have or s.lower() in known] or ["Latn"]
     else:
-        usable_scripts = [s for s in have if s not in OTHERS and s not in ("Zyyy", "Zinh", "Zzzz") and s not in universal()] * 3 + ["Latn", "Zyyy"]
+        usable_scripts = [s for s in have if s not in OTHERS and s not in third and s not in ("Zyyy", "Zinh", "Zzzz") and s not in universal()] * 3 + ["Latn", "Zyyy"]
     languages = [0, 0, 0] + [l for table in (b"GSUB", b"GPOS") for _, ls in scripts(data, table) for l in ls]
     features = [tag(t) for t in ("liga", "kern", "calt", "smcp", "salt", "aalt", "frac", "mark", "ccmp", "rand", "locl", "zzzz")] + sorted(feature_tags(data)) * 2
     runs = [run(chance, have, chance.choice(usable_scripts), languages, features, bool(pictures)) for _ in range(count)]
@@ -138,7 +153,15 @@ def made_font(name: str, data: bytes) -> bytes:
     axes = int.from_bytes(data[tables(data)[b"fvar"][0] + 8:][:2], "big")
     letters = chance.choice(("abcdef", "abcdef", "a\u05D0\u05D1\u05D2\u05B0\u05BC", "\u1100\u1161\u11A8\uAC00b\u302E", "\u10D0\u10D1ab\u2010-", "\u03B1\u03B9\u0430\u0438\u0308\u0345", "\u0628\u0627\u0644\u064E\u0651\u0640", "\u0710\u0712\u0715\u070F\u0730\u0716",
                             "\u0712\u070F\u0711\u0640\u0715\u0728"))
-    characters = sorted((ord(c), 1 + i) for i, c in enumerate(letters + "12\u0301\u0323 \u2044\u05D0"))
+    scripts, forms = SCRIPTS, b""
+    if chance.random() < 0.5:           # a script of India: ka, ra, virama, two vowel signs, nukta, and some of the others
+        block, tags = chance.choice(INDIA)
+        letters = "".join(chr(block + c) for c in (0x15, 0x30, 0x4D, chance.choice((0x3F, 0x46, 0x47, 0x4E)), *chance.sample((0x3E, 0x3C, 0x02, 0x24, 0x05, 0x07, 0x41, 0x4B, 0x47, 0x2F, 0x40, 0x31), 3)))
+        letters += "\u25CC\u200D\u200C 2-\u0951"
+        scripts, forms = (*tags, b"DFLT", b"latn"), b" nukt akhn rphf rphf rkrf pref pref blwf blwf abvf half half pstf vatu cjct init pres abvs blws psts haln" * 2
+    else:
+        letters += "12\u0301\u0323 \u2044\u05D0"
+    characters = sorted((ord(c), 1 + i) for i, c in enumerate(letters))
     groups = [(c, c, g) for i, (c, g) in enumerate(characters) if not i or characters[i - 1][0] != c]
     cmap = joined(struct.pack(">4HI", 0, 1, 3, 10, 0), [(8, 4, struct.pack(">2H3I", 12, 0, 16 + 12 * len(groups), 0, len(groups)) + b"".join(struct.pack(">3I", *g) for g in groups))])
     data = with_table(with_table(data, b"cmap", cmap), b"GDEF", made_gdef(chance, FEW, axes))
@@ -148,7 +171,7 @@ def made_font(name: str, data: bytes) -> bytes:
                               (b"GPOS", b"kern kern mark mkmk dist abvm blwm ss01 cpsp", True):
         maker = Maker(name, mine)
         if chance.random() < 0.9:
-            data = with_table(data, table, made_layout(chance, FEW, axes, [maker.lookup(i) for i in range(maker.count)], tuple(usual.split())))
+            data = with_table(data, table, made_layout(chance, FEW, axes, [maker.lookup(i) for i in range(maker.count)], tuple((usual + forms).split()), scripts))
     return data
 
 
@@ -224,8 +247,9 @@ if __name__ == "__main__":
     for harness, models in {
             "features": (), "hangul": (room, one), "kern": (room,), "marks": (room, one, wide, box), "box": ("outlines_glyf.load_glyph=load_model", "outlines_cff.cff_outline=drawn_model"), "text": (room,),
             "run": (room, one, wide, "normalize.normalize=normal_model", "default_hangul_hebrew.prepare_hangul=hangul_model", "lookups.apply_lookup=lookup_model", "fallback.kern_run=kern_model",
-                    "gpos_engine.finish_offsets=offsets_model", "fallback_marks.place_marks=place_model"), "fast": (room, one, wide), "joining": (room,), "stretch": (room, wide), "own": (room, one)}.items():
+                    "gpos_engine.finish_offsets=offsets_model", "fallback_marks.place_marks=place_model", "indic2_shaper.indic_first_order=first_model"), "fast": (room, one, wide), "joining": (room,), "stretch": (room, wide), "own": (room, one),
+            "syllables": (room,), "indic": (room, "lookups.would_replace=asked_model"), "ask": (room,)}.items():
         program.prove(f"{harness}_harness", domains="interval", models=tuple(m.replace("=", f"={here}") for m in models))
     places, runs, glyphs, apart = sum(rows)
-    print(f"AT-SHP-18, AT-SHP-19 PASS: {runs:,} runs with {glyphs:,} glyphs are shaped as by HarfBuzz, with {len(rows)} fonts, {len(made)} of them made, at {places} positions; "
+    print(f"AT-SHP-18 to 20 PASS: {runs:,} runs with {glyphs:,} glyphs are shaped as by HarfBuzz, with {len(rows)} fonts, {len(made)} of them made, at {places} positions; "
           f"{apart} places are a few units beside its. {errors:,} damaged fonts")

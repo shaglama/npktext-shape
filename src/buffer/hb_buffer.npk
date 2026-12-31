@@ -357,7 +357,7 @@ pub func:all_unsafe_to_break = NIL(Buffer->:b) never fails {
     pass NIL;
 };
 
-func:unsafe_to_break_in_out = NIL(Buffer->:b, int64:start, int64:stop) never fails {
+pub func:unsafe_to_break_in_out = NIL(Buffer->:b, int64:start, int64:stop) never fails {
     if (stop - start < 2i64) { pass NIL; }
     drop flag_others(b, true, start, stop, raw least_cluster(b, true, start, stop, NO_CLUSTER), UNSAFE_BOTH);
     pass NIL;
